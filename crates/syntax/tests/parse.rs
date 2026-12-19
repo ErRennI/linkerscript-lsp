@@ -48,6 +48,11 @@ const SAMPLES: &[&str] = &[
     "SECTIONS { .text : { *(.text",
     "} } ) ( ; , ENTRY",
     "é🙂\u{0} = ;",
+    "x = 1 + 2 * 3 << 1 == 14 ? a : b;",
+    "y = ALIGN(., 8) - ADDR(.text); z = -~!1; w = (a);",
+    "a = ALIGN(",
+    "a = b ? c",
+    "HIDDEN = 5; EXTERN(INCLUDE)",
 ];
 
 #[test]
@@ -274,4 +279,102 @@ fn stray_closing_brace_is_reported() {
     let p = parse("} ENTRY(main)");
     assert_eq!(p.errors().len(), 1);
     assert!(has_node(&p.syntax_node(), SyntaxKind::COMMAND));
+}
+
+#[test]
+fn snapshot_expr_precedence() {
+    check(
+        "expr_precedence",
+        "x = 1 + 2 * 3 << 1 == 14 ? a : b;\n\
+         y = ALIGN(., 8) - ADDR(.text);\n\
+         z = -~!1;\n\
+         w = (a);\n\
+         v = a ? b : c ? d : e;\n\
+         u = CONSTANT(MAXPAGESIZE) | a & b ^ c || d && e;\n\
+         . = SEGMENT_START(\"text\", 0x400000);\n",
+    );
+}
+
+#[test]
+fn binary_minus_in_expr() {
+    assert!(debug_tree("a = b-c;").contains("BIN_EXPR"));
+}
+
+#[test]
+fn missing_operand_recovers() {
+    assert_eq!(parse("a = 1 + ;").errors().len(), 1);
+}
+
+#[test]
+fn legacy_commands_parse() {
+    for s in [
+        "MAP(file.map) HLL() SYSLIB() FLOAT NOFLOAT",
+        "MAP(a) FLOAT;",
+    ] {
+        assert_no_errors(s);
+    }
+}
+
+#[test]
+fn keyword_names_in_arg_lists_are_names() {
+    for s in [
+        "EXTERN(INCLUDE)",
+        "INPUT(INSERT)",
+        "INPUT(a FORCE_COMMON_ALLOCATION, b)",
+    ] {
+        assert_no_errors(s);
+        assert_eq!(
+            parse(s).syntax_node().children().count(),
+            1,
+            "{}",
+            debug_tree(s)
+        );
+    }
+}
+
+#[test]
+fn keyword_named_symbol_assignment() {
+    for s in ["HIDDEN = 5;", "ENTRY = 1; INSERT += 2;", "FLOAT = 1;"] {
+        assert_no_errors(s);
+        assert!(
+            has_node(&parse(s).syntax_node(), SyntaxKind::ASSIGNMENT),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn assignment_target_is_name_ref_or_dot() {
+    let tree = debug_tree("a = 1; . = 2;");
+    assert!(tree.contains("NAME_REF"));
+    assert!(tree.contains("DOT_EXPR"));
+}
+
+#[test]
+fn expression_samples_parse_without_errors() {
+    for s in [
+        "a = (1 + 2) * 3;",
+        ". = ALIGN(. , CONSTANT(MAXPAGESIZE));",
+        "a = DEFINED(x) ? x : 0;",
+        "a = ~b & 0xff | -c;",
+        "a = x >= 1 && y <= 2 || z != 3;",
+        "a = LENGTH(RAM) % 4 / 2;",
+        "a = \"s\";",
+        "a = SIZEOF(.text) + SIZEOF_HEADERS;",
+        "a += 1; b -= 1; c *= 2; d /= 2; e <<= 1; f >>= 1; g &= 1; h |= 1;",
+    ] {
+        assert_no_errors(s);
+    }
+}
+
+#[test]
+fn unfinished_expressions_recover() {
+    for (s, n) in [
+        ("a = (1 + 2;", 1),
+        ("a = ALIGN(;", 2),
+        ("a = b ? c;", 1),
+        ("a = * 3;", 1),
+    ] {
+        assert_eq!(parse(s).errors().len(), n, "{}", debug_tree(s));
+    }
 }

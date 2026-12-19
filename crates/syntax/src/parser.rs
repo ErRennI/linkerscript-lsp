@@ -18,6 +18,9 @@ pub(crate) enum Event {
     /// Opens a node; `kind` is filled in when its [`Marker`] is completed.
     Start {
         kind: Option<SyntaxKind>,
+        /// Index of the `Start` event of a node that wraps this one; see
+        /// [`CompletedMarker::precede`].
+        forward_parent: Option<usize>,
     },
     Finish,
     /// Consumes the next non-trivia token.
@@ -213,7 +216,10 @@ impl<'t> Parser<'t> {
     /// Opens a node at the current position; see [`Marker::complete`].
     pub(crate) fn start(&mut self) -> Marker {
         let pos = self.events.len();
-        self.events.push(Event::Start { kind: None });
+        self.events.push(Event::Start {
+            kind: None,
+            forward_parent: None,
+        });
         Marker { pos }
     }
 }
@@ -226,11 +232,31 @@ pub(crate) struct Marker {
 
 impl Marker {
     /// Closes the node, which spans everything consumed since it was opened.
-    pub(crate) fn complete(self, p: &mut Parser, kind: SyntaxKind) {
-        if let Event::Start { kind: slot } = &mut p.events[self.pos] {
+    pub(crate) fn complete(self, p: &mut Parser, kind: SyntaxKind) -> CompletedMarker {
+        if let Event::Start { kind: slot, .. } = &mut p.events[self.pos] {
             *slot = Some(kind);
         }
         p.events.push(Event::Finish);
+        CompletedMarker { pos: self.pos }
+    }
+}
+
+/// A node that has been closed; it can still gain a parent.
+#[derive(Clone, Copy)]
+pub(crate) struct CompletedMarker {
+    pos: usize,
+}
+
+impl CompletedMarker {
+    /// Opens a new node that will become the parent of this one, spanning
+    /// it and everything consumed until the new marker is completed. This
+    /// lets a Pratt parser wrap an already parsed left operand.
+    pub(crate) fn precede(self, p: &mut Parser) -> Marker {
+        let new = p.start();
+        if let Event::Start { forward_parent, .. } = &mut p.events[self.pos] {
+            *forward_parent = Some(new.pos);
+        }
+        new
     }
 }
 
@@ -264,18 +290,51 @@ pub(crate) fn build_tree(
         errors: Vec::new(),
     };
     let mut depth = 0usize;
-    for event in events {
+    let mut events = events;
+    for i in 0..events.len() {
+        let event = std::mem::replace(
+            &mut events[i],
+            Event::Start {
+                kind: None,
+                forward_parent: None,
+            },
+        );
         match event {
-            Event::Start { kind: Some(kind) } => {
+            Event::Start {
+                kind,
+                forward_parent,
+            } => {
+                // Follow the chain of wrapping nodes; they open outermost first.
+                let mut kinds = vec![kind];
+                let mut next = forward_parent;
+                while let Some(j) = next {
+                    let Event::Start {
+                        kind,
+                        forward_parent,
+                    } = std::mem::replace(
+                        &mut events[j],
+                        Event::Start {
+                            kind: None,
+                            forward_parent: None,
+                        },
+                    )
+                    else {
+                        unreachable!("forward parent is a Start event");
+                    };
+                    kinds.push(kind);
+                    next = forward_parent;
+                }
+                // A marker that was never completed (a grammar bug) adds no node.
+                let kinds: Vec<_> = kinds.into_iter().rev().flatten().collect();
                 // The root starts before any token, so leading trivia ends up inside it.
-                if depth > 0 {
+                if depth > 0 && !kinds.is_empty() {
                     sink.eat_trivia();
                 }
-                sink.builder.start_node(kind.into());
-                depth += 1;
+                for kind in kinds {
+                    sink.builder.start_node(kind.into());
+                    depth += 1;
+                }
             }
-            // A marker that was never completed (a grammar bug) adds no node.
-            Event::Start { kind: None } => {}
             Event::Finish => {
                 depth -= 1;
                 if depth == 0 {

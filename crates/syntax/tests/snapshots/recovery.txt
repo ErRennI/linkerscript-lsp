@@ -38,17 +38,20 @@ SCRIPT@0..100
     IDENT@49..56 "PROVIDE"
     L_PAREN@56..57 "("
     ASSIGNMENT@57..63
-      IDENT@57..58 "y"
+      NAME_REF@57..58
+        IDENT@57..58 "y"
       WHITESPACE@58..59 " "
       ERROR_NODE@59..61
         PLUS_EQ@59..61 "+="
       WHITESPACE@61..62 " "
-      NUMBER@62..63 "1"
+      LITERAL@62..63
+        NUMBER@62..63 "1"
     R_PAREN@63..64 ")"
     SEMICOLON@64..65 ";"
   WHITESPACE@65..66 "\n"
   ASSIGNMENT@66..71
-    IDENT@66..67 "x"
+    NAME_REF@66..67
+      IDENT@66..67 "x"
     WHITESPACE@67..68 " "
     EQ@68..69 "="
     WHITESPACE@69..70 " "

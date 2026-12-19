@@ -1,0 +1,201 @@
+SCRIPT@0..193
+  ASSIGNMENT@0..33
+    NAME_REF@0..1
+      IDENT@0..1 "x"
+    WHITESPACE@1..2 " "
+    EQ@2..3 "="
+    WHITESPACE@3..4 " "
+    TERNARY_EXPR@4..32
+      BIN_EXPR@4..24
+        BIN_EXPR@4..18
+          BIN_EXPR@4..13
+            LITERAL@4..5
+              NUMBER@4..5 "1"
+            WHITESPACE@5..6 " "
+            PLUS@6..7 "+"
+            WHITESPACE@7..8 " "
+            BIN_EXPR@8..13
+              LITERAL@8..9
+                NUMBER@8..9 "2"
+              WHITESPACE@9..10 " "
+              STAR@10..11 "*"
+              WHITESPACE@11..12 " "
+              LITERAL@12..13
+                NUMBER@12..13 "3"
+          WHITESPACE@13..14 " "
+          SHL@14..16 "<<"
+          WHITESPACE@16..17 " "
+          LITERAL@17..18
+            NUMBER@17..18 "1"
+        WHITESPACE@18..19 " "
+        EQ2@19..21 "=="
+        WHITESPACE@21..22 " "
+        LITERAL@22..24
+          NUMBER@22..24 "14"
+      WHITESPACE@24..25 " "
+      QUESTION@25..26 "?"
+      WHITESPACE@26..27 " "
+      NAME_REF@27..28
+        IDENT@27..28 "a"
+      WHITESPACE@28..29 " "
+      COLON@29..30 ":"
+      WHITESPACE@30..31 " "
+      NAME_REF@31..32
+        IDENT@31..32 "b"
+    SEMICOLON@32..33 ";"
+  WHITESPACE@33..34 "\n"
+  ASSIGNMENT@34..64
+    NAME_REF@34..35
+      IDENT@34..35 "y"
+    WHITESPACE@35..36 " "
+    EQ@36..37 "="
+    WHITESPACE@37..38 " "
+    BIN_EXPR@38..63
+      CALL_EXPR@38..49
+        IDENT@38..43 "ALIGN"
+        ARG_LIST@43..49
+          L_PAREN@43..44 "("
+          DOT_EXPR@44..45
+            IDENT@44..45 "."
+          COMMA@45..46 ","
+          WHITESPACE@46..47 " "
+          LITERAL@47..48
+            NUMBER@47..48 "8"
+          R_PAREN@48..49 ")"
+      WHITESPACE@49..50 " "
+      MINUS@50..51 "-"
+      WHITESPACE@51..52 " "
+      CALL_EXPR@52..63
+        IDENT@52..56 "ADDR"
+        ARG_LIST@56..63
+          L_PAREN@56..57 "("
+          NAME_REF@57..62
+            IDENT@57..62 ".text"
+          R_PAREN@62..63 ")"
+    SEMICOLON@63..64 ";"
+  WHITESPACE@64..65 "\n"
+  ASSIGNMENT@65..74
+    NAME_REF@65..66
+      IDENT@65..66 "z"
+    WHITESPACE@66..67 " "
+    EQ@67..68 "="
+    WHITESPACE@68..69 " "
+    PREFIX_EXPR@69..73
+      MINUS@69..70 "-"
+      PREFIX_EXPR@70..73
+        TILDE@70..71 "~"
+        PREFIX_EXPR@71..73
+          BANG@71..72 "!"
+          LITERAL@72..73
+            NUMBER@72..73 "1"
+    SEMICOLON@73..74 ";"
+  WHITESPACE@74..75 "\n"
+  ASSIGNMENT@75..83
+    NAME_REF@75..76
+      IDENT@75..76 "w"
+    WHITESPACE@76..77 " "
+    EQ@77..78 "="
+    WHITESPACE@78..79 " "
+    PAREN_EXPR@79..82
+      L_PAREN@79..80 "("
+      NAME_REF@80..81
+        IDENT@80..81 "a"
+      R_PAREN@81..82 ")"
+    SEMICOLON@82..83 ";"
+  WHITESPACE@83..84 "\n"
+  ASSIGNMENT@84..106
+    NAME_REF@84..85
+      IDENT@84..85 "v"
+    WHITESPACE@85..86 " "
+    EQ@86..87 "="
+    WHITESPACE@87..88 " "
+    TERNARY_EXPR@88..105
+      NAME_REF@88..89
+        IDENT@88..89 "a"
+      WHITESPACE@89..90 " "
+      QUESTION@90..91 "?"
+      WHITESPACE@91..92 " "
+      NAME_REF@92..93
+        IDENT@92..93 "b"
+      WHITESPACE@93..94 " "
+      COLON@94..95 ":"
+      WHITESPACE@95..96 " "
+      TERNARY_EXPR@96..105
+        NAME_REF@96..97
+          IDENT@96..97 "c"
+        WHITESPACE@97..98 " "
+        QUESTION@98..99 "?"
+        WHITESPACE@99..100 " "
+        NAME_REF@100..101
+          IDENT@100..101 "d"
+        WHITESPACE@101..102 " "
+        COLON@102..103 ":"
+        WHITESPACE@103..104 " "
+        NAME_REF@104..105
+          IDENT@104..105 "e"
+    SEMICOLON@105..106 ";"
+  WHITESPACE@106..107 "\n"
+  ASSIGNMENT@107..155
+    NAME_REF@107..108
+      IDENT@107..108 "u"
+    WHITESPACE@108..109 " "
+    EQ@109..110 "="
+    WHITESPACE@110..111 " "
+    BIN_EXPR@111..154
+      BIN_EXPR@111..144
+        CALL_EXPR@111..132
+          IDENT@111..119 "CONSTANT"
+          ARG_LIST@119..132
+            L_PAREN@119..120 "("
+            NAME_REF@120..131
+              IDENT@120..131 "MAXPAGESIZE"
+            R_PAREN@131..132 ")"
+        WHITESPACE@132..133 " "
+        PIPE@133..134 "|"
+        WHITESPACE@134..135 " "
+        BIN_EXPR@135..144
+          BIN_EXPR@135..140
+            NAME_REF@135..136
+              IDENT@135..136 "a"
+            WHITESPACE@136..137 " "
+            AMP@137..138 "&"
+            WHITESPACE@138..139 " "
+            NAME_REF@139..140
+              IDENT@139..140 "b"
+          WHITESPACE@140..141 " "
+          CARET@141..142 "^"
+          WHITESPACE@142..143 " "
+          NAME_REF@143..144
+            IDENT@143..144 "c"
+      WHITESPACE@144..145 " "
+      PIPE2@145..147 "||"
+      WHITESPACE@147..148 " "
+      BIN_EXPR@148..154
+        NAME_REF@148..149
+          IDENT@148..149 "d"
+        WHITESPACE@149..150 " "
+        AMP2@150..152 "&&"
+        WHITESPACE@152..153 " "
+        NAME_REF@153..154
+          IDENT@153..154 "e"
+    SEMICOLON@154..155 ";"
+  WHITESPACE@155..156 "\n"
+  ASSIGNMENT@156..192
+    DOT_EXPR@156..157
+      IDENT@156..157 "."
+    WHITESPACE@157..158 " "
+    EQ@158..159 "="
+    WHITESPACE@159..160 " "
+    CALL_EXPR@160..191
+      IDENT@160..173 "SEGMENT_START"
+      ARG_LIST@173..191
+        L_PAREN@173..174 "("
+        LITERAL@174..180
+          STRING@174..180 "\"text\""
+        COMMA@180..181 ","
+        WHITESPACE@181..182 " "
+        LITERAL@182..190
+          NUMBER@182..190 "0x400000"
+        R_PAREN@190..191 ")"
+    SEMICOLON@191..192 ";"
+  WHITESPACE@192..193 "\n"

@@ -74,6 +74,21 @@ pub enum SyntaxKind {
     ERROR_NODE,
     /// A name-like word: a quoted string or adjacent tokens such as `/usr/lib/crt1.o`.
     NAME,
+    /// `lhs op rhs`.
+    BIN_EXPR,
+    /// `- ! ~` followed by an operand.
+    PREFIX_EXPR,
+    /// `cond ? then : else`.
+    TERNARY_EXPR,
+    PAREN_EXPR,
+    /// `FUNC(args)`: an `IDENT` and an `ARG_LIST`.
+    CALL_EXPR,
+    /// A symbol or section name used as a value or assignment target.
+    NAME_REF,
+    /// A `NUMBER` or `STRING`.
+    LITERAL,
+    /// The location counter `.`.
+    DOT_EXPR,
 
     /// Not a kind: the number of kinds. New kinds go above this line.
     #[doc(hidden)]

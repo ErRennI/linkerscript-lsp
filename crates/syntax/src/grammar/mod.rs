@@ -43,6 +43,12 @@ const TOP_LEVEL: &[(&str, Cmd)] = &[
     ("FORCE_COMMON_ALLOCATION", Cmd::Bare),
     ("INHIBIT_COMMON_ALLOCATION", Cmd::Bare),
     ("FORCE_GROUP_ALLOCATION", Cmd::Bare),
+    // Legacy commands, accepted without errors.
+    ("MAP", Cmd::Paren),
+    ("HLL", Cmd::Paren),
+    ("SYSLIB", Cmd::Paren),
+    ("FLOAT", Cmd::Bare),
+    ("NOFLOAT", Cmd::Bare),
     ("INCLUDE", Cmd::Include),
     ("INSERT", Cmd::Insert),
     ("REGION_ALIAS", Cmd::RegionAlias),
@@ -85,11 +91,19 @@ fn top_level_cmd(p: &Parser) -> Option<Cmd> {
 /// `(` if it takes one. Requiring the opener keeps names such as
 /// `INPUT(TARGET)` from being mistaken for commands during recovery.
 pub(crate) fn at_command_start(p: &Parser) -> bool {
+    // `HIDDEN = 5;` is an assignment to a symbol that happens to be named
+    // like a keyword.
+    if ASSIGN_OPS.contains(&p.nth(1)) {
+        return false;
+    }
     match top_level_cmd(p) {
         None => false,
         Some(Cmd::Block(_)) => p.nth(1) == L_CURLY,
         Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Assert | Cmd::Provide) => p.nth(1) == L_PAREN,
-        Some(Cmd::Bare | Cmd::Include | Cmd::Insert) => true,
+        // Without an opener, a keyword in an argument list such as
+        // `EXTERN(INCLUDE)` is only a name; it starts a command unless
+        // the list ends or goes on right after it.
+        Some(Cmd::Bare | Cmd::Include | Cmd::Insert) => !matches!(p.nth(1), R_PAREN | COMMA),
     }
 }
 
@@ -97,6 +111,7 @@ fn top_level_item(p: &mut Parser) {
     match p.current() {
         SEMICOLON => p.bump(SEMICOLON),
         R_CURLY => p.err_and_bump("unmatched `}`"),
+        IDENT if ASSIGN_OPS.contains(&p.nth(1)) => assignment_stmt(p),
         _ => match top_level_cmd(p) {
             Some(Cmd::Block(kind)) => block_command(p, kind),
             Some(Cmd::Paren) => paren_command(p, COMMAND),
@@ -106,7 +121,6 @@ fn top_level_item(p: &mut Parser) {
             Some(Cmd::RegionAlias) => paren_command(p, REGION_ALIAS_CMD),
             Some(Cmd::Assert) => assert_cmd(p),
             Some(Cmd::Provide) => assignment_stmt(p),
-            None if p.at(IDENT) && ASSIGN_OPS.contains(&p.nth(1)) => assignment_stmt(p),
             None => p.err_recover("expected a command or assignment", &[]),
         },
     }
@@ -225,7 +239,8 @@ fn assert_cmd(p: &mut Parser) {
 /// `PROVIDE_HIDDEN`, `HIDDEN`) as a `PROVIDE` around one; ended by `;` or `,`.
 fn assignment_stmt(p: &mut Parser) {
     let m = p.start();
-    let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) {
+    let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) && !ASSIGN_OPS.contains(&p.nth(1))
+    {
         p.bump(IDENT);
         if p.expect(L_PAREN) {
             let inner = p.start();
@@ -246,7 +261,10 @@ fn assignment_stmt(p: &mut Parser) {
 
 /// `sym op expr`; with `only_eq` (inside `PROVIDE`), the operator must be `=`.
 fn assignment(p: &mut Parser, only_eq: bool) {
-    let has_target = p.eat(IDENT);
+    let has_target = p.at(IDENT);
+    if has_target {
+        expr::target(p);
+    }
     if !p.at_any(ASSIGN_OPS) {
         p.error(if has_target {
             "expected `=`"
