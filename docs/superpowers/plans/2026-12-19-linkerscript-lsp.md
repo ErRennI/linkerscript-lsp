@@ -50,6 +50,7 @@ crates/analysis/src/
   workspace.rs    # dosyalar + INCLUDE grafiği
   eval.rs         # ifade değerlendirici
   docs.rs         # anahtar kelime/fonksiyon belge tablosu
+  known_symbols.rs # cortex-m-rt / riscv-rt sembolleri
   diagnostics.rs, completion.rs, hover.rs, navigation.rs,
   symbols.rs, folding.rs, semantic_tokens.rs, format.rs,
   inlay.rs, signature.rs
@@ -202,7 +203,11 @@ MEMORY: `name [(attrs)] : (ORIGIN|org|o) = expr , (LENGTH|len|l) = expr`; virgü
 
 ### Task 6: Tipli AST + gerçek dünya derlemi
 
-**Files:** Create `crates/syntax/src/ast.rs`, `crates/syntax/tests/corpus.rs`, `crates/syntax/tests/corpus/{stm32f4.ld, zephyr_like.ld, linux_vmlinux_like.lds, gnu_ld_default_x86_64.x, riscv_baremetal.ld, avr.x}`
+**Files:** Create `crates/syntax/src/ast.rs`, `crates/syntax/tests/corpus.rs`, `crates/syntax/tests/corpus/{stm32f4.ld, zephyr_like.ld, linux_vmlinux_like.lds, gnu_ld_default_x86_64.x, riscv_baremetal.ld, avr.x, cortex_m_rt_link.x, cortex_m_memory.x, riscv_rt_link.x}`; Modify `crates/syntax/src/grammar/expr.rs` (ASSERT ifade olarak)
+
+**Ek gereksinimler (Rust gömülü):**
+- `ASSERT(expr, "msg")` ifade konumunda da geçerli (`. = ASSERT(…);`, `x = ASSERT(…);`) → `CALL_EXPR` (argümanlar: ifade + LITERAL). Linux vmlinux.lds ve cortex-m-rt bunu kullanır.
+- `cortex_m_rt_link.x`, `riscv_rt_link.x`: cortex-m-rt / riscv-rt `link.x` yapısını taklit eder (vektör tablosu, `KEEP(*(.vector_table.reset_vector))`, `*(.text .text.*)`, `PROVIDE(Handler = DefaultHandler)` listeleri, `EXTERN(__EXCEPTIONS)`, `INCLUDE memory.x`, `INCLUDE device.x`, `. = ASSERT(…)` ve üst düzey `ASSERT`'ler, `.uninit (NOLOAD) : ALIGN(4)`, `INSERT AFTER`). Yapı uygulama sırasında crate kaynaklarına (github.com/rust-embedded/cortex-m, rust-embedded/riscv — anonim git okuma çalışıyor) bakılarak doğrulanır; metin birebir kopyalanmaz. `cortex_m_memory.x`: tipik kullanıcı `memory.x` (MEMORY + `_stack_start` gibi atamalar).
 
 **Interfaces:**
 - Produces (`ast` modülü): `trait AstNode { fn cast(SyntaxNode) -> Option<Self>; fn syntax(&self) -> &SyntaxNode; }`; tipler: `Script, MemoryRegion, OutputSection, Overlay, Phdr, VersionNode, Assignment, Provide, IncludeCmd, RegionAlias, RegionRef, LmaRegionRef, PhdrRef, CallExpr, NameRef, Name, Literal, Expr (enum)`. Erişimciler: `Script::items()`, `MemoryRegion::{name(), attrs(), origin() -> Option<Expr>, length() -> Option<Expr>}`, `OutputSection::{name(), region() , lma_region(), phdrs(), body()}`, `Assignment::{target() -> Option<NameRef>, op() -> Option<SyntaxToken>, value() -> Option<Expr>, is_provide(), is_hidden()}`, `CallExpr::{func_name() -> String, args()}`, `IncludeCmd::path() -> Option<String>`, `Name::text()`, `NameRef::text()`.
@@ -220,6 +225,8 @@ Derlem dosyaları elle yazılır, gerçek scriptlerin tipik yapılarını taklit
     assert_eq!(r.attrs().as_deref(), Some("xrw"));
 }
 #[test] fn ast_output_section_regions() { /* `.data : {} >RAM AT> FLASH` → region()=="RAM", lma_region()=="FLASH" */ }
+#[test] fn assert_as_expression() { /* `SECTIONS { . = ASSERT(. <= 0x1000, "too big"); }` ve `x = ASSERT(1, "m");` → hata yok, CALL_EXPR */ }
+#[test] fn glob_section_patterns() { /* `*(.text .text.*)`, `*(.rodata .rodata.*)`, `KEEP(*(.init_array.*))`, `*(.text.[ab]*)` → hata yok; SECTION_PATTERN metinleri ".text", ".text.*" … */ }
 ```
 
 - [ ] **Step 2: FAIL** · **Step 3: AST'yi uygula; derlem hatası çıkarsa grammar'ı düzelt** · **Step 4: PASS** · **Step 5: Commit** `syntax: typed AST and corpus`
@@ -296,7 +303,9 @@ Sayı kuralları: `0x`/`0X` onaltılık; baştaki `0` sekizlik; sonek `h|H` onal
   - `docs.rs`: `struct KeywordDoc { name: &'static str, kind: DocKind /*Command|Function|SectionKeyword|MemoryAttr*/, signature: &'static str, min_args: u8, max_args: u8, doc: &'static str }`; `fn lookup(name: &str) -> Option<&'static KeywordDoc>`; `fn all() -> &'static [KeywordDoc]`. Tasarımdaki tüm komut ve fonksiyonlar listede; belge metni 1–3 Türkçe değil **İngilizce** cümle (GNU ld kılavuzu terminolojisiyle, kullanıcı başka editörlerde de kullanabilsin — uygulayıcı çağrısı).
   - `enum Severity { Error, Warning, Hint }`; `struct Diagnostic { range: TextRange, severity, code: &'static str, message: String }`; `fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic>` (yalnızca `file` içindeki aralıklar).
 
-Kodlar ve önem: `syntax` (Error), `undefined-region` (Error), `undefined-phdr` (Error), `overlapping-regions` (Warning, yalnız her iki bölge de tam değerlendirilebiliyorsa), `duplicate-region` (Error), `duplicate-section` (Warning), `include-not-found` (Error), `undefined-symbol` (Warning; `ENTRY`, `EXTERN`, `DEFINED(x)` içinde, `PROVIDE` ve GNU ld'nin örtük sembolleri için uyarı yok), `unknown-function` (Error: `IDENT(` ifadede ve `docs::lookup` yok), `arg-count` (Error), `invalid-number` (Error).
+Kodlar ve önem: `syntax` (Error), `undefined-region` (Error; dosyanın `include_closure`'ünde çözülemeyen INCLUDE varsa Warning), `undefined-phdr` (aynı kural), `overlapping-regions` (Warning, yalnız her iki bölge de tam değerlendirilebiliyorsa), `duplicate-region` (Error), `duplicate-section` (Warning), `include-not-found` (Warning — dosya `-L` yolundan veya Rust `OUT_DIR`'dan gelebilir), `undefined-symbol` (Warning; `.`, `ENTRY`, `EXTERN`, `DEFINED(x)` içi, `PROVIDE` hedefleri, `TYPE = SHT_*` ve `known_symbols` listesindekiler için uyarı yok), `unknown-function` (Error: `IDENT(` ifadede ve `docs::lookup` yok), `arg-count` (Error), `invalid-number` (Error).
+
+`src/known_symbols.rs`: `struct KnownSymbol { name: &'static str, source: &'static str /* "cortex-m-rt" | "riscv-rt" */, doc: &'static str }`; `fn lookup_known(name: &str) -> Option<&'static KnownSymbol>`. İçerik: cortex-m-rt ve riscv-rt'nin Rust kodunda tanımlayıp linker scriptinin kullandığı semboller (ör. `Reset`, `DefaultHandler_`, `__pre_init`, `__EXCEPTIONS`, `__INTERRUPTS`, `__RESET_VECTOR`, istisna işleyici adları; riscv-rt'de `_start`, `_start_trap`, `_mp_hook`, `_setup_interrupts` vb.) — liste uygulama sırasında crate kaynaklarından (`#[no_mangle]` / `#[export_name]`, `extern "C"` tanımları) çıkarılır, tahminle yazılmaz. Task 11 hover'ı bu sembollerde `source` + `doc` gösterir.
 
 - [ ] **Step 1: Testler** — her kod için bir pozitif ve bir negatif test; ayrıca:
 
@@ -308,6 +317,10 @@ Kodlar ve önem: `syntax` (Error), `undefined-region` (Error), `undefined-phdr` 
 #[test] fn touching_not_overlap() { assert_codes("MEMORY{A:o=0,l=0x100 B:o=0x100,l=0x100}", &[]); }
 #[test] fn undefined_symbol_is_warning() {}
 #[test] fn region_from_include() { /* bölge INCLUDE edilen dosyada → hata yok */ }
+#[test] fn include_not_found_is_warning() {}
+#[test] fn unresolved_include_downgrades_undefined_region() { /* `INCLUDE memory.x` (yok) + `>FLASH` → undefined-region Warning, Error değil */ }
+#[test] fn cortex_m_rt_symbols_not_warned() { /* `PROVIDE(NonMaskableInt = DefaultHandler); EXTERN(__EXCEPTIONS); ENTRY(Reset);` + `x = __pre_init;` → undefined-symbol yok */ }
+#[test] fn rust_corpus_no_errors() { /* cortex_m_rt_link.x yanında cortex_m_memory.x `memory.x` adıyla aynı dizinde → Severity::Error yok; device.x eksik → yalnız Warning */ }
 ```
 
 - [ ] **Step 2: FAIL** · **Step 3: Uygula** · **Step 4: PASS** · **Step 5: Commit** `analysis: keyword docs and diagnostics`
@@ -438,3 +451,22 @@ Yetenekler: tam metin senkronizasyonu; `completion` (tetikleyiciler `>`, `(`, `:
 - [ ] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` — hepsi temiz.
 - [ ] `cargo install --path crates/lsp --root <scratch>` ve ikiliyi smoke testiyle bir derlem dosyasında çalıştır: tanılama 0 hata.
 - [ ] Commit `chore: final verification fixes` (gerekirse).
+
+---
+
+### Task 17: Ölçüme dayalı optimizasyon
+
+**Files:** Create `crates/analysis/benches/analysis.rs` (`criterion`, dev-dep), `crates/syntax/benches/parse.rs`, `crates/analysis/tests/perf_inputs.rs` (büyük girdi üreticisi); Modify `Cargo.toml` (`[profile.release] lto = "fat", codegen-units = 1, strip = true`), `crates/analysis/src/{lib.rs,workspace.rs,model.rs}` ve ölçümün gösterdiği sıcak noktalar.
+
+**Interfaces:**
+- Consumes: tüm `analysis` API'si (değişmez — optimizasyon dışarıdan görünen davranışı değiştirmez).
+- Produces: `fn generate_large_script(lines: usize) -> String` (test/bench yardımcısı; MEMORY + yüzlerce çıktı bölümü + atamalar + INCLUDE zinciri).
+
+Ölçümler (önce/sonra tablo halinde rapora): (a) `parse` 50 000 satır; (b) `diagnostics` 50 000 satır; (c) tipik dosyada (stm32f4.ld, cortex_m_rt_link.x) tek karakter düzenleme → `set_file` + `diagnostics` + `completions`; (d) 20 dosyalık INCLUDE zincirinde bir dosya değişince yeniden hesap. Hedef: (c) < 10 ms (release). Önbellek: `set_file` yalnız o dosyanın ve `include_closure`'ündeki dosyaların modelini geçersiz kılar.
+
+- [ ] **Step 1: Bench + girdi üreticisi; temel ölçümleri al** (`cargo bench -p analysis`, `cargo bench -p syntax`) — rapora yaz.
+- [ ] **Step 2: Test** — `cache_invalidation_scoped`: iki bağımsız dosya; birini değiştir → diğerinin `Arc<Model>`'i aynı işaretçi (`Arc::ptr_eq`). `edit_latency_budget` (yalnız `--release` ile, `#[ignore]` değil ama debug'da atlanır): (c) senaryosu < 10 ms.
+- [ ] **Step 3: FAIL → önbellek kapsamını daralt → PASS.**
+- [ ] **Step 4: Profil** (`cargo flamegraph` yoksa `perf`) ile en pahalı 3 noktayı bul, her biri için ayrı commit; her commit sonrası bench + `cargo test --workspace` yeşil.
+- [ ] **Step 5: Release profili** — LTO/codegen-units/strip; ikili boyutu öncesi/sonrası.
+- [ ] **Step 6: Commit** `perf: scoped cache invalidation, release profile, hot-path fixes`

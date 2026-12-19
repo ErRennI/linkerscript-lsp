@@ -79,9 +79,12 @@ Kullanıcı 1. yaklaşımı seçti (A + 1).
 - **Tanılama (diagnostics):** sözdizimi hataları (toleranslı, devam eder);
   tanımsız bellek bölgesi (`>REGION`, `AT>`, `REGION_ALIAS`); tanımsız PHDR;
   örtüşen MEMORY bölgeleri (sabit değerlendirilebiliyorsa); yinelenen MEMORY /
-  çıktı bölümü adları (uyarı); `INCLUDE` dosyası bulunamadı; dosyada hiç
-  tanımlanmamış sembol kullanımı (uyarı — semboller nesne dosyalarından gelebilir);
-  bilinmeyen fonksiyon/yanlış argüman sayısı.
+  çıktı bölümü adları (uyarı); `INCLUDE` dosyası bulunamadı (uyarı — dosya
+  linker'ın `-L` arama yolundan ya da derleme çıktısından, ör. Rust `OUT_DIR`,
+  gelebilir); dosyada hiç tanımlanmamış sembol kullanımı (uyarı — semboller
+  nesne dosyalarından gelebilir); bilinmeyen fonksiyon/yanlış argüman sayısı.
+  Bir dosyada çözülemeyen `INCLUDE` varsa, tanımsız bölge/PHDR hataları da
+  uyarıya düşer (tanım eksik dosyada olabilir).
 - **Tamamlama:** bağlama duyarlı — üst düzey komutlar; `>`/`AT>` sonrası bölge
   adları; `:` sonrası PHDR adları; ifade içinde fonksiyonlar + semboller +
   bölüm adları (`ADDR(`, `SIZEOF(` içinde bölümler; `ORIGIN(`, `LENGTH(` içinde
@@ -95,6 +98,29 @@ Kullanıcı 1. yaklaşımı seçti (A + 1).
 - **Diğer:** katlama aralıkları, anlamsal renklendirme (semantic tokens),
   biçimlendirme (tüm belge), inlay hint (MEMORY bölgelerinin yanında bitiş
   adresi/boyut), imza yardımı (signature help) fonksiyonlar için.
+
+## Rust gömülü projeleri (cortex-m-rt, riscv-rt)
+
+- `memory.x` / `link.x` tarzı dosyalar (`.x` uzantısı) birinci sınıf hedef:
+  bu dosyalardaki tüm yapılar (ör. `. = ASSERT(…)` ifade olarak,
+  `KEEP(*(.vector_table.reset_vector))`, `*(.text .text.*)`, `PROVIDE(X = DefaultHandler)`,
+  `INSERT AFTER`, `EXTERN(__EXCEPTIONS)`) hatasız ayrıştırılır.
+- cortex-m-rt ve riscv-rt'nin Rust kodunda (`#[no_mangle]`, `#[export_name]`)
+  tanımladığı ve linker scriptlerinin kullandığı semboller bilinen semboller
+  listesindedir: bunlar için "tanımsız sembol" uyarısı verilmez; hover'da
+  hangi crate'ten geldiği yazılır. Liste crate kaynaklarından çıkarılır.
+- Bu tarz dosyalar için elle yazılmış derlem örnekleri (birebir kopya değil).
+
+## Performans
+
+- Son aşamada ölçüme dayalı optimizasyon: büyük (≈50 000 satır) ve gerçekçi
+  scriptlerle ayrıştırma, tanılama, tamamlama süreleri ölçülür; hedef, tipik
+  dosyada her düzenlemeden sonra tanılama + tamamlama yanıtının 10 ms altında
+  kalması.
+- Analiz önbelleği yalnızca değişen dosyayı ve onunla INCLUDE bağı olan
+  dosyaları geçersiz kılar.
+- `release` profilinde LTO, `codegen-units = 1`, `strip`.
+- Her optimizasyon öncesi/sonrası ölçümle kanıtlanır.
 
 ## Mimari
 
