@@ -1,0 +1,71 @@
+SCRIPT@0..114
+  SECTIONS_CMD@0..113
+    IDENT@0..8 "SECTIONS"
+    WHITESPACE@8..9 "\n"
+    L_CURLY@9..10 "{"
+    WHITESPACE@10..13 "\n  "
+    OVERLAY_CMD@13..111
+      IDENT@13..20 "OVERLAY"
+      WHITESPACE@20..21 " "
+      SECTION_ADDR@21..27
+        LITERAL@21..27
+          NUMBER@21..27 "0x1000"
+      WHITESPACE@27..28 " "
+      COLON@28..29 ":"
+      WHITESPACE@29..30 " "
+      AT_LMA@30..41
+        IDENT@30..32 "AT"
+        WHITESPACE@32..33 " "
+        L_PAREN@33..34 "("
+        LITERAL@34..40
+          NUMBER@34..40 "0x4000"
+        R_PAREN@40..41 ")"
+      WHITESPACE@41..45 "\n   "
+      L_CURLY@45..46 "{"
+      WHITESPACE@46..52 "\n     "
+      OVERLAY_SECTION@52..76
+        NAME@52..58
+          IDENT@52..58 ".text0"
+        WHITESPACE@58..59 " "
+        SECTION_BODY@59..76
+          L_CURLY@59..60 "{"
+          WHITESPACE@60..61 " "
+          INPUT_SECTION@61..74
+            FILE_PATTERN@61..67
+              IDENT@61..63 "o1"
+              SLASH@63..64 "/"
+              STAR@64..65 "*"
+              IDENT@65..67 ".o"
+            SECTION_PATTERN_LIST@67..74
+              L_PAREN@67..68 "("
+              SECTION_PATTERN@68..73
+                IDENT@68..73 ".text"
+              R_PAREN@73..74 ")"
+          WHITESPACE@74..75 " "
+          R_CURLY@75..76 "}"
+      WHITESPACE@76..82 "\n     "
+      OVERLAY_SECTION@82..106
+        NAME@82..88
+          IDENT@82..88 ".text1"
+        WHITESPACE@88..89 " "
+        SECTION_BODY@89..106
+          L_CURLY@89..90 "{"
+          WHITESPACE@90..91 " "
+          INPUT_SECTION@91..104
+            FILE_PATTERN@91..97
+              IDENT@91..93 "o2"
+              SLASH@93..94 "/"
+              STAR@94..95 "*"
+              IDENT@95..97 ".o"
+            SECTION_PATTERN_LIST@97..104
+              L_PAREN@97..98 "("
+              SECTION_PATTERN@98..103
+                IDENT@98..103 ".text"
+              R_PAREN@103..104 ")"
+          WHITESPACE@104..105 " "
+          R_CURLY@105..106 "}"
+      WHITESPACE@106..110 "\n   "
+      R_CURLY@110..111 "}"
+    WHITESPACE@111..112 "\n"
+    R_CURLY@112..113 "}"
+  WHITESPACE@113..114 "\n"

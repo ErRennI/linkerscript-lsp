@@ -1,0 +1,69 @@
+SCRIPT@0..133
+  SECTIONS_CMD@0..132
+    IDENT@0..8 "SECTIONS"
+    WHITESPACE@8..9 "\n"
+    L_CURLY@9..10 "{"
+    WHITESPACE@10..13 "\n  "
+    OUTPUT_SECTION@13..68
+      NAME@13..18
+        IDENT@13..18 ".text"
+      WHITESPACE@18..19 " "
+      COLON@19..20 ":"
+      WHITESPACE@20..21 " "
+      SECTION_BODY@21..68
+        L_CURLY@21..22 "{"
+        WHITESPACE@22..23 " "
+        INPUT_SECTION@23..66
+          FILE_PATTERN@23..24
+            STAR@23..24 "*"
+          SECTION_PATTERN_LIST@24..66
+            L_PAREN@24..25 "("
+            SORT_SPEC@25..65
+              IDENT@25..37 "SORT_BY_NAME"
+              L_PAREN@37..38 "("
+              SORT_SPEC@38..64
+                IDENT@38..55 "SORT_BY_ALIGNMENT"
+                L_PAREN@55..56 "("
+                SECTION_PATTERN@56..63
+                  IDENT@56..62 ".text."
+                  STAR@62..63 "*"
+                R_PAREN@63..64 ")"
+              R_PAREN@64..65 ")"
+            R_PAREN@65..66 ")"
+        WHITESPACE@66..67 " "
+        R_CURLY@67..68 "}"
+    WHITESPACE@68..71 "\n  "
+    OUTPUT_SECTION@71..130
+      NAME@71..77
+        IDENT@71..77 ".ctors"
+      WHITESPACE@77..78 " "
+      COLON@78..79 ":"
+      WHITESPACE@79..80 " "
+      SECTION_BODY@80..130
+        L_CURLY@80..81 "{"
+        WHITESPACE@81..82 " "
+        INPUT_SECTION@82..128
+          FILE_PATTERN@82..83
+            STAR@82..83 "*"
+          SECTION_PATTERN_LIST@83..128
+            L_PAREN@83..84 "("
+            EXCLUDE_FILE@84..120
+              IDENT@84..96 "EXCLUDE_FILE"
+              L_PAREN@96..97 "("
+              FILE_PATTERN@97..106
+                STAR@97..98 "*"
+                IDENT@98..106 "crtend.o"
+              WHITESPACE@106..107 " "
+              FILE_PATTERN@107..119
+                STAR@107..108 "*"
+                IDENT@108..119 "otherfile.o"
+              R_PAREN@119..120 ")"
+            WHITESPACE@120..121 " "
+            SECTION_PATTERN@121..127
+              IDENT@121..127 ".ctors"
+            R_PAREN@127..128 ")"
+        WHITESPACE@128..129 " "
+        R_CURLY@129..130 "}"
+    WHITESPACE@130..131 "\n"
+    R_CURLY@131..132 "}"
+  WHITESPACE@132..133 "\n"

@@ -110,6 +110,62 @@ pub enum SyntaxKind {
     /// `extern "C++" { scopes } ;` inside a version node.
     VERSION_EXTERN,
 
+    /// `name [addr] [(type)] : [attributes] { body } [>region] [AT>region]
+    /// [:phdr...] [=fill]` inside `SECTIONS`; the name is a `NAME`.
+    OUTPUT_SECTION,
+    /// The address expression before an output section's `:`.
+    SECTION_ADDR,
+    /// `(NOLOAD)`, `(DSECT)`, `(COPY)`, `(INFO)`, `(OVERLAY)`, `(READONLY)`,
+    /// `(TYPE = expr)` or `(READONLY (TYPE = expr))`.
+    SECTION_TYPE,
+    /// `AT(expr)`: the load address of an output section or overlay.
+    AT_LMA,
+    /// `ALIGN(expr)` after an output section's `:`.
+    ALIGN_SPEC,
+    ALIGN_WITH_INPUT,
+    /// `SUBALIGN(expr)`.
+    SUBALIGN_SPEC,
+    /// `ONLY_IF_RO`, `ONLY_IF_RW` or `SPECIAL`.
+    SECTION_CONSTRAINT,
+    /// `{ statements and input section descriptions }` of an output or
+    /// overlay section.
+    SECTION_BODY,
+    /// `>region`: a `NAME_REF` to the memory region a section is placed in.
+    REGION_REF,
+    /// `AT>region`: a `NAME_REF` to the memory region of a section's load address.
+    LMA_REGION_REF,
+    /// `:phdr`: a `NAME_REF` to a segment.
+    PHDR_REF,
+    /// `=expr` after a section's body: the fill pattern.
+    FILL_EXPR,
+    /// `[INPUT_SECTION_FLAGS(...)] [EXCLUDE_FILE(...)] file [(sections)]`.
+    INPUT_SECTION,
+    /// A file name pattern such as `*`, `foo-bar.o` or `libc.a:printf.o`.
+    FILE_PATTERN,
+    /// A section name pattern such as `.text.*` or `COMMON`.
+    SECTION_PATTERN,
+    /// `INPUT_SECTION_FLAGS(flag & !flag ...)`.
+    INPUT_SECTION_FLAGS,
+    /// `EXCLUDE_FILE(file patterns)`, applying to the pattern after it.
+    EXCLUDE_FILE,
+    /// The parenthesized section patterns of an input section description.
+    SECTION_PATTERN_LIST,
+    /// `SORT_BY_NAME(...)`, `SORT_BY_ALIGNMENT(...)`, `SORT_BY_INIT_PRIORITY(...)`,
+    /// `SORT_NONE(...)`, `SORT(...)` or `REVERSE(...)` around patterns; may nest.
+    SORT_SPEC,
+    /// `KEEP(input section descriptions)`.
+    KEEP,
+    /// `BYTE(expr)`, `SHORT(expr)`, `LONG(expr)`, `QUAD(expr)` or `SQUAD(expr)`.
+    DATA_CMD,
+    /// `FILL(expr)`.
+    FILL_CMD,
+    CREATE_OBJECT_SYMBOLS,
+    CONSTRUCTORS,
+    /// `OVERLAY [start] : [NOCROSSREFS] [AT(lma)] { overlay sections } ...`.
+    OVERLAY_CMD,
+    /// `name { body } [:phdr...] [=fill]` inside `OVERLAY`; the name is a `NAME`.
+    OVERLAY_SECTION,
+
     /// Not a kind: the number of kinds. New kinds go above this line.
     #[doc(hidden)]
     __LAST,

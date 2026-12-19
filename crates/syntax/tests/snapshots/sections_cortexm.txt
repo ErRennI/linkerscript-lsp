@@ -1,0 +1,183 @@
+SCRIPT@0..253
+  SECTIONS_CMD@0..252
+    IDENT@0..8 "SECTIONS"
+    WHITESPACE@8..9 "\n"
+    L_CURLY@9..10 "{"
+    WHITESPACE@10..13 "\n  "
+    OUTPUT_SECTION@13..58
+      NAME@13..24
+        IDENT@13..24 ".isr_vector"
+      WHITESPACE@24..25 " "
+      COLON@25..26 ":"
+      WHITESPACE@26..27 " "
+      SECTION_BODY@27..51
+        L_CURLY@27..28 "{"
+        WHITESPACE@28..29 " "
+        KEEP@29..49
+          IDENT@29..33 "KEEP"
+          L_PAREN@33..34 "("
+          INPUT_SECTION@34..48
+            FILE_PATTERN@34..35
+              STAR@34..35 "*"
+            SECTION_PATTERN_LIST@35..48
+              L_PAREN@35..36 "("
+              SECTION_PATTERN@36..47
+                IDENT@36..47 ".isr_vector"
+              R_PAREN@47..48 ")"
+          R_PAREN@48..49 ")"
+        WHITESPACE@49..50 " "
+        R_CURLY@50..51 "}"
+      WHITESPACE@51..52 " "
+      REGION_REF@52..58
+        GT@52..53 ">"
+        NAME_REF@53..58
+          IDENT@53..58 "FLASH"
+    WHITESPACE@58..61 "\n  "
+    OUTPUT_SECTION@61..131
+      NAME@61..66
+        IDENT@61..66 ".text"
+      WHITESPACE@66..67 " "
+      COLON@67..68 ":"
+      WHITESPACE@68..71 "\n  "
+      SECTION_BODY@71..124
+        L_CURLY@71..72 "{"
+        WHITESPACE@72..77 "\n    "
+        INPUT_SECTION@77..86
+          FILE_PATTERN@77..78
+            STAR@77..78 "*"
+          SECTION_PATTERN_LIST@78..86
+            L_PAREN@78..79 "("
+            SECTION_PATTERN@79..85
+              IDENT@79..84 ".text"
+              STAR@84..85 "*"
+            R_PAREN@85..86 ")"
+        WHITESPACE@86..91 "\n    "
+        ASSIGNMENT@91..104
+          DOT_EXPR@91..92
+            IDENT@91..92 "."
+          WHITESPACE@92..93 " "
+          EQ@93..94 "="
+          WHITESPACE@94..95 " "
+          CALL_EXPR@95..103
+            IDENT@95..100 "ALIGN"
+            ARG_LIST@100..103
+              L_PAREN@100..101 "("
+              LITERAL@101..102
+                NUMBER@101..102 "4"
+              R_PAREN@102..103 ")"
+          SEMICOLON@103..104 ";"
+        WHITESPACE@104..109 "\n    "
+        ASSIGNMENT@109..120
+          NAME_REF@109..115
+            IDENT@109..115 "_etext"
+          WHITESPACE@115..116 " "
+          EQ@116..117 "="
+          WHITESPACE@117..118 " "
+          DOT_EXPR@118..119
+            IDENT@118..119 "."
+          SEMICOLON@119..120 ";"
+        WHITESPACE@120..123 "\n  "
+        R_CURLY@123..124 "}"
+      WHITESPACE@124..125 " "
+      REGION_REF@125..131
+        GT@125..126 ">"
+        NAME_REF@126..131
+          IDENT@126..131 "FLASH"
+    WHITESPACE@131..134 "\n  "
+    OUTPUT_SECTION@134..182
+      NAME@134..139
+        IDENT@134..139 ".data"
+      WHITESPACE@139..140 " "
+      COLON@140..141 ":"
+      WHITESPACE@141..142 " "
+      AT_LMA@142..153
+        IDENT@142..144 "AT"
+        L_PAREN@144..145 "("
+        NAME_REF@145..152
+          IDENT@145..152 "_sidata"
+        R_PAREN@152..153 ")"
+      WHITESPACE@153..154 " "
+      SECTION_BODY@154..167
+        L_CURLY@154..155 "{"
+        WHITESPACE@155..156 " "
+        INPUT_SECTION@156..165
+          FILE_PATTERN@156..157
+            STAR@156..157 "*"
+          SECTION_PATTERN_LIST@157..165
+            L_PAREN@157..158 "("
+            SECTION_PATTERN@158..164
+              IDENT@158..163 ".data"
+              STAR@163..164 "*"
+            R_PAREN@164..165 ")"
+        WHITESPACE@165..166 " "
+        R_CURLY@166..167 "}"
+      WHITESPACE@167..168 " "
+      REGION_REF@168..172
+        GT@168..169 ">"
+        NAME_REF@169..172
+          IDENT@169..172 "RAM"
+      WHITESPACE@172..173 " "
+      LMA_REGION_REF@173..182
+        IDENT@173..175 "AT"
+        GT@175..176 ">"
+        WHITESPACE@176..177 " "
+        NAME_REF@177..182
+          IDENT@177..182 "FLASH"
+    WHITESPACE@182..185 "\n  "
+    OUTPUT_SECTION@185..219
+      NAME@185..189
+        IDENT@185..189 ".bss"
+      WHITESPACE@189..190 " "
+      SECTION_TYPE@190..198
+        L_PAREN@190..191 "("
+        IDENT@191..197 "NOLOAD"
+        R_PAREN@197..198 ")"
+      WHITESPACE@198..199 " "
+      COLON@199..200 ":"
+      WHITESPACE@200..201 " "
+      SECTION_BODY@201..214
+        L_CURLY@201..202 "{"
+        WHITESPACE@202..203 " "
+        INPUT_SECTION@203..212
+          FILE_PATTERN@203..204
+            STAR@203..204 "*"
+          SECTION_PATTERN_LIST@204..212
+            L_PAREN@204..205 "("
+            SECTION_PATTERN@205..211
+              IDENT@205..211 "COMMON"
+            R_PAREN@211..212 ")"
+        WHITESPACE@212..213 " "
+        R_CURLY@213..214 "}"
+      WHITESPACE@214..215 " "
+      REGION_REF@215..219
+        GT@215..216 ">"
+        NAME_REF@216..219
+          IDENT@216..219 "RAM"
+    WHITESPACE@219..222 "\n  "
+    OUTPUT_SECTION@222..250
+      NAME@222..231
+        SLASH@222..223 "/"
+        IDENT@223..230 "DISCARD"
+        SLASH@230..231 "/"
+      WHITESPACE@231..232 " "
+      COLON@232..233 ":"
+      WHITESPACE@233..234 " "
+      SECTION_BODY@234..250
+        L_CURLY@234..235 "{"
+        WHITESPACE@235..236 " "
+        INPUT_SECTION@236..248
+          FILE_PATTERN@236..242
+            IDENT@236..242 "libc.a"
+          WHITESPACE@242..243 " "
+          SECTION_PATTERN_LIST@243..248
+            L_PAREN@243..244 "("
+            WHITESPACE@244..245 " "
+            SECTION_PATTERN@245..246
+              STAR@245..246 "*"
+            WHITESPACE@246..247 " "
+            R_PAREN@247..248 ")"
+        WHITESPACE@248..249 " "
+        R_CURLY@249..250 "}"
+    WHITESPACE@250..251 "\n"
+    R_CURLY@251..252 "}"
+  WHITESPACE@252..253 "\n"

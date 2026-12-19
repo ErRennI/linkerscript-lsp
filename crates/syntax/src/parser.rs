@@ -45,6 +45,11 @@ pub(crate) struct Parser<'t> {
     /// Current nesting of recursive constructs; see [`Parser::enter`].
     depth: u32,
     depth_error_reported: bool,
+    /// Whether an error has been reported at the end of the input; see
+    /// [`Parser::error`].
+    eof_error_reported: bool,
+    /// The error reported last; see [`Parser::push_error`].
+    last_error: Option<SyntaxError>,
 }
 
 impl<'t> Parser<'t> {
@@ -66,6 +71,8 @@ impl<'t> Parser<'t> {
             steps: Cell::new(0),
             depth: 0,
             depth_error_reported: false,
+            eof_error_reported: false,
+            last_error: None,
         }
     }
 
@@ -115,8 +122,13 @@ impl<'t> Parser<'t> {
 
     /// Text of the current token (empty at `EOF`).
     pub(crate) fn current_text(&self) -> &'t str {
+        self.nth_text(0)
+    }
+
+    /// Text of the `n`-th token ahead (empty past the end).
+    pub(crate) fn nth_text(&self, n: usize) -> &'t str {
         self.tokens
-            .get(self.pos)
+            .get(self.pos + n)
             .map_or("", |&(_, range)| &self.text[range])
     }
 
@@ -129,10 +141,14 @@ impl<'t> Parser<'t> {
     /// Whether the current token directly follows the previous one, with no
     /// whitespace or comment in between.
     pub(crate) fn at_joined(&self) -> bool {
-        match (
-            self.tokens.get(self.pos.wrapping_sub(1)),
-            self.tokens.get(self.pos),
-        ) {
+        self.nth_joined(0)
+    }
+
+    /// Whether the `n`-th token ahead directly follows the token before it,
+    /// with no whitespace or comment in between.
+    pub(crate) fn nth_joined(&self, n: usize) -> bool {
+        let i = self.pos + n;
+        match (self.tokens.get(i.wrapping_sub(1)), self.tokens.get(i)) {
             (Some((_, prev)), Some((_, cur))) => prev.end() == cur.start(),
             _ => false,
         }
@@ -176,8 +192,16 @@ impl<'t> Parser<'t> {
     }
 
     /// Reports a missing construct, as an empty range right after the
-    /// previous token.
+    /// previous token. At the end of the input only the first such error is
+    /// kept: every construct still open there, such as the blocks around
+    /// `*(.text`, is unfinished for the same reason.
     pub(crate) fn error(&mut self, message: &str) {
+        if self.at(EOF) {
+            if self.eof_error_reported {
+                return;
+            }
+            self.eof_error_reported = true;
+        }
         let offset = self
             .tokens
             .get(self.pos.wrapping_sub(1))
@@ -234,11 +258,19 @@ impl<'t> Parser<'t> {
         m.complete(self, ERROR_NODE);
     }
 
+    /// Records an error, unless it repeats the previous one: nested blocks
+    /// left unclosed before the same token each miss their `}` there, and
+    /// one report is enough.
     fn push_error(&mut self, message: &str, range: TextRange) {
-        self.events.push(Event::Error(SyntaxError {
+        let error = SyntaxError {
             message: message.to_string(),
             range,
-        }));
+        };
+        if self.last_error.as_ref() == Some(&error) {
+            return;
+        }
+        self.last_error = Some(error.clone());
+        self.events.push(Event::Error(error));
     }
 
     /// Opens a node at the current position; see [`Marker::complete`].

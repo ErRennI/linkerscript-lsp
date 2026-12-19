@@ -1,0 +1,38 @@
+SCRIPT@0..54
+  SECTIONS_CMD@0..53
+    IDENT@0..8 "SECTIONS"
+    WHITESPACE@8..9 "\n"
+    L_CURLY@9..10 "{"
+    WHITESPACE@10..13 "\n  "
+    OUTPUT_SECTION@13..51
+      NAME@13..18
+        IDENT@13..18 ".text"
+      WHITESPACE@18..19 " "
+      COLON@19..20 ":"
+      WHITESPACE@20..21 " "
+      SECTION_BODY@21..33
+        L_CURLY@21..22 "{"
+        WHITESPACE@22..23 " "
+        INPUT_SECTION@23..31
+          FILE_PATTERN@23..24
+            STAR@23..24 "*"
+          SECTION_PATTERN_LIST@24..31
+            L_PAREN@24..25 "("
+            SECTION_PATTERN@25..30
+              IDENT@25..30 ".text"
+            R_PAREN@30..31 ")"
+        WHITESPACE@31..32 " "
+        R_CURLY@32..33 "}"
+      WHITESPACE@33..34 " "
+      PHDR_REF@34..39
+        COLON@34..35 ":"
+        NAME_REF@35..39
+          IDENT@35..39 "text"
+      WHITESPACE@39..40 " "
+      FILL_EXPR@40..51
+        EQ@40..41 "="
+        LITERAL@41..51
+          NUMBER@41..51 "0x90909090"
+    WHITESPACE@51..52 "\n"
+    R_CURLY@52..53 "}"
+  WHITESPACE@53..54 "\n"

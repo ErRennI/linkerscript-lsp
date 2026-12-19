@@ -43,9 +43,10 @@ fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
     lhs
 }
 
-/// Past the nesting limit: skips the rest of the expression, keeping
-/// brackets balanced, in one `ERROR_NODE` (the error is already reported).
-fn skip_too_deep(p: &mut Parser) {
+/// Past the nesting limit: skips the rest of the expression (or of the
+/// nested section patterns), keeping brackets balanced, in one `ERROR_NODE`
+/// (the error is already reported).
+pub(super) fn skip_too_deep(p: &mut Parser) {
     let m = p.start();
     let mut depth = 0u32;
     loop {

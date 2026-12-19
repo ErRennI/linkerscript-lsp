@@ -84,5 +84,4 @@ error 47..48: unmatched `}`
 error 59..61: only `=` is allowed here
 error 69..69: expected an expression
 error 92..92: expected `LENGTH`
-error 92..92: expected `}`
 error 93..100: unterminated comment

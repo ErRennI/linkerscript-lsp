@@ -53,6 +53,9 @@ const SAMPLES: &[&str] = &[
     "a = ALIGN(",
     "a = b ? c",
     "HIDDEN = 5; EXTERN(INCLUDE)",
+    "SECTIONS { .data 0x100 (NOLOAD) : AT(x) ALIGN(4) { . = 1; KEEP(*(.a)) } >RAM AT>ROM :p =0 }",
+    "SECTIONS { .t : { *(SORT_BY_NAME(EXCLUDE_FILE(a.o) .b*)) libc.a:x.o(.c) LONG(1) } }",
+    "SECTIONS { OVERLAY 0x1000 : AT (0x4000) { .a { o1/*.o(.text) } :p } /DISCARD/ : { * } }",
 ];
 
 #[test]
@@ -561,4 +564,509 @@ fn deep_version_extern_does_not_overflow() {
         "extern \"C\" {".repeat(100_000)
     ));
     parse_on_small_stack(format!("VERSION {{ V {{ {}", "extern {".repeat(100_000)));
+}
+
+/// Texts of the nodes of `kind` in `text`, in source order.
+fn node_texts(text: &str, kind: SyntaxKind) -> Vec<String> {
+    parse(text)
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == kind)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+fn count_nodes(text: &str, kind: SyntaxKind) -> usize {
+    node_texts(text, kind).len()
+}
+
+#[test]
+fn snapshot_sections_cortexm() {
+    check(
+        "sections_cortexm",
+        "SECTIONS\n\
+         {\n\
+         \x20 .isr_vector : { KEEP(*(.isr_vector)) } >FLASH\n\
+         \x20 .text :\n\
+         \x20 {\n\
+         \x20   *(.text*)\n\
+         \x20   . = ALIGN(4);\n\
+         \x20   _etext = .;\n\
+         \x20 } >FLASH\n\
+         \x20 .data : AT(_sidata) { *(.data*) } >RAM AT> FLASH\n\
+         \x20 .bss (NOLOAD) : { *(COMMON) } >RAM\n\
+         \x20 /DISCARD/ : { libc.a ( * ) }\n\
+         }\n",
+    );
+}
+
+#[test]
+fn snapshot_sections_sort() {
+    check(
+        "sections_sort",
+        "SECTIONS\n\
+         {\n\
+         \x20 .text : { *(SORT_BY_NAME(SORT_BY_ALIGNMENT(.text.*))) }\n\
+         \x20 .ctors : { *(EXCLUDE_FILE(*crtend.o *otherfile.o) .ctors) }\n\
+         }\n",
+    );
+}
+
+/// The `OVERLAY` example of the GNU ld manual.
+#[test]
+fn snapshot_overlay() {
+    check(
+        "overlay",
+        "SECTIONS\n\
+         {\n\
+         \x20 OVERLAY 0x1000 : AT (0x4000)\n\
+         \x20  {\n\
+         \x20    .text0 { o1/*.o(.text) }\n\
+         \x20    .text1 { o2/*.o(.text) }\n\
+         \x20  }\n\
+         }\n",
+    );
+}
+
+#[test]
+fn snapshot_phdr_fill() {
+    check(
+        "phdr_fill",
+        "SECTIONS\n{\n  .text : { *(.text) } :text =0x90909090\n}\n",
+    );
+}
+
+#[test]
+fn file_pattern_with_dash() {
+    assert!(debug_tree("SECTIONS { .t : { foo-bar.o(.text) } }").contains("FILE_PATTERN"));
+}
+
+#[test]
+fn archive_member() {
+    assert!(!debug_tree("SECTIONS { .t : { libc.a:printf.o(.text) } }").contains("ERROR"));
+}
+
+#[test]
+fn unclosed_body_recovers() {
+    let p = parse("SECTIONS { .text : { *(.text\n .data : { } }");
+    assert!(!p.errors().is_empty());
+    assert!(debug_tree("SECTIONS { .text : { *(.text\n .data : { } }").contains("OUTPUT_SECTION"));
+}
+
+#[test]
+fn sections_forms_parse_without_errors() {
+    for s in [
+        "SECTIONS { }",
+        "SECTIONS { . = 0x10000; .text : { *(.text) } _end = .; ; }",
+        "SECTIONS { ENTRY(_start) ASSERT(1, \"m\"); PROVIDE(x = .); PROVIDE_HIDDEN(y = .); \
+         HIDDEN(z = .); INCLUDE extra.ld }",
+        "SECTIONS { .a 0x1000 : { } .b ALIGN(4) : { } .c (0x2000) : { } .d 0x3000 (NOLOAD) : { } \
+         .e ADDR(.a) + 4 : { } .f addr (NOLOAD) : { } .g . : { } }",
+        "SECTIONS { .a (NOLOAD) : {} .b (DSECT) : {} .c (COPY) : {} .d (INFO) : {} \
+         .e (OVERLAY) : {} .f (READONLY) : {} .g (TYPE = SHT_PROGBITS) : {} \
+         .h (READONLY (TYPE = 7)) : {} .i () : {} }",
+        "SECTIONS { .t : AT(0x100) ALIGN(16) ALIGN_WITH_INPUT SUBALIGN(4) ONLY_IF_RO { } \
+         .d : ONLY_IF_RW { } .s : SPECIAL { } }",
+        "SECTIONS { .data : { } >RAM AT>FLASH :data :rw =0xff, .bss : { } > RAM AT > FLASH }",
+        "SECTIONS { \"quoted name\" : { } /DISCARD/ : { *(.comment) } .x:{ } }",
+        "SECTIONS { .t : { KEEP(*(.init)) KEEP (*crtbegin.o(.ctors)) KEEP(*(SORT(.ctors.*))) \
+         *(.text .text.*) *(.a, .b) *crt?.o(.ctors) /usr/lib/crt0.o(.text) foo.o; \
+         SORT(*)(.text) SORT(CONSTRUCTORS) CONSTRUCTORS CREATE_OBJECT_SYMBOLS } }",
+        "SECTIONS { .t : { BYTE(1) SHORT(2); LONG(ADDR(.t)) QUAD(4) SQUAD(-5) FILL(0x90) \
+         ASSERT(. < 0x1000, \"too big\"); PROVIDE(x = .); HIDDEN(z = .); INCLUDE body.ld } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_MERGE & !SHF_WRITE) *(.rodata) \
+         EXCLUDE_FILE(*crtend.o) *(.ctors) *(SORT_BY_INIT_PRIORITY(.init_array.*)) \
+         *(SORT_NONE(.fini)) *(REVERSE(.x)) *(SORT_BY_NAME(EXCLUDE_FILE(a.o) .y)) } }",
+        "SECTIONS { .t : { libc.a:(.text) :printf.o(.text) *libc.a:*printf.o(.text) \
+         *(.text.[a-z]*) *(.text.[!0-9]*) o1/*.o(.text) *libstdc++.a(.text) } }",
+        "SECTIONS { .t : { *(COMMON) *(.bss .bss.*) \"odd name.o\"(.data) } }",
+        "SECTIONS { OVERLAY : NOCROSSREFS AT(0x4000) SUBALIGN(4) { .a { *(.a) } :ph =0 \
+         .b { *(.b) }, } >RAM AT>FLASH :ph =0 }",
+        "SECTIONS { OVERLAY 0x1000 : AT (0x4000) { .text0 { o1/*.o(.text) } } }",
+        // Names that match top-level keywords are output sections here.
+        "SECTIONS { INPUT (NOLOAD) : { } FLOAT : { } HIDDEN : { } }",
+    ] {
+        assert_no_errors(s);
+    }
+}
+
+#[test]
+fn output_section_parts() {
+    let s = "SECTIONS { .data 0x100 (NOLOAD) : AT(_sidata) ALIGN(4) SUBALIGN(2) { } \
+             >RAM AT> FLASH :a :b =0 }";
+    assert_no_errors(s);
+    for (kind, text) in [
+        (SyntaxKind::NAME, ".data"),
+        (SyntaxKind::SECTION_ADDR, "0x100"),
+        (SyntaxKind::SECTION_TYPE, "(NOLOAD)"),
+        (SyntaxKind::AT_LMA, "AT(_sidata)"),
+        (SyntaxKind::ALIGN_SPEC, "ALIGN(4)"),
+        (SyntaxKind::SUBALIGN_SPEC, "SUBALIGN(2)"),
+        (SyntaxKind::SECTION_BODY, "{ }"),
+        (SyntaxKind::REGION_REF, ">RAM"),
+        (SyntaxKind::LMA_REGION_REF, "AT> FLASH"),
+        (SyntaxKind::FILL_EXPR, "=0"),
+    ] {
+        assert_eq!(node_texts(s, kind), [text], "{kind:?}");
+    }
+    assert_eq!(node_texts(s, SyntaxKind::PHDR_REF), [":a", ":b"]);
+    // Regions and segments are referenced by name.
+    assert_eq!(
+        node_texts(s, SyntaxKind::NAME_REF),
+        ["_sidata", "RAM", "FLASH", "a", "b"]
+    );
+    let s = "SECTIONS { .t : ALIGN_WITH_INPUT ONLY_IF_RO { } }";
+    assert_eq!(
+        node_texts(s, SyntaxKind::ALIGN_WITH_INPUT),
+        ["ALIGN_WITH_INPUT"]
+    );
+    assert_eq!(
+        node_texts(s, SyntaxKind::SECTION_CONSTRAINT),
+        ["ONLY_IF_RO"]
+    );
+}
+
+#[test]
+fn section_type_or_address() {
+    for (s, ty, addr) in [
+        ("SECTIONS { .a (NOLOAD) : {} }", Some("(NOLOAD)"), None),
+        ("SECTIONS { .a (TYPE = 1) : {} }", Some("(TYPE = 1)"), None),
+        ("SECTIONS { .a (0x1000) : {} }", None, Some("(0x1000)")),
+        ("SECTIONS { .a ADDR(.b) : {} }", None, Some("ADDR(.b)")),
+        ("SECTIONS { .a 0x1000 : {} }", None, Some("0x1000")),
+        (
+            "SECTIONS { .a sym (COPY) : {} }",
+            Some("(COPY)"),
+            Some("sym"),
+        ),
+    ] {
+        assert_no_errors(s);
+        assert_eq!(
+            node_texts(s, SyntaxKind::SECTION_TYPE),
+            Vec::from_iter(ty),
+            "{s}"
+        );
+        assert_eq!(
+            node_texts(s, SyntaxKind::SECTION_ADDR),
+            Vec::from_iter(addr),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn section_names() {
+    let s = "SECTIONS { .text : {} /DISCARD/ : {} \"a b\" : {} .note.gnu.build-id : {} }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::NAME),
+        [".text", "/DISCARD/", "\"a b\"", ".note.gnu.build-id"]
+    );
+    assert_eq!(count_nodes(s, SyntaxKind::OUTPUT_SECTION), 4);
+    assert_eq!(count_nodes(s, SyntaxKind::SECTION_ADDR), 0);
+    // With a space, `-1` is an address.
+    let s = "SECTIONS { .text -1 : {} }";
+    assert_eq!(node_texts(s, SyntaxKind::SECTION_ADDR), ["-1"]);
+}
+
+#[test]
+fn patterns_glue_only_without_spaces() {
+    let s = "SECTIONS { .t : { foo-bar.o(.text) a.o b.o *(.a .b.* *crt?.o) \
+             libc.a:printf.o /usr/lib/crt0.o } }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::FILE_PATTERN),
+        [
+            "foo-bar.o",
+            "a.o",
+            "b.o",
+            "*",
+            "libc.a:printf.o",
+            "/usr/lib/crt0.o"
+        ]
+    );
+    assert_eq!(
+        node_texts(s, SyntaxKind::SECTION_PATTERN),
+        [".text", ".a", ".b.*", "*crt?.o"]
+    );
+    assert_eq!(count_nodes(s, SyntaxKind::INPUT_SECTION), 6);
+}
+
+#[test]
+fn body_statements_reuse_top_level_nodes() {
+    let s = "SECTIONS { .t : { . = ALIGN(4); _etext = .; PROVIDE(e = .); \
+             ASSERT(1, \"m\") INCLUDE x.ld } }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::ASSIGNMENT),
+        [". = ALIGN(4);", "_etext = .;", "e = .",]
+    );
+    assert_eq!(count_nodes(s, SyntaxKind::PROVIDE), 1);
+    assert_eq!(count_nodes(s, SyntaxKind::ASSERT_CMD), 1);
+    assert_eq!(count_nodes(s, SyntaxKind::INCLUDE_CMD), 1);
+    assert_eq!(count_nodes(s, SyntaxKind::DOT_EXPR), 3);
+}
+
+#[test]
+fn body_commands() {
+    let s = "SECTIONS { .t : { KEEP(*(.init)) BYTE(1) SQUAD(2) FILL(0x90) \
+             CREATE_OBJECT_SYMBOLS CONSTRUCTORS SORT(CONSTRUCTORS) \
+             INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE) EXCLUDE_FILE(a.o) *(.c) } }";
+    assert_no_errors(s);
+    assert_eq!(node_texts(s, SyntaxKind::KEEP), ["KEEP(*(.init))"]);
+    assert_eq!(node_texts(s, SyntaxKind::DATA_CMD), ["BYTE(1)", "SQUAD(2)"]);
+    assert_eq!(node_texts(s, SyntaxKind::FILL_CMD), ["FILL(0x90)"]);
+    assert_eq!(count_nodes(s, SyntaxKind::CREATE_OBJECT_SYMBOLS), 1);
+    assert_eq!(count_nodes(s, SyntaxKind::CONSTRUCTORS), 2);
+    assert_eq!(
+        node_texts(s, SyntaxKind::INPUT_SECTION_FLAGS),
+        ["INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE)"]
+    );
+    assert_eq!(
+        node_texts(s, SyntaxKind::EXCLUDE_FILE),
+        ["EXCLUDE_FILE(a.o)"]
+    );
+}
+
+#[test]
+fn sort_keywords_nest() {
+    let s = "SECTIONS { .t : { *(SORT_BY_NAME(SORT_BY_ALIGNMENT(.text.*))) } }";
+    assert_eq!(
+        node_texts(s, SyntaxKind::SORT_SPEC),
+        [
+            "SORT_BY_NAME(SORT_BY_ALIGNMENT(.text.*))",
+            "SORT_BY_ALIGNMENT(.text.*)"
+        ]
+    );
+    assert_eq!(
+        node_texts(s, SyntaxKind::SECTION_PATTERN_LIST),
+        ["(SORT_BY_NAME(SORT_BY_ALIGNMENT(.text.*)))"]
+    );
+    assert_eq!(node_texts(s, SyntaxKind::SECTION_PATTERN), [".text.*"]);
+}
+
+#[test]
+fn overlay_sections() {
+    let s = "SECTIONS { OVERLAY 0x1000 : AT (0x4000) { .text0 { o1/*.o(.text) } :ph \
+             .text1 { o2/*.o(.text) } } >RAM }";
+    assert_no_errors(s);
+    assert_eq!(count_nodes(s, SyntaxKind::OVERLAY_CMD), 1);
+    assert_eq!(count_nodes(s, SyntaxKind::OVERLAY_SECTION), 2);
+    assert_eq!(node_texts(s, SyntaxKind::NAME), [".text0", ".text1"]);
+    assert_eq!(
+        node_texts(s, SyntaxKind::FILE_PATTERN),
+        ["o1/*.o", "o2/*.o"]
+    );
+    assert_eq!(node_texts(s, SyntaxKind::REGION_REF), [">RAM"]);
+    assert_eq!(node_texts(s, SyntaxKind::PHDR_REF), [":ph"]);
+}
+
+#[test]
+fn unclosed_body_at_eof_reports_once() {
+    for s in [
+        "SECTIONS { .text : { *(.text",
+        "SECTIONS { .t : { KEEP(*(SORT(.a",
+    ] {
+        assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
+    }
+}
+
+#[test]
+fn unclosed_list_keeps_next_section() {
+    let s = "SECTIONS { .text : { *(.text\n .data : { } }";
+    assert_eq!(node_texts(s, SyntaxKind::NAME), [".text", ".data"]);
+    assert_eq!(node_texts(s, SyntaxKind::SECTION_PATTERN), [".text"]);
+    let s = "SECTIONS { .text : { *(.text)\n .bss (NOLOAD) : { } }";
+    assert_eq!(node_texts(s, SyntaxKind::NAME), [".text", ".bss"]);
+    let s = "SECTIONS { .text : { *(.text)\n .note.gnu.build-id : { } }";
+    assert_eq!(
+        node_texts(s, SyntaxKind::NAME),
+        [".text", ".note.gnu.build-id"]
+    );
+}
+
+#[test]
+fn unclosed_sections_ends_at_next_command() {
+    let s = "SECTIONS { .t : { *(.a)\nMEMORY { R : o = 0, l = 1 }";
+    let kinds: Vec<_> = parse(s)
+        .syntax_node()
+        .children()
+        .map(|n| n.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [SyntaxKind::SECTIONS_CMD, SyntaxKind::MEMORY_CMD],
+        "{}",
+        debug_tree(s)
+    );
+}
+
+#[test]
+fn keywords_valid_in_sections_do_not_end_it() {
+    let s = "SECTIONS { .t : { KEEP(*(.a)) SORT(*)(.b) INPUT_SECTION_FLAGS(SHF_ALLOC) *(.c) \
+             EXCLUDE_FILE(x.o) *(.d) PROVIDE(p = .); ASSERT(1, \"m\") INCLUDE f.ld } \
+             ENTRY(main) PROVIDE(q = .); }";
+    assert_no_errors(s);
+    assert_eq!(parse(s).syntax_node().children().count(), 1);
+}
+
+#[test]
+fn section_garbage_recovers() {
+    for (s, errors, sections) in [
+        ("SECTIONS { .t : { >> <> *(.a) } }", 1, 1),
+        ("SECTIONS { .a { *(.a) } .b : { } }", 1, 2),
+        ("SECTIONS { .a : .b : { } }", 1, 2),
+        ("SECTIONS { 123 .a : { } }", 1, 1),
+        ("SECTIONS { .t : { *(.a >> .b) } }", 1, 1),
+    ] {
+        let p = parse(s);
+        assert_eq!(p.errors().len(), errors, "{}", debug_tree(s));
+        assert_eq!(
+            count_nodes(s, SyntaxKind::OUTPUT_SECTION),
+            sections,
+            "{}",
+            debug_tree(s)
+        );
+    }
+}
+
+#[test]
+fn deep_sort_does_not_overflow() {
+    parse_on_small_stack(format!("SECTIONS {{ .t : {{ *({}", "SORT(".repeat(100_000)));
+    parse_on_small_stack(format!(
+        "SECTIONS {{ .t : {{ *({}.a{} }} }}",
+        "SORT(".repeat(100_000),
+        ")".repeat(100_000)
+    ));
+    parse_on_small_stack(format!("SECTIONS {{ .t : {{ {}*", "SORT(".repeat(100_000)));
+    parse_on_small_stack(format!(
+        "SECTIONS {{ .t : {{ *({}",
+        "EXCLUDE_FILE(".repeat(100_000)
+    ));
+    parse_on_small_stack(format!("SECTIONS {{ .t : {{ {}", "KEEP(".repeat(100_000)));
+    // Every level left open looks ahead at the next section's long name.
+    parse_on_small_stack(format!(
+        "SECTIONS {{ .t : {{ *({}.x\n{} : {{ }} }}",
+        "SORT(".repeat(256),
+        ["a"; 8].join("-")
+    ));
+}
+
+#[test]
+fn unclosed_blocks_before_a_command_report_once() {
+    let s = "SECTIONS { .t : { *(.a)\nMEMORY { R : o = 0, l = 1 }";
+    assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
+    let s = "SECTIONS { OVERLAY : { .a { *(.a)\nMEMORY { R : o = 0, l = 1 }";
+    assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
+}
+
+#[test]
+fn unclosed_section_flags_keep_the_pattern() {
+    let s = "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC *(.a) } }";
+    assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
+    assert_eq!(node_texts(s, SyntaxKind::FILE_PATTERN), ["*"]);
+    assert_eq!(node_texts(s, SyntaxKind::SECTION_PATTERN), [".a"]);
+}
+
+#[test]
+fn junk_in_keep_is_skipped() {
+    for s in [
+        "SECTIONS { .t : { KEEP(*(.a), *(.b)) } }",
+        "SECTIONS { .t : { KEEP(, ) } }",
+    ] {
+        let p = parse(s);
+        assert_eq!(p.errors().len(), 1, "{}", debug_tree(s));
+        assert_eq!(count_nodes(s, SyntaxKind::KEEP), 1, "{}", debug_tree(s));
+    }
+}
+
+/// Random token runs inside each kind of `SECTIONS` construct. In debug
+/// builds this also catches loops that stop consuming tokens.
+#[test]
+fn random_section_input_never_panics() {
+    let contexts = [
+        "SECTIONS { ",
+        "SECTIONS { .t : { ",
+        "SECTIONS { .t : { KEEP(",
+        "SECTIONS { .t : { *(",
+        "SECTIONS { .t : { SORT(",
+        "SECTIONS { .t : { EXCLUDE_FILE(",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(",
+        "SECTIONS { OVERLAY : { ",
+        "SECTIONS { OVERLAY : { .a { ",
+        "SECTIONS { .t (",
+        "SECTIONS { .t : ",
+        "SECTIONS { .t : { } ",
+    ];
+    let words = [
+        "{",
+        "}",
+        "(",
+        ")",
+        ":",
+        ";",
+        ",",
+        "=",
+        ">",
+        "AT",
+        "AT>",
+        ".text",
+        "*",
+        "?",
+        "-",
+        "/",
+        "[",
+        "]",
+        "!",
+        "&",
+        "KEEP",
+        "SORT",
+        "EXCLUDE_FILE",
+        "INPUT_SECTION_FLAGS",
+        "NOLOAD",
+        "TYPE",
+        "READONLY",
+        "OVERLAY",
+        "NOCROSSREFS",
+        "ALIGN",
+        "ONLY_IF_RO",
+        "BYTE",
+        "FILL",
+        "CONSTRUCTORS",
+        "PROVIDE",
+        "ASSERT",
+        "INCLUDE",
+        "ENTRY",
+        "MEMORY",
+        "/DISCARD/",
+        "0x10",
+        "\"s\"",
+        ".",
+        "a.o",
+        "libc.a:x.o",
+        "o1/*.o",
+        " ",
+        "\n",
+        "/* c */",
+        "@",
+        "=0",
+    ];
+    // A fixed xorshift sequence keeps the test deterministic.
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for i in 0..24_000 {
+        let mut text = String::from(contexts[i % contexts.len()]);
+        for _ in 0..next(12) {
+            text.push_str(words[next(words.len())]);
+            if next(3) == 0 {
+                text.push(' ');
+            }
+        }
+        assert_eq!(parse(&text).syntax_node().text().to_string(), text);
+    }
 }

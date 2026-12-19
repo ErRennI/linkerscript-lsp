@@ -3,6 +3,7 @@
 mod expr;
 mod memory;
 mod phdrs;
+mod sections;
 mod version;
 
 use crate::parser::Parser;
@@ -293,31 +294,10 @@ fn block_command(p: &mut Parser, kind: SyntaxKind) {
             MEMORY_CMD => memory::block(p),
             PHDRS_CMD => phdrs::block(p),
             VERSION_CMD => version::block(p),
-            _ => balanced_block(p),
+            _ => sections::block(p),
         }
     } else {
         p.error("expected `{`");
     }
     m.complete(p, kind);
-}
-
-/// Placeholder until the `SECTIONS` grammar lands: `{`, a brace-balanced run
-/// of tokens, `}`.
-fn balanced_block(p: &mut Parser) {
-    p.bump(L_CURLY);
-    let mut depth = 0u32;
-    loop {
-        match p.current() {
-            EOF => return p.error("expected `}`"),
-            ERROR => {
-                p.err_and_bump("unexpected character");
-                continue;
-            }
-            L_CURLY => depth += 1,
-            R_CURLY if depth == 0 => return p.bump(R_CURLY),
-            R_CURLY => depth -= 1,
-            _ => {}
-        }
-        p.bump_any();
-    }
 }

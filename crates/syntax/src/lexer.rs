@@ -1,4 +1,5 @@
-//! Context-free, fine-grained lexer. Every input byte belongs to a token.
+//! Fine-grained lexer. Every input byte belongs to a token. The only
+//! context it uses is the previous token, to tell `o1/*.o` from a comment.
 
 use crate::SyntaxKind::{self, *};
 use rowan::TextSize;
@@ -61,9 +62,19 @@ pub(crate) const OPERATORS: &[(&str, SyntaxKind)] = &[
     (">", GT),
 ];
 
-/// Lexes one token at the start of `rest` (which must be non-empty),
-/// returning its kind and byte length.
-fn next_token(rest: &str) -> (SyntaxKind, usize) {
+/// Whether `/*` written right after a token of kind `prev` continues a
+/// file name pattern such as `o1/*.o` instead of opening a comment, given
+/// the text `after` it. GNU ld reads such a pattern as one name. A comment
+/// still opens after whitespace, a number or punctuation other than `*`,
+/// `?` and `]`, and whenever a space or `*` follows `/*`.
+fn continues_glob(prev: Option<SyntaxKind>, after: &str) -> bool {
+    matches!(prev, Some(IDENT | STAR | QUESTION | R_BRACK))
+        && after.starts_with(|c: char| !c.is_whitespace() && c != '*')
+}
+
+/// Lexes one token at the start of `rest` (which must be non-empty), right
+/// after a token of kind `prev`, returning its kind and byte length.
+fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
     let c = rest.chars().next().expect("non-empty input");
     if c.is_whitespace() {
         let len = rest
@@ -72,8 +83,10 @@ fn next_token(rest: &str) -> (SyntaxKind, usize) {
         return (WHITESPACE, len);
     }
     if let Some(body) = rest.strip_prefix("/*") {
-        let len = body.find("*/").map_or(rest.len(), |i| 2 + i + 2);
-        return (COMMENT, len);
+        if !continues_glob(prev, body) {
+            let len = body.find("*/").map_or(rest.len(), |i| 2 + i + 2);
+            return (COMMENT, len);
+        }
     }
     if c == '"' {
         let len = rest[1..].find('"').map_or(rest.len(), |i| 1 + i + 1);
@@ -117,7 +130,8 @@ pub fn lex(text: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut pos = 0;
     while pos < text.len() {
-        let (kind, len) = next_token(&text[pos..]);
+        let prev = tokens.last().map(|t: &Token| t.kind);
+        let (kind, len) = next_token(&text[pos..], prev);
         tokens.push(Token {
             kind,
             len: TextSize::try_from(len).expect("token length fits in u32"),
@@ -179,6 +193,27 @@ mod tests {
         assert_eq!(kinds("a/b"), [IDENT, SLASH, IDENT]);
         assert_eq!(kinds("/**/x"), [COMMENT, IDENT]);
         assert_eq!(kinds("/=1"), [SLASH_EQ, NUMBER]);
+    }
+    #[test]
+    fn lex_slash_star_glued_to_a_name_is_a_glob() {
+        assert_eq!(kinds("o1/*.o"), [IDENT, SLASH, STAR, IDENT]);
+        assert_eq!(
+            kinds("*/*crt?.o"),
+            [STAR, SLASH, STAR, IDENT, QUESTION, IDENT]
+        );
+        assert_eq!(
+            kinds("[ab]/*/x"),
+            [L_BRACK, IDENT, R_BRACK, SLASH, STAR, SLASH, IDENT]
+        );
+        // A comment still starts after a space or punctuation, when a space
+        // or `*` follows `/*`, and after a number.
+        assert_eq!(kinds("a /*.o*/"), [IDENT, WHITESPACE, COMMENT]);
+        assert_eq!(kinds(");/*x*/"), [R_PAREN, SEMICOLON, COMMENT]);
+        assert_eq!(kinds("a/* c */"), [IDENT, COMMENT]);
+        assert_eq!(kinds("a/**/"), [IDENT, COMMENT]);
+        assert_eq!(kinds("512K/*c*/"), [NUMBER, COMMENT]);
+        assert_eq!(kinds("/*a*//*b*/"), [COMMENT, COMMENT]);
+        assert_eq!(kinds("a/*"), [IDENT, COMMENT]);
     }
     #[test]
     fn lex_brackets_and_operators() {
