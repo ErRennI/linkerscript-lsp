@@ -1,0 +1,8 @@
+SCRIPT@0..18
+  INSERT_CMD@0..18
+    IDENT@0..6 "INSERT"
+    WHITESPACE@6..7 " "
+    IDENT@7..12 "AFTER"
+    WHITESPACE@12..13 " "
+    NAME@13..18
+      IDENT@13..18 ".text"

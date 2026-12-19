@@ -1,0 +1,300 @@
+//! Grammar of the script and its top-level commands.
+
+mod expr;
+
+use crate::parser::Parser;
+use crate::SyntaxKind::{self, *};
+
+/// How a top-level keyword is parsed.
+#[derive(Clone, Copy)]
+enum Cmd {
+    /// `KEYWORD { ... }` as the given node kind.
+    Block(SyntaxKind),
+    /// `KEYWORD(args)` as a `COMMAND`.
+    Paren,
+    /// `KEYWORD` alone as a `COMMAND`.
+    Bare,
+    Include,
+    Insert,
+    RegionAlias,
+    Assert,
+    /// `PROVIDE(sym = expr)` and its `PROVIDE_HIDDEN` / `HIDDEN` variants.
+    Provide,
+}
+
+const TOP_LEVEL: &[(&str, Cmd)] = &[
+    ("MEMORY", Cmd::Block(MEMORY_CMD)),
+    ("SECTIONS", Cmd::Block(SECTIONS_CMD)),
+    ("PHDRS", Cmd::Block(PHDRS_CMD)),
+    ("VERSION", Cmd::Block(VERSION_CMD)),
+    ("ENTRY", Cmd::Paren),
+    ("INPUT", Cmd::Paren),
+    ("GROUP", Cmd::Paren),
+    ("OUTPUT", Cmd::Paren),
+    ("SEARCH_DIR", Cmd::Paren),
+    ("STARTUP", Cmd::Paren),
+    ("OUTPUT_FORMAT", Cmd::Paren),
+    ("OUTPUT_ARCH", Cmd::Paren),
+    ("TARGET", Cmd::Paren),
+    ("EXTERN", Cmd::Paren),
+    ("NOCROSSREFS", Cmd::Paren),
+    ("NOCROSSREFS_TO", Cmd::Paren),
+    ("LD_FEATURE", Cmd::Paren),
+    ("FORCE_COMMON_ALLOCATION", Cmd::Bare),
+    ("INHIBIT_COMMON_ALLOCATION", Cmd::Bare),
+    ("FORCE_GROUP_ALLOCATION", Cmd::Bare),
+    ("INCLUDE", Cmd::Include),
+    ("INSERT", Cmd::Insert),
+    ("REGION_ALIAS", Cmd::RegionAlias),
+    ("ASSERT", Cmd::Assert),
+    ("PROVIDE", Cmd::Provide),
+    ("PROVIDE_HIDDEN", Cmd::Provide),
+    ("HIDDEN", Cmd::Provide),
+];
+
+const ASSIGN_OPS: &[SyntaxKind] = &[
+    EQ, PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, SHL_EQ, SHR_EQ, AMP_EQ, PIPE_EQ, CARET_EQ,
+];
+
+/// Tokens that form one unquoted name when written without spaces between
+/// them, e.g. `-lc`, `/usr/lib/crt1.o`, `i386:x86-64`, `=/usr/lib`.
+const NAME_TOKENS: &[SyntaxKind] = &[
+    IDENT, NUMBER, MINUS, PLUS, SLASH, COLON, L_BRACK, R_BRACK, TILDE, EQ,
+];
+
+pub(crate) fn script(p: &mut Parser) {
+    let m = p.start();
+    while !p.at(EOF) {
+        top_level_item(p);
+    }
+    m.complete(p, SCRIPT);
+}
+
+fn top_level_cmd(p: &Parser) -> Option<Cmd> {
+    if !p.at(IDENT) {
+        return None;
+    }
+    let text = p.current_text();
+    TOP_LEVEL
+        .iter()
+        .find(|&&(kw, _)| kw == text)
+        .map(|&(_, cmd)| cmd)
+}
+
+/// Whether a top-level command starts here: its keyword, followed by `{` or
+/// `(` if it takes one. Requiring the opener keeps names such as
+/// `INPUT(TARGET)` from being mistaken for commands during recovery.
+pub(crate) fn at_command_start(p: &Parser) -> bool {
+    match top_level_cmd(p) {
+        None => false,
+        Some(Cmd::Block(_)) => p.nth(1) == L_CURLY,
+        Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Assert | Cmd::Provide) => p.nth(1) == L_PAREN,
+        Some(Cmd::Bare | Cmd::Include | Cmd::Insert) => true,
+    }
+}
+
+fn top_level_item(p: &mut Parser) {
+    match p.current() {
+        SEMICOLON => p.bump(SEMICOLON),
+        R_CURLY => p.err_and_bump("unmatched `}`"),
+        _ => match top_level_cmd(p) {
+            Some(Cmd::Block(kind)) => block_command(p, kind),
+            Some(Cmd::Paren) => paren_command(p, COMMAND),
+            Some(Cmd::Bare) => bare_command(p),
+            Some(Cmd::Include) => include_cmd(p),
+            Some(Cmd::Insert) => insert_cmd(p),
+            Some(Cmd::RegionAlias) => paren_command(p, REGION_ALIAS_CMD),
+            Some(Cmd::Assert) => assert_cmd(p),
+            Some(Cmd::Provide) => assignment_stmt(p),
+            None if p.at(IDENT) && ASSIGN_OPS.contains(&p.nth(1)) => assignment_stmt(p),
+            None => p.err_recover("expected a command or assignment", &[]),
+        },
+    }
+}
+
+fn bare_command(p: &mut Parser) {
+    let m = p.start();
+    p.bump(IDENT);
+    m.complete(p, COMMAND);
+}
+
+/// `KEYWORD(args)` as a node of `kind`.
+fn paren_command(p: &mut Parser, kind: SyntaxKind) {
+    let m = p.start();
+    p.bump(IDENT);
+    if p.at(L_PAREN) {
+        arg_list(p);
+    } else {
+        p.error("expected `(`");
+    }
+    m.complete(p, kind);
+}
+
+/// `( names )` where commas between names are optional (as in `INPUT` and
+/// `GROUP`) and `AS_NEEDED(...)` nests as a `COMMAND`.
+fn arg_list(p: &mut Parser) {
+    let m = p.start();
+    p.bump(L_PAREN);
+    loop {
+        if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
+            paren_command(p, COMMAND);
+        } else if at_name_start(p) {
+            name(p);
+        } else if p.at(COMMA) {
+            p.bump(COMMA);
+        } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
+            break;
+        } else {
+            p.err_and_bump("expected a name");
+        }
+    }
+    p.expect(R_PAREN);
+    m.complete(p, ARG_LIST);
+}
+
+fn at_name_start(p: &Parser) -> bool {
+    (p.at(STRING) || p.at_any(NAME_TOKENS)) && !at_command_start(p)
+}
+
+/// `NAME`: a quoted string, or name tokens written without spaces between
+/// them. Callers check [`at_name_start`] first.
+fn name(p: &mut Parser) {
+    let m = p.start();
+    if !p.eat(STRING) {
+        p.bump_any();
+        while p.at_any(NAME_TOKENS) && p.at_joined() {
+            p.bump_any();
+        }
+    }
+    m.complete(p, NAME);
+}
+
+/// `INCLUDE file`.
+fn include_cmd(p: &mut Parser) {
+    let m = p.start();
+    p.bump(IDENT);
+    if at_name_start(p) {
+        name(p);
+    } else {
+        p.error("expected a file name");
+    }
+    m.complete(p, INCLUDE_CMD);
+}
+
+/// `INSERT AFTER section` / `INSERT BEFORE section`.
+fn insert_cmd(p: &mut Parser) {
+    let m = p.start();
+    p.bump(IDENT);
+    if p.at_kw("AFTER") || p.at_kw("BEFORE") {
+        p.bump(IDENT);
+        if at_name_start(p) {
+            name(p);
+        } else {
+            p.error("expected an output section name");
+        }
+    } else {
+        p.error("expected `AFTER` or `BEFORE`");
+    }
+    m.complete(p, INSERT_CMD);
+}
+
+/// `ASSERT(expr, message)`.
+fn assert_cmd(p: &mut Parser) {
+    let m = p.start();
+    p.bump(IDENT);
+    if p.at(L_PAREN) {
+        let args = p.start();
+        p.bump(L_PAREN);
+        expr::expr(p);
+        if p.expect(COMMA) {
+            if at_name_start(p) {
+                name(p);
+            } else {
+                p.error("expected a message");
+            }
+        }
+        p.expect(R_PAREN);
+        args.complete(p, ARG_LIST);
+    } else {
+        p.error("expected `(`");
+    }
+    m.complete(p, ASSERT_CMD);
+}
+
+/// `sym op expr` as an `ASSIGNMENT`, or `PROVIDE(sym = expr)` (likewise
+/// `PROVIDE_HIDDEN`, `HIDDEN`) as a `PROVIDE` around one; ended by `;` or `,`.
+fn assignment_stmt(p: &mut Parser) {
+    let m = p.start();
+    let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) {
+        p.bump(IDENT);
+        if p.expect(L_PAREN) {
+            let inner = p.start();
+            assignment(p, true);
+            inner.complete(p, ASSIGNMENT);
+            p.expect(R_PAREN);
+        }
+        PROVIDE
+    } else {
+        assignment(p, false);
+        ASSIGNMENT
+    };
+    if !p.eat(SEMICOLON) && !p.eat(COMMA) {
+        p.error("expected `;`");
+    }
+    m.complete(p, kind);
+}
+
+/// `sym op expr`; with `only_eq` (inside `PROVIDE`), the operator must be `=`.
+fn assignment(p: &mut Parser, only_eq: bool) {
+    let has_target = p.eat(IDENT);
+    if !p.at_any(ASSIGN_OPS) {
+        p.error(if has_target {
+            "expected `=`"
+        } else {
+            "expected a symbol name"
+        });
+        return;
+    }
+    if !has_target {
+        p.error("expected a symbol name");
+    }
+    if only_eq && !p.at(EQ) {
+        p.err_and_bump("only `=` is allowed here");
+    } else {
+        p.bump_any();
+    }
+    expr::expr(p);
+}
+
+/// `MEMORY`, `SECTIONS`, `PHDRS` or `VERSION` and its block.
+fn block_command(p: &mut Parser, kind: SyntaxKind) {
+    let m = p.start();
+    p.bump(IDENT);
+    if p.at(L_CURLY) {
+        balanced_block(p);
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, kind);
+}
+
+/// Placeholder until the block grammars land: `{`, a brace-balanced run of
+/// tokens, `}`.
+fn balanced_block(p: &mut Parser) {
+    p.bump(L_CURLY);
+    let mut depth = 0u32;
+    loop {
+        match p.current() {
+            EOF => return p.error("expected `}`"),
+            ERROR => {
+                p.err_and_bump("unexpected character");
+                continue;
+            }
+            L_CURLY => depth += 1,
+            R_CURLY if depth == 0 => return p.bump(R_CURLY),
+            R_CURLY => depth -= 1,
+            _ => {}
+        }
+        p.bump_any();
+    }
+}

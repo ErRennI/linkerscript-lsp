@@ -1,0 +1,341 @@
+//! Event-based parser infrastructure in the style of rust-analyzer.
+//!
+//! The grammar drives a [`Parser`] over the non-trivia tokens and records
+//! [`Event`]s; [`build_tree`] then replays them into a lossless `rowan` tree,
+//! attaching whitespace and comments automatically.
+
+use std::cell::Cell;
+
+use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
+
+use crate::lexer::{Token, OPERATORS};
+use crate::SyntaxKind::{self, *};
+use crate::{grammar, SyntaxError};
+
+/// A step of the parse, replayed by [`build_tree`].
+#[derive(Debug)]
+pub(crate) enum Event {
+    /// Opens a node; `kind` is filled in when its [`Marker`] is completed.
+    Start {
+        kind: Option<SyntaxKind>,
+    },
+    Finish,
+    /// Consumes the next non-trivia token.
+    Token,
+    Error(SyntaxError),
+}
+
+/// Lookahead steps without consuming a token before the parser is
+/// considered stuck in a loop (checked in debug builds only).
+const STEP_LIMIT: u32 = 10_000;
+
+pub(crate) struct Parser<'t> {
+    text: &'t str,
+    /// Non-trivia tokens with their ranges in `text`.
+    tokens: Vec<(SyntaxKind, TextRange)>,
+    pos: usize,
+    events: Vec<Event>,
+    steps: Cell<u32>,
+}
+
+impl<'t> Parser<'t> {
+    pub(crate) fn new(text: &'t str, lexed: &[Token]) -> Self {
+        let mut tokens = Vec::new();
+        let mut offset = TextSize::from(0);
+        for token in lexed {
+            let range = TextRange::at(offset, token.len);
+            offset = range.end();
+            if !token.kind.is_trivia() {
+                tokens.push((token.kind, range));
+            }
+        }
+        Parser {
+            text,
+            tokens,
+            pos: 0,
+            events: Vec::new(),
+            steps: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<Event> {
+        self.events
+    }
+
+    /// Kind of the `n`-th token ahead (`EOF` past the end).
+    pub(crate) fn nth(&self, n: usize) -> SyntaxKind {
+        let steps = self.steps.get();
+        debug_assert!(steps < STEP_LIMIT, "the parser seems stuck");
+        self.steps.set(steps + 1);
+        self.tokens.get(self.pos + n).map_or(EOF, |&(kind, _)| kind)
+    }
+
+    pub(crate) fn current(&self) -> SyntaxKind {
+        self.nth(0)
+    }
+
+    pub(crate) fn at(&self, kind: SyntaxKind) -> bool {
+        self.current() == kind
+    }
+
+    pub(crate) fn at_any(&self, kinds: &[SyntaxKind]) -> bool {
+        kinds.contains(&self.current())
+    }
+
+    /// Text of the current token (empty at `EOF`).
+    pub(crate) fn current_text(&self) -> &'t str {
+        self.tokens
+            .get(self.pos)
+            .map_or("", |&(_, range)| &self.text[range])
+    }
+
+    /// Whether the current token is the identifier `kw`. Keywords are
+    /// case-sensitive, as in GNU ld.
+    pub(crate) fn at_kw(&self, kw: &str) -> bool {
+        self.at(IDENT) && self.current_text() == kw
+    }
+
+    /// Whether the current token directly follows the previous one, with no
+    /// whitespace or comment in between.
+    pub(crate) fn at_joined(&self) -> bool {
+        match (
+            self.tokens.get(self.pos.wrapping_sub(1)),
+            self.tokens.get(self.pos),
+        ) {
+            (Some((_, prev)), Some((_, cur))) => prev.end() == cur.start(),
+            _ => false,
+        }
+    }
+
+    /// Consumes the current token, which must be `kind`.
+    pub(crate) fn bump(&mut self, kind: SyntaxKind) {
+        assert!(
+            self.at(kind),
+            "expected {kind:?}, found {:?}",
+            self.current()
+        );
+        self.bump_any();
+    }
+
+    /// Consumes the current token, if any.
+    pub(crate) fn bump_any(&mut self) {
+        if self.at(EOF) {
+            return;
+        }
+        self.events.push(Event::Token);
+        self.pos += 1;
+        self.steps.set(0);
+    }
+
+    pub(crate) fn eat(&mut self, kind: SyntaxKind) -> bool {
+        if !self.at(kind) {
+            return false;
+        }
+        self.bump_any();
+        true
+    }
+
+    /// Consumes `kind`, or reports "expected `kind`" without consuming.
+    pub(crate) fn expect(&mut self, kind: SyntaxKind) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+        self.error(&format!("expected {}", describe(kind)));
+        false
+    }
+
+    /// Reports a missing construct, as an empty range right after the
+    /// previous token.
+    pub(crate) fn error(&mut self, message: &str) {
+        let offset = self
+            .tokens
+            .get(self.pos.wrapping_sub(1))
+            .map_or(TextSize::from(0), |&(_, range)| range.end());
+        self.push_error(message, TextRange::empty(offset));
+    }
+
+    /// Reports the current token as unexpected and wraps it in an `ERROR_NODE`.
+    pub(crate) fn err_and_bump(&mut self, message: &str) {
+        if self.at(EOF) {
+            self.error(message);
+            return;
+        }
+        let range = self.tokens[self.pos].1;
+        let m = self.start();
+        self.push_error(message, range);
+        self.bump_any();
+        m.complete(self, ERROR_NODE);
+    }
+
+    /// Reports `message` and skips to the next recovery point, wrapping the
+    /// skipped tokens in one `ERROR_NODE`. Recovery points are `EOF`, `;`,
+    /// `}`, the start of a top-level command and any kind in `stop`. A `{`
+    /// met while skipping is skipped together with its matching `}` (only a
+    /// command start or `EOF` interrupts that), so braces stay balanced.
+    /// Reports without consuming anything when already at a recovery point.
+    pub(crate) fn err_recover(&mut self, message: &str, stop: &[SyntaxKind]) {
+        let at_recovery_point = |p: &Parser| {
+            p.at_any(&[EOF, SEMICOLON, R_CURLY]) || p.at_any(stop) || grammar::at_command_start(p)
+        };
+        if at_recovery_point(self) {
+            self.error(message);
+            return;
+        }
+        let first = self.pos;
+        let m = self.start();
+        let mut depth = 0u32;
+        loop {
+            match self.current() {
+                EOF => break,
+                _ if grammar::at_command_start(self) => break,
+                _ if depth == 0 && at_recovery_point(self) => break,
+                L_CURLY => depth += 1,
+                R_CURLY => depth -= 1,
+                _ => {}
+            }
+            self.bump_any();
+        }
+        let range = TextRange::new(
+            self.tokens[first].1.start(),
+            self.tokens[self.pos - 1].1.end(),
+        );
+        self.push_error(message, range);
+        m.complete(self, ERROR_NODE);
+    }
+
+    fn push_error(&mut self, message: &str, range: TextRange) {
+        self.events.push(Event::Error(SyntaxError {
+            message: message.to_string(),
+            range,
+        }));
+    }
+
+    /// Opens a node at the current position; see [`Marker::complete`].
+    pub(crate) fn start(&mut self) -> Marker {
+        let pos = self.events.len();
+        self.events.push(Event::Start { kind: None });
+        Marker { pos }
+    }
+}
+
+/// An opened node that must be completed with its kind.
+#[must_use = "a marker must be completed"]
+pub(crate) struct Marker {
+    pos: usize,
+}
+
+impl Marker {
+    /// Closes the node, which spans everything consumed since it was opened.
+    pub(crate) fn complete(self, p: &mut Parser, kind: SyntaxKind) {
+        if let Event::Start { kind: slot } = &mut p.events[self.pos] {
+            *slot = Some(kind);
+        }
+        p.events.push(Event::Finish);
+    }
+}
+
+/// Human-readable name of a token kind for error messages.
+fn describe(kind: SyntaxKind) -> String {
+    match kind {
+        IDENT => "a name".to_string(),
+        NUMBER => "a number".to_string(),
+        STRING => "a string".to_string(),
+        _ => match OPERATORS.iter().find(|&&(_, k)| k == kind) {
+            Some((text, _)) => format!("`{text}`"),
+            None => format!("{kind:?}"),
+        },
+    }
+}
+
+/// Replays `events` over all of `tokens` (trivia included) into a lossless
+/// green tree. Trivia before a node is attached to its parent. Unterminated
+/// comments and strings are reported here, once per token.
+pub(crate) fn build_tree(
+    text: &str,
+    tokens: &[Token],
+    events: Vec<Event>,
+) -> (GreenNode, Vec<SyntaxError>) {
+    let mut sink = Sink {
+        text,
+        tokens,
+        pos: 0,
+        offset: TextSize::from(0),
+        builder: GreenNodeBuilder::new(),
+        errors: Vec::new(),
+    };
+    let mut depth = 0usize;
+    for event in events {
+        match event {
+            Event::Start { kind: Some(kind) } => {
+                // The root starts before any token, so leading trivia ends up inside it.
+                if depth > 0 {
+                    sink.eat_trivia();
+                }
+                sink.builder.start_node(kind.into());
+                depth += 1;
+            }
+            // A marker that was never completed (a grammar bug) adds no node.
+            Event::Start { kind: None } => {}
+            Event::Finish => {
+                depth -= 1;
+                if depth == 0 {
+                    // Trailing trivia (and anything the grammar left) belongs to the root.
+                    while sink.pos < tokens.len() {
+                        sink.token();
+                    }
+                }
+                sink.builder.finish_node();
+            }
+            Event::Token => {
+                sink.eat_trivia();
+                sink.token();
+            }
+            Event::Error(error) => sink.errors.push(error),
+        }
+    }
+    let mut errors = sink.errors;
+    errors.sort_by_key(|e| e.range.start());
+    (sink.builder.finish(), errors)
+}
+
+struct Sink<'a> {
+    text: &'a str,
+    tokens: &'a [Token],
+    pos: usize,
+    offset: TextSize,
+    builder: GreenNodeBuilder<'static>,
+    errors: Vec<SyntaxError>,
+}
+
+impl Sink<'_> {
+    fn eat_trivia(&mut self) {
+        while self
+            .tokens
+            .get(self.pos)
+            .is_some_and(|t| t.kind.is_trivia())
+        {
+            self.token();
+        }
+    }
+
+    fn token(&mut self) {
+        let Token { kind, len } = self.tokens[self.pos];
+        let range = TextRange::at(self.offset, len);
+        let text = &self.text[range];
+        let unterminated = match kind {
+            COMMENT => !(text.len() >= 4 && text.ends_with("*/")),
+            STRING => !(text.len() >= 2 && text.ends_with('"')),
+            _ => false,
+        };
+        if unterminated {
+            let what = if kind == COMMENT { "comment" } else { "string" };
+            self.errors.push(SyntaxError {
+                message: format!("unterminated {what}"),
+                range,
+            });
+        }
+        self.builder.token(kind.into(), text);
+        self.pos += 1;
+        self.offset = range.end();
+    }
+}

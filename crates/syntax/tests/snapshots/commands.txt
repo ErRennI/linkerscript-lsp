@@ -1,0 +1,154 @@
+SCRIPT@0..409
+  INCLUDE_CMD@0..27
+    IDENT@0..7 "INCLUDE"
+    WHITESPACE@7..8 " "
+    NAME@8..27
+      IDENT@8..10 ".."
+      SLASH@10..11 "/"
+      IDENT@11..17 "common"
+      SLASH@17..18 "/"
+      IDENT@18..27 "memory.ld"
+  WHITESPACE@27..28 "\n"
+  COMMAND@28..62
+    IDENT@28..33 "INPUT"
+    ARG_LIST@33..62
+      L_PAREN@33..34 "("
+      NAME@34..37
+        MINUS@34..35 "-"
+        IDENT@35..37 "lc"
+      WHITESPACE@37..38 " "
+      NAME@38..44
+        IDENT@38..44 "crt0.o"
+      COMMA@44..45 ","
+      WHITESPACE@45..46 " "
+      NAME@46..61
+        SLASH@46..47 "/"
+        IDENT@47..50 "usr"
+        SLASH@50..51 "/"
+        IDENT@51..54 "lib"
+        SLASH@54..55 "/"
+        IDENT@55..61 "crt1.o"
+      R_PAREN@61..62 ")"
+  WHITESPACE@62..63 "\n"
+  COMMAND@63..76
+    IDENT@63..69 "OUTPUT"
+    ARG_LIST@69..76
+      L_PAREN@69..70 "("
+      NAME@70..75
+        IDENT@70..75 "a.out"
+      R_PAREN@75..76 ")"
+  WHITESPACE@76..77 "\n"
+  COMMAND@77..98
+    IDENT@77..87 "SEARCH_DIR"
+    ARG_LIST@87..98
+      L_PAREN@87..88 "("
+      NAME@88..97
+        EQ@88..89 "="
+        SLASH@89..90 "/"
+        IDENT@90..93 "usr"
+        SLASH@93..94 "/"
+        IDENT@94..97 "lib"
+      R_PAREN@97..98 ")"
+  WHITESPACE@98..99 "\n"
+  COMMAND@99..114
+    IDENT@99..106 "STARTUP"
+    ARG_LIST@106..114
+      L_PAREN@106..107 "("
+      NAME@107..113
+        IDENT@107..113 "crt0.o"
+      R_PAREN@113..114 ")"
+  WHITESPACE@114..115 "\n"
+  COMMAND@115..182
+    IDENT@115..128 "OUTPUT_FORMAT"
+    ARG_LIST@128..182
+      L_PAREN@128..129 "("
+      NAME@129..146
+        STRING@129..146 "\"elf32-littlearm\""
+      COMMA@146..147 ","
+      WHITESPACE@147..148 " "
+      NAME@148..162
+        STRING@148..162 "\"elf32-bigarm\""
+      COMMA@162..163 ","
+      WHITESPACE@163..164 " "
+      NAME@164..181
+        STRING@164..181 "\"elf32-littlearm\""
+      R_PAREN@181..182 ")"
+  WHITESPACE@182..183 "\n"
+  COMMAND@183..207
+    IDENT@183..194 "OUTPUT_ARCH"
+    ARG_LIST@194..207
+      L_PAREN@194..195 "("
+      NAME@195..206
+        IDENT@195..199 "i386"
+        COLON@199..200 ":"
+        IDENT@200..203 "x86"
+        MINUS@203..204 "-"
+        NUMBER@204..206 "64"
+      R_PAREN@206..207 ")"
+  WHITESPACE@207..208 "\n"
+  COMMAND@208..222
+    IDENT@208..214 "TARGET"
+    ARG_LIST@214..222
+      L_PAREN@214..215 "("
+      NAME@215..221
+        IDENT@215..221 "binary"
+      R_PAREN@221..222 ")"
+  WHITESPACE@222..223 "\n"
+  COMMAND@223..238
+    IDENT@223..229 "EXTERN"
+    ARG_LIST@229..238
+      L_PAREN@229..230 "("
+      NAME@230..233
+        IDENT@230..233 "foo"
+      WHITESPACE@233..234 " "
+      NAME@234..237
+        IDENT@234..237 "bar"
+      R_PAREN@237..238 ")"
+  WHITESPACE@238..239 "\n"
+  COMMAND@239..262
+    IDENT@239..262 "FORCE_COMMON_ALLOCATION"
+  WHITESPACE@262..263 "\n"
+  COMMAND@263..288
+    IDENT@263..288 "INHIBIT_COMMON_ALLOCA ..."
+  WHITESPACE@288..289 "\n"
+  COMMAND@289..311
+    IDENT@289..311 "FORCE_GROUP_ALLOCATION"
+  WHITESPACE@311..312 "\n"
+  COMMAND@312..336
+    IDENT@312..323 "NOCROSSREFS"
+    ARG_LIST@323..336
+      L_PAREN@323..324 "("
+      NAME@324..329
+        IDENT@324..329 ".text"
+      WHITESPACE@329..330 " "
+      NAME@330..335
+        IDENT@330..335 ".data"
+      R_PAREN@335..336 ")"
+  WHITESPACE@336..337 "\n"
+  COMMAND@337..364
+    IDENT@337..351 "NOCROSSREFS_TO"
+    ARG_LIST@351..364
+      L_PAREN@351..352 "("
+      NAME@352..357
+        IDENT@352..357 ".text"
+      WHITESPACE@357..358 " "
+      NAME@358..363
+        IDENT@358..363 ".data"
+      R_PAREN@363..364 ")"
+  WHITESPACE@364..365 "\n"
+  COMMAND@365..388
+    IDENT@365..375 "LD_FEATURE"
+    ARG_LIST@375..388
+      L_PAREN@375..376 "("
+      NAME@376..387
+        STRING@376..387 "\"SANE_EXPR\""
+      R_PAREN@387..388 ")"
+  WHITESPACE@388..389 "\n"
+  INSERT_CMD@389..408
+    IDENT@389..395 "INSERT"
+    WHITESPACE@395..396 " "
+    IDENT@396..402 "BEFORE"
+    WHITESPACE@402..403 " "
+    NAME@403..408
+      IDENT@403..408 ".data"
+  WHITESPACE@408..409 "\n"

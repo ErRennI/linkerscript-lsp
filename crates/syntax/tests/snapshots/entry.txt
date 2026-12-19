@@ -1,0 +1,8 @@
+SCRIPT@0..20
+  COMMAND@0..20
+    IDENT@0..5 "ENTRY"
+    ARG_LIST@5..20
+      L_PAREN@5..6 "("
+      NAME@6..19
+        IDENT@6..19 "Reset_Handler"
+      R_PAREN@19..20 ")"

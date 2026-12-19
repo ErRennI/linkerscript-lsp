@@ -1,0 +1,16 @@
+SCRIPT@0..32
+  COMMAND@0..32
+    IDENT@0..5 "GROUP"
+    ARG_LIST@5..32
+      L_PAREN@5..6 "("
+      NAME@6..12
+        IDENT@6..12 "libc.a"
+      WHITESPACE@12..13 " "
+      COMMAND@13..31
+        IDENT@13..22 "AS_NEEDED"
+        ARG_LIST@22..31
+          L_PAREN@22..23 "("
+          NAME@23..30
+            IDENT@23..30 "libm.so"
+          R_PAREN@30..31 ")"
+      R_PAREN@31..32 ")"

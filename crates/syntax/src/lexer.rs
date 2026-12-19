@@ -18,7 +18,7 @@ fn is_ident_continue(c: char) -> bool {
 }
 
 /// Operators, longest first so that e.g. `<<=` wins over `<<` and `<`.
-const OPERATORS: &[(&str, SyntaxKind)] = &[
+pub(crate) const OPERATORS: &[(&str, SyntaxKind)] = &[
     ("<<=", SHL_EQ),
     (">>=", SHR_EQ),
     ("<<", SHL),

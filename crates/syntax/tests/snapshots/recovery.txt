@@ -1,0 +1,80 @@
+SCRIPT@0..100
+  ERROR_NODE@0..3
+    ERROR@0..3 "@@@"
+  WHITESPACE@3..4 " "
+  COMMAND@4..22
+    IDENT@4..9 "ENTRY"
+    ARG_LIST@9..22
+      L_PAREN@9..10 "("
+      NAME@10..14
+        IDENT@10..14 "main"
+      WHITESPACE@14..15 "\n"
+      NAME@15..18
+        IDENT@15..18 "foo"
+      WHITESPACE@18..19 " "
+      NAME@19..22
+        IDENT@19..22 "bar"
+  WHITESPACE@22..23 " "
+  ERROR_NODE@23..29
+    L_CURLY@23..24 "{"
+    WHITESPACE@24..25 " "
+    IDENT@25..26 "x"
+    SEMICOLON@26..27 ";"
+    WHITESPACE@27..28 " "
+    R_CURLY@28..29 "}"
+  WHITESPACE@29..30 " "
+  COMMAND@30..46
+    IDENT@30..41 "OUTPUT_ARCH"
+    ARG_LIST@41..46
+      L_PAREN@41..42 "("
+      NAME@42..45
+        IDENT@42..45 "arm"
+      R_PAREN@45..46 ")"
+  WHITESPACE@46..47 " "
+  ERROR_NODE@47..48
+    R_CURLY@47..48 "}"
+  WHITESPACE@48..49 "\n"
+  PROVIDE@49..65
+    IDENT@49..56 "PROVIDE"
+    L_PAREN@56..57 "("
+    ASSIGNMENT@57..63
+      IDENT@57..58 "y"
+      WHITESPACE@58..59 " "
+      ERROR_NODE@59..61
+        PLUS_EQ@59..61 "+="
+      WHITESPACE@61..62 " "
+      NUMBER@62..63 "1"
+    R_PAREN@63..64 ")"
+    SEMICOLON@64..65 ";"
+  WHITESPACE@65..66 "\n"
+  ASSIGNMENT@66..71
+    IDENT@66..67 "x"
+    WHITESPACE@67..68 " "
+    EQ@68..69 "="
+    WHITESPACE@69..70 " "
+    SEMICOLON@70..71 ";"
+  WHITESPACE@71..72 "\n"
+  MEMORY_CMD@72..92
+    IDENT@72..78 "MEMORY"
+    WHITESPACE@78..79 " "
+    L_CURLY@79..80 "{"
+    WHITESPACE@80..81 " "
+    IDENT@81..84 "RAM"
+    WHITESPACE@84..85 " "
+    COLON@85..86 ":"
+    WHITESPACE@86..87 " "
+    IDENT@87..88 "o"
+    WHITESPACE@88..89 " "
+    EQ@89..90 "="
+    WHITESPACE@90..91 " "
+    NUMBER@91..92 "0"
+  WHITESPACE@92..93 " "
+  COMMENT@93..100 "/* open"
+error 0..3: expected a command or assignment
+error 22..22: expected `)`
+error 23..29: expected a command or assignment
+error 47..48: unmatched `}`
+error 59..61: only `=` is allowed here
+error 69..69: expected an expression
+error 92..92: expected `}`
+error 93..100: unterminated comment

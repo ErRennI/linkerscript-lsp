@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 rowan = "0.16"
+
+[dev-dependencies]
+expect-test = "1.5.1"

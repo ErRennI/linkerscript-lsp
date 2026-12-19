@@ -1,6 +1,6 @@
 //! Syntax kinds and the `rowan` language binding.
 
-/// Kinds of tokens (and, in later tasks, tree nodes).
+/// Kinds of tokens and tree nodes.
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u16)]
@@ -52,10 +52,40 @@ pub enum SyntaxKind {
     GTEQ,
     ERROR,
     EOF,
+
+    // Nodes.
+    SCRIPT,
+    /// A command with an optional `ARG_LIST`, e.g. `ENTRY(main)`, `AS_NEEDED(...)`.
+    COMMAND,
+    /// A parenthesized argument list.
+    ARG_LIST,
+    MEMORY_CMD,
+    SECTIONS_CMD,
+    PHDRS_CMD,
+    VERSION_CMD,
+    ASSIGNMENT,
+    /// `PROVIDE`, `PROVIDE_HIDDEN` or `HIDDEN` wrapping an `ASSIGNMENT`.
+    PROVIDE,
+    ASSERT_CMD,
+    INCLUDE_CMD,
+    INSERT_CMD,
+    REGION_ALIAS_CMD,
+    /// Tokens skipped by error recovery.
+    ERROR_NODE,
+    /// A name-like word: a quoted string or adjacent tokens such as `/usr/lib/crt1.o`.
+    NAME,
+
+    /// Not a kind: the number of kinds. New kinds go above this line.
+    #[doc(hidden)]
+    __LAST,
 }
 
-/// Last variant; keep in sync when adding kinds (used for raw conversion).
-const LAST_KIND: SyntaxKind = SyntaxKind::EOF;
+impl SyntaxKind {
+    /// Whitespace and comments, which the parser skips.
+    pub fn is_trivia(self) -> bool {
+        matches!(self, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)
+    }
+}
 
 impl From<SyntaxKind> for rowan::SyntaxKind {
     fn from(kind: SyntaxKind) -> Self {
@@ -70,9 +100,9 @@ impl rowan::Language for LinkerScriptLang {
     type Kind = SyntaxKind;
 
     fn kind_from_raw(raw: rowan::SyntaxKind) -> SyntaxKind {
-        assert!(raw.0 <= LAST_KIND as u16);
+        assert!(raw.0 < SyntaxKind::__LAST as u16);
         // SAFETY: `SyntaxKind` is `repr(u16)` with contiguous discriminants
-        // from 0 to `LAST_KIND`, and `raw` was just checked to be in range.
+        // from 0 to `__LAST`, and `raw` was just checked to be below it.
         unsafe { std::mem::transmute::<u16, SyntaxKind>(raw.0) }
     }
 
@@ -84,3 +114,27 @@ impl rowan::Language for LinkerScriptLang {
 pub type SyntaxNode = rowan::SyntaxNode<LinkerScriptLang>;
 pub type SyntaxToken = rowan::SyntaxToken<LinkerScriptLang>;
 pub type SyntaxElement = rowan::SyntaxElement<LinkerScriptLang>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rowan::Language;
+
+    #[test]
+    fn every_kind_round_trips_through_raw() {
+        for raw in 0..SyntaxKind::__LAST as u16 {
+            let kind = LinkerScriptLang::kind_from_raw(rowan::SyntaxKind(raw));
+            assert_eq!(LinkerScriptLang::kind_to_raw(kind).0, raw);
+        }
+        assert_eq!(
+            LinkerScriptLang::kind_from_raw(SyntaxKind::NAME.into()),
+            SyntaxKind::NAME
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn out_of_range_raw_kind_is_rejected() {
+        LinkerScriptLang::kind_from_raw(rowan::SyntaxKind(SyntaxKind::__LAST as u16));
+    }
+}

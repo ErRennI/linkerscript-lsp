@@ -1,0 +1,57 @@
+SCRIPT@0..136
+  ASSIGNMENT@0..21
+    IDENT@0..7 "_estack"
+    WHITESPACE@7..8 " "
+    EQ@8..9 "="
+    WHITESPACE@9..10 " "
+    NUMBER@10..20 "0x20020000"
+    SEMICOLON@20..21 ";"
+  WHITESPACE@21..22 "\n"
+  PROVIDE@22..47
+    IDENT@22..29 "PROVIDE"
+    L_PAREN@29..30 "("
+    ASSIGNMENT@30..45
+      IDENT@30..35 "_heap"
+      WHITESPACE@35..36 " "
+      EQ@36..37 "="
+      WHITESPACE@37..38 " "
+      IDENT@38..45 "_estack"
+    R_PAREN@45..46 ")"
+    SEMICOLON@46..47 ";"
+  WHITESPACE@47..48 "\n"
+  PROVIDE@48..76
+    IDENT@48..62 "PROVIDE_HIDDEN"
+    L_PAREN@62..63 "("
+    ASSIGNMENT@63..74
+      IDENT@63..70 "__start"
+      WHITESPACE@70..71 " "
+      EQ@71..72 "="
+      WHITESPACE@72..73 " "
+      NUMBER@73..74 "0"
+    R_PAREN@74..75 ")"
+    SEMICOLON@75..76 ";"
+  WHITESPACE@76..77 "\n"
+  PROVIDE@77..97
+    IDENT@77..83 "HIDDEN"
+    L_PAREN@83..84 "("
+    ASSIGNMENT@84..95
+      IDENT@84..91 "_hidden"
+      WHITESPACE@91..92 " "
+      EQ@92..93 "="
+      WHITESPACE@93..94 " "
+      IDENT@94..95 "."
+    R_PAREN@95..96 ")"
+    SEMICOLON@96..97 ";"
+  WHITESPACE@97..98 "\n"
+  ASSERT_CMD@98..134
+    IDENT@98..104 "ASSERT"
+    ARG_LIST@104..134
+      L_PAREN@104..105 "("
+      IDENT@105..112 "_estack"
+      COMMA@112..113 ","
+      WHITESPACE@113..114 " "
+      NAME@114..133
+        STRING@114..133 "\"stack must be set\""
+      R_PAREN@133..134 ")"
+  SEMICOLON@134..135 ";"
+  WHITESPACE@135..136 "\n"
