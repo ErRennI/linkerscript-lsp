@@ -456,3 +456,109 @@ fn assert_message_is_a_literal() {
         assert!(has_node(&root, SyntaxKind::BIN_EXPR), "{s}");
     }
 }
+
+#[test]
+fn snapshot_memory_stm32() {
+    check(
+        "memory_stm32",
+        "MEMORY\n{\n  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K\n  RAM (xrw) : org = 0x20000000, len = 128K\n}\n",
+    );
+}
+
+#[test]
+fn snapshot_phdrs() {
+    check(
+        "phdrs",
+        "PHDRS\n{\n  headers PT_PHDR PHDRS ;\n  text PT_LOAD FILEHDR PHDRS ;\n  dyn PT_DYNAMIC FLAGS(6);\n}\n",
+    );
+}
+
+#[test]
+fn snapshot_version() {
+    check(
+        "version",
+        "VERSION\n{\n  VERS_1.1 { global: foo1; local: old*; };\n  VERS_2.0 { extern \"C++\" { ns::*; }; } VERS_1.1;\n}\n",
+    );
+}
+
+#[test]
+fn memory_missing_length() {
+    assert_eq!(parse("MEMORY { R : ORIGIN = 0 }").errors().len(), 1);
+}
+
+#[test]
+fn memory_malformed_region_keeps_neighbours() {
+    let p = parse("MEMORY { A : ORIGIN = , LENGTH = 1K  B : ORIGIN = 0, LENGTH = 1K }");
+    assert!(!p.errors().is_empty());
+    let regions = p
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::MEMORY_REGION)
+        .count();
+    assert_eq!(regions, 2);
+    assert!(p.syntax_node().text().to_string().ends_with("1K }"));
+}
+
+#[test]
+fn memory_attrs_and_include() {
+    assert_no_errors("MEMORY { INCLUDE regions.ld\n R (rw!x) : o = 0, l = 1 }");
+    let n = parse("MEMORY { R (rw!x) : o = 0, l = 1 }").syntax_node();
+    let attrs = n
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::MEMORY_ATTRS)
+        .unwrap();
+    assert_eq!(attrs.text().to_string(), "(rw!x)");
+    assert!(has_node(
+        &parse("MEMORY { INCLUDE a.ld }").syntax_node(),
+        SyntaxKind::INCLUDE_CMD
+    ));
+    assert!(!parse("MEMORY { R (rz) : o = 0, l = 1 }")
+        .errors()
+        .is_empty());
+}
+
+#[test]
+fn phdr_nodes() {
+    assert_no_errors("PHDRS { t PT_LOAD FILEHDR PHDRS AT(0x1000) FLAGS(5); n 4; }");
+    assert!(!parse("PHDRS { t ; }").errors().is_empty());
+    let p = parse("PHDRS { t PT_LOAD FLAGS( ; u PT_NOTE; }");
+    assert!(!p.errors().is_empty());
+    assert_eq!(
+        p.syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::PHDR)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn version_forms() {
+    assert_no_errors("VERSION { { global: a; b*; local: *; }; }");
+    assert_no_errors("VERSION { V1 { \"a b\"; ns::*; }; V2 { } V1; }");
+    assert_no_errors("VERSION { V { extern \"C\" { extern \"C++\" { a; }; b; }; c; }; }");
+    let p = parse("VERSION { V { global: a; local: b; }; }");
+    let n = p.syntax_node();
+    assert_eq!(
+        n.descendants()
+            .filter(|n| n.kind() == SyntaxKind::VERSION_SCOPE)
+            .count(),
+        2
+    );
+    assert_eq!(
+        n.descendants()
+            .filter(|n| n.kind() == SyntaxKind::VERSION_PATTERN)
+            .count(),
+        2
+    );
+    assert!(!parse("VERSION { V { a } ; }").errors().is_empty());
+}
+
+#[test]
+fn deep_version_extern_does_not_overflow() {
+    parse_on_small_stack(format!(
+        "VERSION {{ V {{ {}",
+        "extern \"C\" {".repeat(100_000)
+    ));
+    parse_on_small_stack(format!("VERSION {{ V {{ {}", "extern {".repeat(100_000)));
+}

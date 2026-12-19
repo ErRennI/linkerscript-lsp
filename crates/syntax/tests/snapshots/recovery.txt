@@ -62,15 +62,19 @@ SCRIPT@0..100
     WHITESPACE@78..79 " "
     L_CURLY@79..80 "{"
     WHITESPACE@80..81 " "
-    IDENT@81..84 "RAM"
-    WHITESPACE@84..85 " "
-    COLON@85..86 ":"
-    WHITESPACE@86..87 " "
-    IDENT@87..88 "o"
-    WHITESPACE@88..89 " "
-    EQ@89..90 "="
-    WHITESPACE@90..91 " "
-    NUMBER@91..92 "0"
+    MEMORY_REGION@81..92
+      NAME@81..84
+        IDENT@81..84 "RAM"
+      WHITESPACE@84..85 " "
+      COLON@85..86 ":"
+      WHITESPACE@86..87 " "
+      ORIGIN_SPEC@87..92
+        IDENT@87..88 "o"
+        WHITESPACE@88..89 " "
+        EQ@89..90 "="
+        WHITESPACE@90..91 " "
+        LITERAL@91..92
+          NUMBER@91..92 "0"
   WHITESPACE@92..93 " "
   COMMENT@93..100 "/* open"
 error 0..3: expected a command or assignment
@@ -79,5 +83,6 @@ error 23..29: expected a command or assignment
 error 47..48: unmatched `}`
 error 59..61: only `=` is allowed here
 error 69..69: expected an expression
+error 92..92: expected `LENGTH`
 error 92..92: expected `}`
 error 93..100: unterminated comment

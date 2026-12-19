@@ -1,0 +1,65 @@
+SCRIPT@0..105
+  VERSION_CMD@0..104
+    IDENT@0..7 "VERSION"
+    WHITESPACE@7..8 "\n"
+    L_CURLY@8..9 "{"
+    WHITESPACE@9..12 "\n  "
+    VERSION_NODE@12..52
+      NAME@12..20
+        IDENT@12..20 "VERS_1.1"
+      WHITESPACE@20..21 " "
+      L_CURLY@21..22 "{"
+      WHITESPACE@22..23 " "
+      VERSION_SCOPE@23..36
+        IDENT@23..29 "global"
+        COLON@29..30 ":"
+        WHITESPACE@30..31 " "
+        VERSION_PATTERN@31..35
+          IDENT@31..35 "foo1"
+        SEMICOLON@35..36 ";"
+      WHITESPACE@36..37 " "
+      VERSION_SCOPE@37..49
+        IDENT@37..42 "local"
+        COLON@42..43 ":"
+        WHITESPACE@43..44 " "
+        VERSION_PATTERN@44..48
+          IDENT@44..47 "old"
+          STAR@47..48 "*"
+        SEMICOLON@48..49 ";"
+      WHITESPACE@49..50 " "
+      R_CURLY@50..51 "}"
+      SEMICOLON@51..52 ";"
+    WHITESPACE@52..55 "\n  "
+    VERSION_NODE@55..102
+      NAME@55..63
+        IDENT@55..63 "VERS_2.0"
+      WHITESPACE@63..64 " "
+      L_CURLY@64..65 "{"
+      WHITESPACE@65..66 " "
+      VERSION_SCOPE@66..90
+        VERSION_EXTERN@66..90
+          IDENT@66..72 "extern"
+          WHITESPACE@72..73 " "
+          STRING@73..78 "\"C++\""
+          WHITESPACE@78..79 " "
+          L_CURLY@79..80 "{"
+          WHITESPACE@80..81 " "
+          VERSION_SCOPE@81..87
+            VERSION_PATTERN@81..86
+              IDENT@81..83 "ns"
+              COLON@83..84 ":"
+              COLON@84..85 ":"
+              STAR@85..86 "*"
+            SEMICOLON@86..87 ";"
+          WHITESPACE@87..88 " "
+          R_CURLY@88..89 "}"
+          SEMICOLON@89..90 ";"
+      WHITESPACE@90..91 " "
+      R_CURLY@91..92 "}"
+      WHITESPACE@92..93 " "
+      NAME_REF@93..101
+        IDENT@93..101 "VERS_1.1"
+      SEMICOLON@101..102 ";"
+    WHITESPACE@102..103 "\n"
+    R_CURLY@103..104 "}"
+  WHITESPACE@104..105 "\n"

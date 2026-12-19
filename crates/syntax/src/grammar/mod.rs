@@ -1,6 +1,9 @@
 //! Grammar of the script and its top-level commands.
 
 mod expr;
+mod memory;
+mod phdrs;
+mod version;
 
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
@@ -286,15 +289,20 @@ fn block_command(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
     p.bump(IDENT);
     if p.at(L_CURLY) {
-        balanced_block(p);
+        match kind {
+            MEMORY_CMD => memory::block(p),
+            PHDRS_CMD => phdrs::block(p),
+            VERSION_CMD => version::block(p),
+            _ => balanced_block(p),
+        }
     } else {
         p.error("expected `{`");
     }
     m.complete(p, kind);
 }
 
-/// Placeholder until the block grammars land: `{`, a brace-balanced run of
-/// tokens, `}`.
+/// Placeholder until the `SECTIONS` grammar lands: `{`, a brace-balanced run
+/// of tokens, `}`.
 fn balanced_block(p: &mut Parser) {
     p.bump(L_CURLY);
     let mut depth = 0u32;

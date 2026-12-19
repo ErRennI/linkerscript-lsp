@@ -1,0 +1,45 @@
+SCRIPT@0..94
+  PHDRS_CMD@0..93
+    IDENT@0..5 "PHDRS"
+    WHITESPACE@5..6 "\n"
+    L_CURLY@6..7 "{"
+    WHITESPACE@7..10 "\n  "
+    PHDR@10..33
+      NAME@10..17
+        IDENT@10..17 "headers"
+      WHITESPACE@17..18 " "
+      IDENT@18..25 "PT_PHDR"
+      WHITESPACE@25..26 " "
+      IDENT@26..31 "PHDRS"
+      WHITESPACE@31..32 " "
+      SEMICOLON@32..33 ";"
+    WHITESPACE@33..36 "\n  "
+    PHDR@36..64
+      NAME@36..40
+        IDENT@36..40 "text"
+      WHITESPACE@40..41 " "
+      IDENT@41..48 "PT_LOAD"
+      WHITESPACE@48..49 " "
+      IDENT@49..56 "FILEHDR"
+      WHITESPACE@56..57 " "
+      IDENT@57..62 "PHDRS"
+      WHITESPACE@62..63 " "
+      SEMICOLON@63..64 ";"
+    WHITESPACE@64..67 "\n  "
+    PHDR@67..91
+      NAME@67..70
+        IDENT@67..70 "dyn"
+      WHITESPACE@70..71 " "
+      IDENT@71..81 "PT_DYNAMIC"
+      WHITESPACE@81..82 " "
+      CALL_EXPR@82..90
+        IDENT@82..87 "FLAGS"
+        ARG_LIST@87..90
+          L_PAREN@87..88 "("
+          LITERAL@88..89
+            NUMBER@88..89 "6"
+          R_PAREN@89..90 ")"
+      SEMICOLON@90..91 ";"
+    WHITESPACE@91..92 "\n"
+    R_CURLY@92..93 "}"
+  WHITESPACE@93..94 "\n"

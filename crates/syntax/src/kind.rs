@@ -90,6 +90,26 @@ pub enum SyntaxKind {
     /// The location counter `.`.
     DOT_EXPR,
 
+    /// `name (attrs) : ORIGIN = expr, LENGTH = expr` inside `MEMORY`.
+    MEMORY_REGION,
+    /// The parenthesized attribute group of a memory region, e.g. `(rx!w)`.
+    MEMORY_ATTRS,
+    /// `ORIGIN = expr` (also `org`, `o`).
+    ORIGIN_SPEC,
+    /// `LENGTH = expr` (also `len`, `l`).
+    LENGTH_SPEC,
+    /// `name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ;` inside `PHDRS`.
+    PHDR,
+    /// `[name] { scopes } [dependency] ;` inside `VERSION`; the name is a
+    /// `NAME`, the dependency a `NAME_REF`.
+    VERSION_NODE,
+    /// An optional `global:` / `local:` label and the patterns under it.
+    VERSION_SCOPE,
+    /// A symbol pattern: an identifier, glob or quoted string.
+    VERSION_PATTERN,
+    /// `extern "C++" { scopes } ;` inside a version node.
+    VERSION_EXTERN,
+
     /// Not a kind: the number of kinds. New kinds go above this line.
     #[doc(hidden)]
     __LAST,

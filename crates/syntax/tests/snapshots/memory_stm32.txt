@@ -1,0 +1,64 @@
+SCRIPT@0..104
+  MEMORY_CMD@0..103
+    IDENT@0..6 "MEMORY"
+    WHITESPACE@6..7 "\n"
+    L_CURLY@7..8 "{"
+    WHITESPACE@8..11 "\n  "
+    MEMORY_REGION@11..58
+      NAME@11..16
+        IDENT@11..16 "FLASH"
+      WHITESPACE@16..17 " "
+      MEMORY_ATTRS@17..21
+        L_PAREN@17..18 "("
+        IDENT@18..20 "rx"
+        R_PAREN@20..21 ")"
+      WHITESPACE@21..22 " "
+      COLON@22..23 ":"
+      WHITESPACE@23..24 " "
+      ORIGIN_SPEC@24..43
+        IDENT@24..30 "ORIGIN"
+        WHITESPACE@30..31 " "
+        EQ@31..32 "="
+        WHITESPACE@32..33 " "
+        LITERAL@33..43
+          NUMBER@33..43 "0x08000000"
+      COMMA@43..44 ","
+      WHITESPACE@44..45 " "
+      LENGTH_SPEC@45..58
+        IDENT@45..51 "LENGTH"
+        WHITESPACE@51..52 " "
+        EQ@52..53 "="
+        WHITESPACE@53..54 " "
+        LITERAL@54..58
+          NUMBER@54..58 "512K"
+    WHITESPACE@58..61 "\n  "
+    MEMORY_REGION@61..101
+      NAME@61..64
+        IDENT@61..64 "RAM"
+      WHITESPACE@64..65 " "
+      MEMORY_ATTRS@65..70
+        L_PAREN@65..66 "("
+        IDENT@66..69 "xrw"
+        R_PAREN@69..70 ")"
+      WHITESPACE@70..71 " "
+      COLON@71..72 ":"
+      WHITESPACE@72..73 " "
+      ORIGIN_SPEC@73..89
+        IDENT@73..76 "org"
+        WHITESPACE@76..77 " "
+        EQ@77..78 "="
+        WHITESPACE@78..79 " "
+        LITERAL@79..89
+          NUMBER@79..89 "0x20000000"
+      COMMA@89..90 ","
+      WHITESPACE@90..91 " "
+      LENGTH_SPEC@91..101
+        IDENT@91..94 "len"
+        WHITESPACE@94..95 " "
+        EQ@95..96 "="
+        WHITESPACE@96..97 " "
+        LITERAL@97..101
+          NUMBER@97..101 "128K"
+    WHITESPACE@101..102 "\n"
+    R_CURLY@102..103 "}"
+  WHITESPACE@103..104 "\n"
