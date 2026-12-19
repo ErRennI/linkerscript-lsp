@@ -150,8 +150,9 @@ fn arg_list(p: &mut Parser) {
     let m = p.start();
     p.bump(L_PAREN);
     loop {
-        if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
+        if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN && p.enter() {
             paren_command(p, COMMAND);
+            p.leave();
         } else if at_name_start(p) {
             name(p);
         } else if p.at(COMMA) {
@@ -221,11 +222,7 @@ fn assert_cmd(p: &mut Parser) {
         p.bump(L_PAREN);
         expr::expr(p);
         if p.expect(COMMA) {
-            if at_name_start(p) {
-                name(p);
-            } else {
-                p.error("expected a message");
-            }
+            expr::expr(p);
         }
         p.expect(R_PAREN);
         args.complete(p, ARG_LIST);

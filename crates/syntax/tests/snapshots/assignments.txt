@@ -59,7 +59,7 @@ SCRIPT@0..136
         IDENT@105..112 "_estack"
       COMMA@112..113 ","
       WHITESPACE@113..114 " "
-      NAME@114..133
+      LITERAL@114..133
         STRING@114..133 "\"stack must be set\""
       R_PAREN@133..134 ")"
   SEMICOLON@134..135 ";"

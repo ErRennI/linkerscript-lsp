@@ -378,3 +378,81 @@ fn unfinished_expressions_recover() {
         assert_eq!(parse(s).errors().len(), n, "{}", debug_tree(s));
     }
 }
+
+/// Parses `text` on a thread with the default test stack size, 2 MB.
+fn parse_on_small_stack(text: String) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let p = parse(&text);
+            assert!(!p.errors().is_empty());
+            assert_eq!(p.syntax_node().text().to_string(), text);
+        })
+        .unwrap()
+        .join()
+        .expect("parser overflowed the stack");
+}
+
+#[test]
+fn deep_parens_do_not_overflow() {
+    parse_on_small_stack(format!("a = {}1;", "(".repeat(100_000)));
+    parse_on_small_stack(format!(
+        "a = {}1{};",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    ));
+    parse_on_small_stack(format!("a = {}1;", "f(".repeat(100_000)));
+}
+
+#[test]
+fn deep_prefix_operators_do_not_overflow() {
+    parse_on_small_stack(format!("a = {}1;", "-".repeat(100_000)));
+}
+
+#[test]
+fn deep_ternary_chain_does_not_overflow() {
+    parse_on_small_stack(format!("a = {}c;", "b ? c : ".repeat(100_000)));
+    parse_on_small_stack(format!("a = {}c;", "b ? ".repeat(100_000)));
+    parse_on_small_stack(format!("a = {}c;", "b ? (".repeat(100_000)));
+}
+
+#[test]
+fn deep_as_needed_does_not_overflow() {
+    parse_on_small_stack(format!("GROUP({}", "AS_NEEDED(".repeat(100_000)));
+}
+
+#[test]
+fn long_left_assoc_chain_does_not_overflow() {
+    parse_on_small_stack(format!("a = 1{}", "+1".repeat(100_000)));
+}
+
+#[test]
+fn moderate_nesting_is_fine() {
+    let text = format!("a = {}1{};", "(".repeat(200), ")".repeat(200));
+    assert_no_errors(&text);
+    assert_no_errors(&format!("a = {}c;", "b ? c : ".repeat(200)));
+    assert_no_errors(&format!("a = {}1;", "-".repeat(200)));
+}
+
+#[test]
+fn too_deep_nesting_reports_once() {
+    let text = format!("a = {}1{};", "(".repeat(1000), ")".repeat(1000));
+    let p = parse(&text);
+    let n = p
+        .errors()
+        .iter()
+        .filter(|e| e.message == "nesting is too deep")
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn assert_message_is_a_literal() {
+    for s in ["ASSERT(. < 0x1000, \"msg\")", "ASSERT(a + 1, \"m\");"] {
+        assert_no_errors(s);
+        let root = parse(s).syntax_node();
+        assert!(!has_node(&root, SyntaxKind::NAME), "{s}");
+        assert!(has_node(&root, SyntaxKind::LITERAL), "{s}");
+        assert!(has_node(&root, SyntaxKind::BIN_EXPR), "{s}");
+    }
+}

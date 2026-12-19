@@ -3,9 +3,6 @@
 use crate::parser::{CompletedMarker, Parser};
 use crate::SyntaxKind::{self, *};
 
-/// Binding power of the unary operators `-`, `!` and `~`.
-const PREFIX_BP: u8 = 11;
-
 /// Parses an expression, reporting "expected an expression" if none starts here.
 pub(crate) fn expr(p: &mut Parser) {
     expr_bp(p, 0);
@@ -37,41 +34,118 @@ fn infix_bp(kind: SyntaxKind) -> Option<u8> {
 /// Parses operators binding at least as tightly as `min_bp`. The ternary
 /// operator has binding power 0 and associates to the right.
 fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
-    let mut lhs = operand(p)?;
+    if !p.enter() {
+        skip_too_deep(p);
+        return None;
+    }
+    let lhs = expr_bp_inner(p, min_bp);
+    p.leave();
+    lhs
+}
+
+/// Past the nesting limit: skips the rest of the expression, keeping
+/// brackets balanced, in one `ERROR_NODE` (the error is already reported).
+fn skip_too_deep(p: &mut Parser) {
+    let m = p.start();
+    let mut depth = 0u32;
     loop {
-        if min_bp == 0 && p.at(QUESTION) {
+        match p.current() {
+            EOF | SEMICOLON | R_CURLY => break,
+            _ if super::at_command_start(p) => break,
+            L_PAREN => depth += 1,
+            R_PAREN if depth == 0 => break,
+            R_PAREN => depth -= 1,
+            COMMA | COLON if depth == 0 => break,
+            _ => {}
+        }
+        p.bump_any();
+    }
+    m.complete(p, ERROR_NODE);
+}
+
+fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
+    let mut lhs = binary(p, min_bp.max(1))?;
+    if min_bp == 0 {
+        // A right-associative `?:` chain is parsed in a loop, with the
+        // enclosing ternaries completed last, so its length costs no stack.
+        // Each link nests one level in the tree, so it counts as depth.
+        let mut open = Vec::new();
+        while p.at(QUESTION) {
+            if !p.enter() {
+                skip_too_deep(p);
+                break;
+            }
             let m = lhs.precede(p);
             p.bump(QUESTION);
             expr_bp(p, 0);
-            if p.expect(COLON) {
-                expr_bp(p, 0);
+            let has_else = p.expect(COLON);
+            open.push(m);
+            if !has_else {
+                break;
             }
-            lhs = m.complete(p, TERNARY_EXPR);
-            continue;
+            match binary(p, 1) {
+                Some(next) => lhs = next,
+                None => break,
+            }
         }
-        let Some(bp) = infix_bp(p.current()) else {
-            break;
-        };
+        while let Some(m) = open.pop() {
+            lhs = m.complete(p, TERNARY_EXPR);
+            p.leave();
+        }
+    }
+    Some(lhs)
+}
+
+/// Binary operators binding at least as tightly as `min_bp`.
+fn binary(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
+    let mut lhs = operand(p)?;
+    // Each link of a left-associative chain nests one level in the tree.
+    let mut entered = 0;
+    while let Some(bp) = infix_bp(p.current()) {
         if bp < min_bp {
+            break;
+        }
+        if !p.enter() {
+            skip_too_deep(p);
             break;
         }
         let m = lhs.precede(p);
         p.bump_any();
         expr_bp(p, bp + 1);
         lhs = m.complete(p, BIN_EXPR);
+        entered += 1;
+    }
+    for _ in 0..entered {
+        p.leave();
     }
     Some(lhs)
 }
 
-/// A prefix expression or an atom; `None` after reporting a missing operand.
+/// Prefix operators and an atom; `None` after reporting a missing operand.
 fn operand(p: &mut Parser) -> Option<CompletedMarker> {
-    match p.current() {
-        MINUS | BANG | TILDE => {
-            let m = p.start();
-            p.bump_any();
-            expr_bp(p, PREFIX_BP);
-            Some(m.complete(p, PREFIX_EXPR))
+    // Prefix operators are collected in a loop so that a long run of them
+    // costs no stack.
+    let mut prefixes = Vec::new();
+    let mut too_deep = false;
+    while p.at_any(&[MINUS, BANG, TILDE]) {
+        if !p.enter() {
+            too_deep = true;
+            skip_too_deep(p);
+            break;
         }
+        prefixes.push(p.start());
+        p.bump_any();
+    }
+    let mut result = if too_deep { None } else { atom(p) };
+    while let Some(m) = prefixes.pop() {
+        result = Some(m.complete(p, PREFIX_EXPR));
+        p.leave();
+    }
+    result
+}
+
+fn atom(p: &mut Parser) -> Option<CompletedMarker> {
+    match p.current() {
         NUMBER | STRING => {
             let m = p.start();
             p.bump_any();

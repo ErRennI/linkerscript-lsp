@@ -32,6 +32,9 @@ pub(crate) enum Event {
 /// considered stuck in a loop (checked in debug builds only).
 const STEP_LIMIT: u32 = 10_000;
 
+/// Maximum nesting of parentheses, calls and similar recursive constructs.
+const MAX_DEPTH: u32 = 256;
+
 pub(crate) struct Parser<'t> {
     text: &'t str,
     /// Non-trivia tokens with their ranges in `text`.
@@ -39,6 +42,9 @@ pub(crate) struct Parser<'t> {
     pos: usize,
     events: Vec<Event>,
     steps: Cell<u32>,
+    /// Current nesting of recursive constructs; see [`Parser::enter`].
+    depth: u32,
+    depth_error_reported: bool,
 }
 
 impl<'t> Parser<'t> {
@@ -58,7 +64,29 @@ impl<'t> Parser<'t> {
             pos: 0,
             events: Vec::new(),
             steps: Cell::new(0),
+            depth: 0,
+            depth_error_reported: false,
         }
+    }
+
+    /// Enters one level of a recursive construct. Returns `false` (after
+    /// reporting it once) when nesting is too deep to recurse further, so
+    /// that no input can overflow the stack. Every `true` must be paired
+    /// with [`Parser::leave`].
+    pub(crate) fn enter(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH {
+            if !self.depth_error_reported {
+                self.depth_error_reported = true;
+                self.error("nesting is too deep");
+            }
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.depth -= 1;
     }
 
     pub(crate) fn finish(self) -> Vec<Event> {
