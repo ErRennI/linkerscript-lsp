@@ -227,6 +227,14 @@ impl Workspace {
         }
     }
 
+    /// The loaded files, in id order.
+    pub(crate) fn files(&self) -> Vec<FileId> {
+        (0..self.files.len())
+            .filter(|&i| self.files[i].is_some())
+            .map(|i| FileId(i as u32))
+            .collect()
+    }
+
     pub(crate) fn path(&self, id: FileId) -> &Path {
         &self.paths[index(id)]
     }

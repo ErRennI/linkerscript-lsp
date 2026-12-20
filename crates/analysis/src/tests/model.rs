@@ -970,3 +970,41 @@ fn random_include_graphs_settle() {
         }
     }
 }
+
+#[test]
+fn extern_insert_and_nocrossrefs_names_are_refs() {
+    let (an, file, _) = fixture(
+        "EXTERN(ext1 ext2)\n\
+         SECTIONS {\n\
+             .a : { *(.a) }\n\
+             NOCROSSREFS(.a .b)\n\
+             NOCROSSREFS_TO(.a .b)\n\
+         }\n\
+         INSERT AFTER .a\n",
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Symbol, "ext1"),
+            (Symbol, "ext2"),
+            (Section, ".a"),
+            (Section, ".b"),
+            (Section, ".a"),
+            (Section, ".b"),
+            (Section, ".a"),
+        ])
+    );
+}
+
+#[test]
+fn quoted_builtin_arguments_are_refs() {
+    let text = "x = ORIGIN(\"CC RAM\") + SIZEOF(\".note.gnu.build-id\");\n";
+    let (an, file, _) = fixture(text);
+    let model = an.model(file);
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Region, "CC RAM"), (Section, ".note.gnu.build-id")])
+    );
+    assert_eq!(&text[model.refs[0].range], "\"CC RAM\"");
+    assert_eq!(&text[model.refs[1].range], "\".note.gnu.build-id\"");
+}

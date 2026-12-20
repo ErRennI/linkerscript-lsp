@@ -2,7 +2,7 @@
 //! segments and version nodes are defined and used.
 
 use syntax::ast::{
-    Assignment, AstNode, CallExpr, Expr, MemoryRegion, Name, NameRef, OutputSection,
+    Assignment, AstNode, CallExpr, Expr, Literal, MemoryRegion, Name, NameRef, OutputSection,
     OverlaySection, Phdr, RegionAlias, VersionNode,
 };
 use syntax::{Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
@@ -150,10 +150,23 @@ impl Collector<'_> {
                     }
                 }
                 COMMAND => {
-                    for name in command_args(&node, "ENTRY") {
-                        self.reference(DefKind::Symbol, name.text(), name.syntax());
+                    for (keyword, kind) in [
+                        ("ENTRY", DefKind::Symbol),
+                        ("EXTERN", DefKind::Symbol),
+                        ("NOCROSSREFS", DefKind::Section),
+                        ("NOCROSSREFS_TO", DefKind::Section),
+                    ] {
+                        for name in command_args(&node, keyword) {
+                            self.reference(kind, name.text(), name.syntax());
+                        }
                     }
                 }
+                INSERT_CMD => {
+                    for name in node.children().filter_map(Name::cast) {
+                        self.reference(DefKind::Section, name.text(), name.syntax());
+                    }
+                }
+                LITERAL => self.quoted_builtin_argument(&node),
                 NAME_REF => {
                     if let Some(kind) = name_ref_kind(&node) {
                         let name = NameRef::cast(node.clone()).map(|n| n.text());
@@ -180,6 +193,26 @@ impl Collector<'_> {
             target.syntax().text_range(),
             full.text_range(),
         );
+    }
+
+    /// The string argument of `ORIGIN("CC RAM")`, `SIZEOF(".a b")` and the
+    /// like.
+    fn quoted_builtin_argument(&mut self, literal: &SyntaxNode) {
+        let Some(list) = literal
+            .parent()
+            .filter(|p| p.kind() == SyntaxKind::ARG_LIST)
+        else {
+            return;
+        };
+        let Some(call) = list.parent().and_then(CallExpr::cast) else {
+            return;
+        };
+        let Some(kind) = name_arg_kind(&call.func_name()) else {
+            return;
+        };
+        if let Some(name) = Literal::cast(literal.clone()).and_then(|l| l.string_value()) {
+            self.reference(kind, name, literal);
+        }
     }
 
     fn def(&mut self, kind: DefKind, name: Option<Name>, full: &SyntaxNode) {

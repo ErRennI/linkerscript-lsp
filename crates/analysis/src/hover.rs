@@ -49,7 +49,7 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
 
 /// The token to hover at `offset`: a word next to it, else any token that
 /// is no trivia.
-fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
+pub(crate) fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
     let (left, right) = (
         root.token_at_offset(offset).left_biased(),
         root.token_at_offset(offset).right_biased(),

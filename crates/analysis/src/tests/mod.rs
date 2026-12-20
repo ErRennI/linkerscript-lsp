@@ -4,4 +4,6 @@ mod eval;
 mod hover;
 mod inlay;
 mod model;
+mod navigation;
 mod signature;
+mod symbols;

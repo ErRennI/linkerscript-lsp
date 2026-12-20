@@ -10,7 +10,9 @@ mod hover;
 mod inlay;
 pub mod known_symbols;
 mod model;
+mod navigation;
 mod signature;
+mod symbols;
 mod workspace;
 
 #[cfg(test)]
@@ -28,7 +30,9 @@ pub use eval::{eval, parse_number, region_bounds};
 pub use hover::{hover, HoverResult};
 pub use inlay::{inlay_hints, InlayHint};
 pub use model::{Def, DefKind, Model, Ref};
+pub use navigation::{goto_definition, prepare_rename, references, rename};
 pub use signature::{signature_help, SignatureHelp};
+pub use symbols::{document_symbols, workspace_symbols, DocumentSymbol, SymbolKind};
 pub use syntax::{FragmentKind, TextRange, TextSize};
 
 use syntax::Parse;
@@ -69,6 +73,11 @@ impl Analysis {
     pub fn remove_file(&mut self, file: FileId) {
         self.workspace.remove_file(file);
         self.invalidate();
+    }
+
+    /// The loaded files, in id order.
+    pub fn files(&self) -> Vec<FileId> {
+        self.workspace.files()
     }
 
     pub fn file_path(&self, file: FileId) -> &Path {
