@@ -10,12 +10,14 @@ use std::process::ExitCode;
 const HELP: &str = "\
 A language server for GNU ld linker scripts.
 
-Usage: linkerscript-lsp [--version | --help]
+Usage: linkerscript-lsp [--stdio | --version | --help]
 
 Without arguments, it speaks the Language Server Protocol over stdin and
 stdout.
 
 Options:
+  --stdio    Speak LSP over stdin and stdout (the default; accepted
+             because many clients pass it)
   --version  Print the version and exit
   --help     Print this help and exit
 ";
@@ -23,7 +25,7 @@ Options:
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
-        (None, _) => {}
+        (None, _) | (Some("--stdio"), None) => {}
         (Some("--version"), None) => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;

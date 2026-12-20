@@ -32,8 +32,10 @@ struct Client {
 }
 
 impl Client {
-    fn spawn() -> Client {
+    /// A server started with the arguments `args`.
+    fn spawn(args: &[&str]) -> Client {
         let mut child = Command::new(BIN)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -56,7 +58,7 @@ impl Client {
     /// A server initialized with the client `capabilities`, and the result
     /// of `initialize`.
     fn start(capabilities: Value) -> (Client, Value) {
-        let mut client = Client::spawn();
+        let mut client = Client::spawn(&[]);
         let result = client.request(
             "initialize",
             json!({ "processId": null, "rootUri": null, "capabilities": capabilities }),
@@ -293,7 +295,24 @@ fn version_flag() {
         .unwrap()
         .contains("--version"));
     let unknown = Command::new(BIN).arg("--bogus").output().unwrap();
-    assert!(!unknown.status.success());
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn stdio_flag_is_accepted() {
+    // Many clients append `--stdio`; it is what the server does anyway.
+    let mut client = Client::spawn(&["--stdio"]);
+    let result = client.request(
+        "initialize",
+        json!({ "processId": null, "rootUri": null, "capabilities": {} }),
+    );
+    assert_eq!(result["serverInfo"]["name"], "linkerscript-lsp");
+    client.notify("initialized", json!({}));
+    let response = client.response("shutdown", Value::Null);
+    assert_eq!(response["result"], Value::Null);
+    assert!(response.get("error").is_none(), "{response}");
+    client.notify("exit", Value::Null);
+    assert_eq!(client.wait_for_exit().code(), Some(0));
 }
 
 #[test]
