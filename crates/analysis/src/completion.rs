@@ -1,0 +1,529 @@
+//! Completion candidates at a cursor position: keywords for the block the
+//! cursor is in, and the names defined in the file's include closure where
+//! one is expected.
+//!
+//! The context is read from the last token before the cursor and its
+//! ancestors in the syntax tree, as the parser left them for half-typed
+//! text (with error nodes, unclosed blocks and the end of the file).
+
+use std::collections::HashSet;
+
+use syntax::ast::{Assignment, AstNode, CallExpr};
+use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+
+use crate::docs::{self, DocKind};
+use crate::model::name_arg_kind;
+use crate::{Analysis, DefKind, FileId, FragmentKind, TextSize};
+
+use SyntaxKind::*;
+
+/// What a [`CompletionItem`] stands for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompletionKind {
+    Keyword,
+    Function,
+    Region,
+    Section,
+    Symbol,
+    Phdr,
+    Snippet,
+}
+
+/// A candidate to insert at the cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// What the item is shown and filtered as: a keyword, or a name
+    /// without the quotes it may need.
+    pub label: String,
+    pub kind: CompletionKind,
+    /// A short description, such as the signature of a keyword.
+    pub detail: Option<String>,
+    /// What to insert instead of the label, in LSP snippet syntax (`$1`,
+    /// `${1:name}`, `$0`); `None` to insert the label.
+    pub insert_snippet: Option<String>,
+}
+
+const MEMORY_SNIPPET: &str =
+    "MEMORY\n{\n\t${1:FLASH} (rx) : ORIGIN = ${2:0x08000000}, LENGTH = ${3:512K}\n}";
+const SECTIONS_SNIPPET: &str = "SECTIONS\n{\n\t$0\n}";
+const INPUT_SECTION_SNIPPET: &str = "*(${1:.text*})";
+
+/// Commands of the top level, besides `MEMORY` and `SECTIONS`, which are
+/// offered as snippets.
+const TOP_LEVEL_KEYWORDS: &[&str] = &[
+    "ENTRY",
+    "INCLUDE",
+    "INPUT",
+    "GROUP",
+    "OUTPUT",
+    "SEARCH_DIR",
+    "STARTUP",
+    "OUTPUT_FORMAT",
+    "OUTPUT_ARCH",
+    "TARGET",
+    "REGION_ALIAS",
+    "EXTERN",
+    "FORCE_COMMON_ALLOCATION",
+    "INHIBIT_COMMON_ALLOCATION",
+    "FORCE_GROUP_ALLOCATION",
+    "INSERT",
+    "NOCROSSREFS",
+    "NOCROSSREFS_TO",
+    "LD_FEATURE",
+    "PHDRS",
+    "VERSION",
+    "PROVIDE",
+    "PROVIDE_HIDDEN",
+    "HIDDEN",
+    "ASSERT",
+];
+
+/// Statements allowed both directly in `SECTIONS` and in section bodies.
+const STATEMENT_KEYWORDS: &[&str] = &["PROVIDE", "PROVIDE_HIDDEN", "HIDDEN", "ASSERT", "INCLUDE"];
+
+/// Keywords directly in `SECTIONS`, besides the statements.
+const SECTIONS_KEYWORDS: &[&str] = &["OVERLAY", "/DISCARD/", "ENTRY"];
+
+/// Keywords of output section bodies, besides the statements.
+const BODY_KEYWORDS: &[&str] = &[
+    "KEEP",
+    "SORT",
+    "SORT_BY_NAME",
+    "SORT_BY_ALIGNMENT",
+    "SORT_BY_INIT_PRIORITY",
+    "SORT_NONE",
+    "REVERSE",
+    "EXCLUDE_FILE",
+    "INPUT_SECTION_FLAGS",
+    "BYTE",
+    "SHORT",
+    "LONG",
+    "QUAD",
+    "SQUAD",
+    "FILL",
+    "CREATE_OBJECT_SYMBOLS",
+    "CONSTRUCTORS",
+];
+
+/// Section types offered in the parentheses after an output section name.
+const SECTION_TYPES: &[&str] = &["NOLOAD", "COPY", "INFO", "OVERLAY", "READONLY"];
+
+/// The names `CONSTANT(...)` takes.
+const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
+
+/// Tokens that can end an item of a block, such as `;` or the `)` of
+/// `KEEP(...)`, as opposed to tokens that something must follow, such as
+/// `:` or `=`.
+const ITEM_END: &[SyntaxKind] = &[
+    SEMICOLON, COMMA, R_CURLY, R_PAREN, R_BRACK, IDENT, NUMBER, STRING, STAR, QUESTION,
+];
+
+/// What may be written at the cursor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Context {
+    /// A command at the top level of a script.
+    TopLevel,
+    /// An item directly in `SECTIONS`.
+    SectionsItem,
+    /// An item of an output section body.
+    BodyItem,
+    Region,
+    Section,
+    Phdr,
+    /// A section type, as in `.bss (NOLOAD) :`.
+    SectionType,
+    /// An operand of an expression.
+    Expr,
+    /// The name in `CONSTANT(...)`.
+    ConstantName,
+}
+
+/// The completion candidates at `offset` in `file`, deduplicated and
+/// sorted by label. Empty inside a comment, a string or a number, and
+/// where nothing is known to fit.
+pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<CompletionItem> {
+    let root = an.parse(file).syntax_node();
+    let Some(cursor) = Cursor::at(&root, offset) else {
+        return Vec::new();
+    };
+    // Alone, a half-typed word such as `SE` parses as an output section
+    // body, and a file that no `INCLUDE` names is then read as one. A file
+    // holding only that word is rather a new script.
+    let only_the_word = cursor.prev.is_none() && cursor.next().is_none();
+    let fragment = if only_the_word && an.includers(file).is_empty() {
+        FragmentKind::Script
+    } else {
+        an.fragment_kind(file)
+    };
+    let Some(context) = context(&cursor, &root, fragment) else {
+        return Vec::new();
+    };
+    let names = |kind: DefKind, item_kind: CompletionKind| -> Vec<CompletionItem> {
+        an.model(file)
+            .defs
+            .iter()
+            .filter(|d| d.kind == kind && !(kind == DefKind::Section && d.name == "/DISCARD/"))
+            .map(|d| name_item(item_kind, &d.name))
+            .collect()
+    };
+    let items = match context {
+        Context::TopLevel => {
+            let mut items = keywords(TOP_LEVEL_KEYWORDS);
+            items.push(snippet("MEMORY", MEMORY_SNIPPET));
+            items.push(snippet("SECTIONS", SECTIONS_SNIPPET));
+            items
+        }
+        Context::SectionsItem => {
+            [keywords(SECTIONS_KEYWORDS), keywords(STATEMENT_KEYWORDS)].concat()
+        }
+        Context::BodyItem => {
+            let mut items = [keywords(BODY_KEYWORDS), keywords(STATEMENT_KEYWORDS)].concat();
+            items.push(CompletionItem {
+                label: "*(...)".to_string(),
+                kind: CompletionKind::Snippet,
+                detail: Some("input section description".to_string()),
+                insert_snippet: Some(INPUT_SECTION_SNIPPET.to_string()),
+            });
+            items
+        }
+        Context::Region => names(DefKind::Region, CompletionKind::Region),
+        Context::Section => names(DefKind::Section, CompletionKind::Section),
+        Context::Phdr => names(DefKind::Phdr, CompletionKind::Phdr),
+        Context::SectionType => keywords(SECTION_TYPES),
+        Context::Expr => {
+            let mut items: Vec<_> = docs::all()
+                .iter()
+                .filter(|d| d.kind == DocKind::Function)
+                .map(|d| CompletionItem {
+                    label: d.name.to_string(),
+                    kind: CompletionKind::Function,
+                    detail: Some(d.signature.to_string()),
+                    insert_snippet: None,
+                })
+                .collect();
+            items.push(CompletionItem {
+                label: ".".to_string(),
+                kind: CompletionKind::Symbol,
+                detail: Some("location counter".to_string()),
+                insert_snippet: None,
+            });
+            items.extend(names(DefKind::Symbol, CompletionKind::Symbol));
+            items
+        }
+        Context::ConstantName => keywords(CONSTANT_NAMES),
+    };
+    dedup_and_sort(items)
+}
+
+/// The tokens around the cursor.
+struct Cursor {
+    offset: TextSize,
+    /// The name being typed: the identifier or quoted name that the cursor
+    /// is in or right after.
+    word: Option<SyntaxToken>,
+    /// The last token before the word, or before the cursor without one,
+    /// trivia skipped.
+    prev: Option<SyntaxToken>,
+}
+
+impl Cursor {
+    /// `None` inside a comment, a string or a number, where nothing is
+    /// completed.
+    fn at(root: &SyntaxNode, offset: TextSize) -> Option<Cursor> {
+        if offset > root.text_range().end() {
+            return None;
+        }
+        // The token holding the character before the cursor.
+        let left = if offset == TextSize::from(0) {
+            None
+        } else {
+            root.token_at_offset(offset).left_biased()
+        };
+        let mut word = None;
+        let mut before = left.clone();
+        if let Some(token) = &left {
+            match token.kind() {
+                COMMENT | STRING if is_inside(token, offset) => return None,
+                NUMBER => return None,
+                IDENT | STRING => {
+                    word = left.clone();
+                    before = token.prev_token();
+                }
+                _ => {}
+            }
+        }
+        Some(Cursor {
+            offset,
+            word,
+            prev: skip_trivia(before, SyntaxToken::prev_token),
+        })
+    }
+
+    /// The first token after the cursor and the word, trivia skipped.
+    fn next(&self) -> Option<SyntaxToken> {
+        let from = self.word.as_ref().or(self.prev.as_ref())?;
+        skip_trivia(from.next_token(), SyntaxToken::next_token)
+    }
+}
+
+/// Whether the cursor at `offset` is inside `token`, which holds the
+/// character before it: before its end, or at the end of a comment or
+/// string left unclosed.
+pub(crate) fn is_inside(token: &SyntaxToken, offset: TextSize) -> bool {
+    let text = token.text();
+    let closed = match token.kind() {
+        COMMENT => text.len() >= 4 && text.ends_with("*/"),
+        STRING => text.len() >= 2 && text.ends_with('"'),
+        _ => true,
+    };
+    offset < token.text_range().end() || !closed
+}
+
+/// `token`, or the first token that is no trivia in the direction of `step`.
+fn skip_trivia(
+    mut token: Option<SyntaxToken>,
+    step: fn(&SyntaxToken) -> Option<SyntaxToken>,
+) -> Option<SyntaxToken> {
+    while let Some(t) = &token {
+        if !t.kind().is_trivia() {
+            break;
+        }
+        token = step(t);
+    }
+    token
+}
+
+fn context(cursor: &Cursor, root: &SyntaxNode, fragment: FragmentKind) -> Option<Context> {
+    let Some(prev) = &cursor.prev else {
+        return block_items(root, fragment);
+    };
+    let parent = prev.parent()?;
+    match (prev.kind(), parent.kind()) {
+        (GT, REGION_REF | LMA_REGION_REF) => return Some(Context::Region),
+        (COLON, PHDR_REF) => return Some(Context::Phdr),
+        (L_PAREN, SECTION_TYPE) => return Some(Context::SectionType),
+        (L_PAREN, PAREN_EXPR) if starts_section_address(&parent) => {
+            return Some(Context::SectionType)
+        }
+        _ => {}
+    }
+    if let Some(context) = operand_context(prev, &parent) {
+        return Some(context);
+    }
+    let block = prev
+        .parent_ancestors()
+        .find(|n| encloses(n, cursor.offset))?;
+    let context = block_items(&block, fragment)?;
+    at_item_start(&block, prev, cursor).then_some(context)
+}
+
+/// Whether `paren`, a parenthesized expression, starts the address of an
+/// output section, as in `.bss (`, where a section type such as
+/// `(NOLOAD)` is more likely being typed.
+fn starts_section_address(paren: &SyntaxNode) -> bool {
+    paren.parent().is_some_and(|addr| {
+        addr.kind() == SECTION_ADDR
+            && addr.first_child().as_ref() == Some(paren)
+            && addr.parent().is_some_and(|s| s.kind() == OUTPUT_SECTION)
+    })
+}
+
+/// The context after `prev`, a token of `parent`, if an operand of an
+/// expression follows it, as after `=`, `+` or the `(` of `ALIGN(`.
+fn operand_context(prev: &SyntaxToken, parent: &SyntaxNode) -> Option<Context> {
+    let kind = prev.kind();
+    let is_operand = match parent.kind() {
+        ASSIGNMENT => Assignment::cast(parent.clone())
+            .and_then(|a| a.op())
+            .is_some_and(|op| op == *prev),
+        ORIGIN_SPEC | LENGTH_SPEC | FILL_EXPR => kind == EQ,
+        // Their only tokens are operators.
+        BIN_EXPR | PREFIX_EXPR => true,
+        TERNARY_EXPR => matches!(kind, QUESTION | COLON),
+        PAREN_EXPR | AT_LMA | ALIGN_SPEC | SUBALIGN_SPEC | DATA_CMD | FILL_CMD => kind == L_PAREN,
+        ARG_LIST if matches!(kind, L_PAREN | COMMA) => return argument_context(prev, parent),
+        _ => false,
+    };
+    is_operand.then_some(Context::Expr)
+}
+
+/// The context after `prev`, the `(` or a `,` of the argument list `list`.
+fn argument_context(prev: &SyntaxToken, list: &SyntaxNode) -> Option<Context> {
+    let owner = list.parent()?;
+    match owner.kind() {
+        CALL_EXPR => {
+            let func = CallExpr::cast(owner)?.func_name();
+            match name_arg_kind(&func) {
+                Some(DefKind::Region) => Some(Context::Region),
+                Some(_) => Some(Context::Section),
+                None if func == "CONSTANT" => Some(Context::ConstantName),
+                // The message of `ASSERT(exp, message)`.
+                None if func == "ASSERT" && prev.kind() == COMMA => None,
+                None => Some(Context::Expr),
+            }
+        }
+        ASSERT_CMD if prev.kind() == L_PAREN => Some(Context::Expr),
+        _ => None,
+    }
+}
+
+/// Whether `node` is a block whose items the cursor at `offset` is among:
+/// the root, or a block whose `{` is before the cursor and whose `}`, if
+/// any, is not.
+fn encloses(node: &SyntaxNode, offset: TextSize) -> bool {
+    match node.kind() {
+        SCRIPT => true,
+        SECTIONS_CMD | SECTION_BODY | MEMORY_CMD | PHDRS_CMD | VERSION_CMD | OVERLAY_CMD => {
+            let before =
+                |kind| child_token(node, kind).is_some_and(|t| t.text_range().end() <= offset);
+            before(L_CURLY) && !before(R_CURLY)
+        }
+        _ => false,
+    }
+}
+
+/// What may start an item of `block`; `None` for blocks whose items are
+/// not completed (`MEMORY`, `PHDRS`, `VERSION`, `OVERLAY`).
+fn block_items(block: &SyntaxNode, fragment: FragmentKind) -> Option<Context> {
+    match block.kind() {
+        SCRIPT => match fragment {
+            FragmentKind::Script => Some(Context::TopLevel),
+            FragmentKind::MemoryBody => None,
+            FragmentKind::SectionsBody => Some(Context::SectionsItem),
+            FragmentKind::OutputSectionBody => Some(Context::BodyItem),
+        },
+        SECTIONS_CMD => Some(Context::SectionsItem),
+        SECTION_BODY => Some(Context::BodyItem),
+        _ => None,
+    }
+}
+
+/// Whether a new item of `block` may start at the cursor, `prev` being
+/// the last token before it in `block`: after the block's `{`, a `;`, or
+/// the end of a finished item.
+fn at_item_start(block: &SyntaxNode, prev: &SyntaxToken, cursor: &Cursor) -> bool {
+    if prev.parent().as_ref() == Some(block) {
+        return matches!(prev.kind(), L_CURLY | SEMICOLON | COMMA);
+    }
+    let Some(item) = prev
+        .parent_ancestors()
+        .find(|n| n.parent().as_ref() == Some(block))
+    else {
+        return false;
+    };
+    // The item may go on after the cursor, or be what is being typed.
+    let in_item = |t: &SyntaxToken| t.parent_ancestors().any(|n| n == item);
+    let goes_on =
+        cursor.word.as_ref().is_some_and(in_item) || cursor.next().is_some_and(|t| in_item(&t));
+    !goes_on && finishes(&item, prev)
+}
+
+/// Whether `prev`, the last token of `item` before the cursor, ends it:
+/// it closes every bracket opened around it, and nothing the item needs
+/// is missing.
+fn finishes(item: &SyntaxNode, prev: &SyntaxToken) -> bool {
+    if !ITEM_END.contains(&prev.kind()) {
+        return false;
+    }
+    for node in prev.parent_ancestors() {
+        if has_unclosed_bracket(&node) {
+            return false;
+        }
+        if node == *item {
+            break;
+        }
+    }
+    let has_child = |kind| item.children().any(|n| n.kind() == kind);
+    match item.kind() {
+        MEMORY_CMD | SECTIONS_CMD | PHDRS_CMD | VERSION_CMD | OVERLAY_CMD => {
+            child_token(item, R_CURLY).is_some()
+        }
+        OUTPUT_SECTION | OVERLAY_SECTION => has_child(SECTION_BODY),
+        ASSIGNMENT | PROVIDE => matches!(prev.kind(), SEMICOLON | COMMA),
+        ASSERT_CMD | REGION_ALIAS_CMD => has_child(ARG_LIST),
+        COMMAND => {
+            let takes_args = item
+                .first_token()
+                .and_then(|kw| docs::lookup(kw.text()))
+                .is_some_and(|d| d.max_args > 0);
+            has_child(ARG_LIST) || !takes_args
+        }
+        INCLUDE_CMD | INSERT_CMD => has_child(NAME),
+        _ => true,
+    }
+}
+
+/// Whether `node` has a `(` or a `{` of its own without its `)` or `}`.
+fn has_unclosed_bracket(node: &SyntaxNode) -> bool {
+    [(L_PAREN, R_PAREN), (L_CURLY, R_CURLY)]
+        .into_iter()
+        .any(|(open, close)| {
+            child_token(node, open).is_some() && child_token(node, close).is_none()
+        })
+}
+
+/// The first token of `kind` directly in `node`.
+pub(crate) fn child_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == kind)
+}
+
+fn keywords(names: &[&str]) -> Vec<CompletionItem> {
+    names
+        .iter()
+        .map(|&name| CompletionItem {
+            label: name.to_string(),
+            kind: CompletionKind::Keyword,
+            detail: docs::lookup(name).map(|d| d.signature.to_string()),
+            insert_snippet: None,
+        })
+        .collect()
+}
+
+/// The snippet `body` for the block command `name`.
+fn snippet(name: &str, body: &str) -> CompletionItem {
+    CompletionItem {
+        label: name.to_string(),
+        kind: CompletionKind::Snippet,
+        detail: docs::lookup(name).map(|d| d.signature.to_string()),
+        insert_snippet: Some(body.to_string()),
+    }
+}
+
+/// An item for a defined name, quoted when inserted if it is not a single
+/// identifier, as in `"CC RAM"` or `".note.gnu.build-id"` (which reads as
+/// a subtraction in an expression).
+fn name_item(kind: CompletionKind, name: &str) -> CompletionItem {
+    let tokens = syntax::lex(name);
+    let plain = tokens.len() == 1 && tokens[0].kind == IDENT;
+    CompletionItem {
+        label: name.to_string(),
+        kind,
+        detail: None,
+        insert_snippet: (!plain).then(|| format!("\"{}\"", escape_snippet(name))),
+    }
+}
+
+/// `text` as literal text of an LSP snippet.
+fn escape_snippet(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '$' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// `items` without repeated (kind, label) pairs, sorted by label.
+fn dedup_and_sort(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
+    let mut seen = HashSet::new();
+    let mut items: Vec<_> = items
+        .into_iter()
+        .filter(|i| seen.insert((i.kind, i.label.clone())))
+        .collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items
+}

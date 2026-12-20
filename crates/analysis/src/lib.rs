@@ -2,11 +2,13 @@
 //!
 //! Positions are byte offsets ([`TextSize`]) into the text of a file.
 
+mod completion;
 mod diagnostics;
 pub mod docs;
 mod eval;
 pub mod known_symbols;
 mod model;
+mod signature;
 mod workspace;
 
 #[cfg(test)]
@@ -18,9 +20,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use completion::{completions, CompletionItem, CompletionKind};
 pub use diagnostics::{diagnostics, Diagnostic, Severity};
 pub use eval::{eval, parse_number, region_bounds};
 pub use model::{Def, DefKind, Model, Ref};
+pub use signature::{signature_help, SignatureHelp};
 pub use syntax::{FragmentKind, TextRange, TextSize};
 
 use syntax::Parse;

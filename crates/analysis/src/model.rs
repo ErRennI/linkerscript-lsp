@@ -225,6 +225,17 @@ impl Collector<'_> {
     }
 }
 
+/// What the argument of the builtin function `func` names, for the
+/// functions whose argument is a memory region or an output section, as in
+/// `ORIGIN(RAM)` and `SIZEOF(.text)`.
+pub(crate) fn name_arg_kind(func: &str) -> Option<DefKind> {
+    match func {
+        "ORIGIN" | "LENGTH" => Some(DefKind::Region),
+        "ADDR" | "SIZEOF" | "LOADADDR" | "ALIGNOF" => Some(DefKind::Section),
+        _ => None,
+    }
+}
+
 /// What a `NAME_REF` refers to, from where it is; `None` if it is no use
 /// of a defined name (an assignment target, a keyword argument such as
 /// `MAXPAGESIZE` in `CONSTANT(...)`, a section type such as `SHT_PROGBITS`).
@@ -247,9 +258,11 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
         }
         ARG_LIST => {
             if let Some(call) = parent.parent().and_then(CallExpr::cast) {
-                match call.func_name().as_str() {
-                    "ORIGIN" | "LENGTH" => return Some(DefKind::Region),
-                    "ADDR" | "SIZEOF" | "LOADADDR" | "ALIGNOF" => return Some(DefKind::Section),
+                let func = call.func_name();
+                if let Some(kind) = name_arg_kind(&func) {
+                    return Some(kind);
+                }
+                match func.as_str() {
                     "CONSTANT" => return None,
                     // The segment name, as in `SEGMENT_START(text, 0x400000)`.
                     "SEGMENT_START"
