@@ -75,7 +75,7 @@ fn format_basic() {
     check(
         "MEMORY\n\
          {\n\
-         \x20 FLASH(rx):ORIGIN=0x08000000,LENGTH=512K\n\
+         \x20 FLASH(rx) : ORIGIN =0x08000000,LENGTH =512K\n\
          \x20   RAM (rwx) : ORIGIN = 0x20000000 , LENGTH = 128K\n\
          }\n\
          ENTRY( Reset_Handler ) ;\n\
@@ -86,7 +86,7 @@ fn format_basic() {
          \x20   KEEP (*(.isr_vector)) *(.text .text.*)\n\
          \x20   . = ALIGN( 4 ) ;\n\
          \x20 } >FLASH\n\
-         \x20 _etext=.;   \n\
+         \x20 _etext = . ;   \n\
          \n\
          \n\
          \x20 .data : AT ( _etext ) { *(.data) } > RAM AT> FLASH\n\
@@ -209,7 +209,7 @@ fn format_every_block_kind() {
                     *(.text)
                 } :text :data = 0x90,
                 .data : {
-                    INPUT_SECTION_FLAGS(SHF_WRITE & !SHF_EXECINSTR) *(.data)
+                    INPUT_SECTION_FLAGS(SHF_WRITE & ! SHF_EXECINSTR) *(.data)
                     SORT(*)(.ctors)
                 }
             }
@@ -228,7 +228,7 @@ fn format_every_block_kind() {
                         };
                 } VERS_1.0;
             }
-            INPUT(a.o, "b c.o" -lm)
+            INPUT(a.o , "b c.o" -lm)
             GROUP(libc.a AS_NEEDED(libm.so))
             REGION_ALIAS("TEXT", RAM);
             FORCE_COMMON_ALLOCATION
@@ -241,12 +241,12 @@ fn format_every_block_kind() {
 fn format_expressions_and_attributes() {
     check(
         "MEMORY { R(rw!x) : org = 0, len = 1K, F ( ! r w ) : o = 1, l = 2 }\n\
-         a=b*-c-~d<<1;b+=!(a)&&c||d;c = DEFINED ( a ) ? 1:2; d = ((a)) ;\n\
+         a = b*-c-~d<<1;b += !(a)&&c||d;c = DEFINED ( a ) ? 1:2; d = ((a)) ;\n\
          SECTIONS { . = ASSERT ( . <= 0x100 , \"too big\" ) ; }\n",
         expect![[r#"
             MEMORY {
                 R (rw!x) : org = 0, len = 1K,
-                F (!r w) : o = 1, l = 2
+                F (! r w) : o = 1, l = 2
             }
             a = b * -c - ~d << 1;
             b += !(a) && c || d;
@@ -279,6 +279,236 @@ fn format_keeps_globs_apart_from_comments() {
                 }
                 x = a /* c */;
                 y = (b) /*d*/;
+            }
+        "#]],
+    );
+}
+
+// Outside expressions, GNU ld reads a name as far as name characters go:
+// letters, digits and `_ . / \ $ ~ - + : [ ] , = & ! < > * ? ^`. So
+// `.text,` is a name, while `.text ,` is a name and a comma; in
+// expressions, `x/y` is one symbol and `x / y` a division. Where a name
+// character follows such a name, the formatter keeps the space or its
+// absence as written. Each case below was checked with GNU ld 2.42.
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_section_patterns() {
+    check(
+        "SECTIONS {\n\
+         \x20 .a : {\n\
+         \x20   *(.text , .rodata)\n\
+         \x20   *(.text,.rodata)\n\
+         \x20   KEEP(*(.k , .l))\n\
+         \x20   *(EXCLUDE_FILE(bb.o , c.o) .text)\n\
+         \x20   *(EXCLUDE_FILE(bb.o,c.o) .text)\n\
+         \x20   EXCLUDE_FILE(bb.o , c.o) *(.data)\n\
+         \x20   *(SORT_BY_NAME(.a , .b) .c)\n\
+         \x20   SORT(*.o , b.o)(.text)\n\
+         \x20   *( .x , .y )\n\
+         \x20 }\n\
+         }\n",
+        expect![[r#"
+            SECTIONS {
+                .a : {
+                    *(.text , .rodata)
+                    *(.text,.rodata)
+                    KEEP(*(.k , .l))
+                    *(EXCLUDE_FILE(bb.o , c.o) .text)
+                    *(EXCLUDE_FILE(bb.o,c.o) .text)
+                    EXCLUDE_FILE(bb.o , c.o) *(.data)
+                    *(SORT_BY_NAME(.a , .b) .c)
+                    SORT(*.o , b.o)(.text)
+                    *(.x , .y)
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_command_arguments() {
+    check(
+        "INPUT(b.o , c.o)\n\
+         INPUT(b.o,c.o)\n\
+         GROUP(b.o , b.o)\n\
+         INPUT(AS_NEEDED(b.o , b.o))\n\
+         REGION_ALIAS(R2 , R1)\n\
+         REGION_ALIAS(R2,R1)\n\
+         OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)\n\
+         OUTPUT_ARCH(i386:x86-64 )\n\
+         TARGET(binary , elf)\n\
+         SEARCH_DIR(/a , /b)\n\
+         OUTPUT(a.out , b)\n\
+         STARTUP(crt0.o , x)\n\
+         MAP(a.map , b)\n\
+         ENTRY( main )\n\
+         OUTPUT_FORMAT( \"a\" ,\"b\" )\n",
+        expect![[r#"
+            INPUT(b.o , c.o)
+            INPUT(b.o,c.o)
+            GROUP(b.o , b.o)
+            INPUT(AS_NEEDED(b.o , b.o))
+            REGION_ALIAS(R2 , R1)
+            REGION_ALIAS(R2,R1)
+            OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)
+            OUTPUT_ARCH(i386:x86-64)
+            TARGET(binary , elf)
+            SEARCH_DIR(/a , /b)
+            OUTPUT(a.out , b)
+            STARTUP(crt0.o , x)
+            MAP(a.map , b)
+            ENTRY(main)
+            OUTPUT_FORMAT("a", "b")
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
+    // `>`, `AT>`, `:` before a segment and `=` before a fill pattern read
+    // the same with or without spaces; the names after them do not.
+    check(
+        "MEMORY { R1 : ORIGIN = 0, LENGTH = 4K }\n\
+         PHDRS { text PT_LOAD ; }\n\
+         SECTIONS {\n\
+         \x20 .a: { *(.a) }\n\
+         \x20 .b :{ *(.b) } >R1:text\n\
+         \x20 .c : { *(.c) } > R1 AT > R1 : text = 0x90\n\
+         \x20 .d : { *(.d) } >R1 :text=0x90\n\
+         \x20 .e : { *(.e) } :text ,\n\
+         }\n",
+        expect![[r#"
+            MEMORY {
+                R1 : ORIGIN = 0, LENGTH = 4K
+            }
+            PHDRS {
+                text PT_LOAD;
+            }
+            SECTIONS {
+                .a: {
+                    *(.a)
+                }
+                .b : {
+                    *(.b)
+                } >R1:text
+                .c : {
+                    *(.c)
+                } >R1 AT>R1 :text = 0x90
+                .d : {
+                    *(.d)
+                } >R1 :text=0x90
+                .e : {
+                    *(.e)
+                } :text ,
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_memory() {
+    // `=` before a value and `,` after one read the same either way.
+    check(
+        "MEMORY {\n\
+         \x20 R1: ORIGIN = 0, LENGTH = 1K\n\
+         \x20 R2 : ORIGIN= 0, LENGTH= 1K\n\
+         \x20 R3 (rw !x) : ORIGIN =0x1000,LENGTH =1K,R4 (rw!x) : ORIGIN = 0, LENGTH = 1K\n\
+         }\n",
+        expect![[r#"
+            MEMORY {
+                R1: ORIGIN = 0, LENGTH = 1K
+                R2 : ORIGIN= 0, LENGTH= 1K
+                R3 (rw !x) : ORIGIN = 0x1000, LENGTH = 1K,
+                R4 (rw!x) : ORIGIN = 0, LENGTH = 1K
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_assignments() {
+    // An assignment's target and operator are read as names; its value is
+    // an expression, where `x-1` and `8/2` are operations but `x/y` and
+    // `./2` are symbols.
+    check(
+        "x=1;\n\
+         x =1;\n\
+         x= 1;\n\
+         x+= 1;\n\
+         PROVIDE(y=2);\n\
+         SECTIONS {\n\
+         \x20 .=0x1000;\n\
+         \x20 .text : { z=.; *(.text) }\n\
+         }\n\
+         a = 1 ;\n\
+         b = x/y;\n\
+         c = x/ y;\n\
+         d = x /y;\n\
+         e = 8/2;\n\
+         f = x-1;\n\
+         g = MAX(x , y);\n\
+         h = ./2;\n",
+        expect![[r#"
+            x=1;
+            x =1;
+            x= 1;
+            x+= 1;
+            PROVIDE(y=2);
+            SECTIONS {
+                .=0x1000;
+                .text : {
+                    z=.;
+                    *(.text)
+                }
+            }
+            a = 1;
+            b = x/y;
+            c = x/ y;
+            d = x / y;
+            e = 8 / 2;
+            f = x - 1;
+            g = MAX(x, y);
+            h = ./2;
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_input_section_flags() {
+    check(
+        "SECTIONS {\n\
+         \x20 .a : {\n\
+         \x20   INPUT_SECTION_FLAGS(SHF_ALLOC & ! SHF_WRITE) *(.a)\n\
+         \x20   INPUT_SECTION_FLAGS (SHF_ALLOC&SHF_EXECINSTR) *(.b)\n\
+         \x20   INPUT_SECTION_FLAGS( SHF_ALLOC & !SHF_WRITE ) *(.c)\n\
+         \x20 }\n\
+         }\n",
+        expect![[r#"
+            SECTIONS {
+                .a : {
+                    INPUT_SECTION_FLAGS(SHF_ALLOC & ! SHF_WRITE) *(.a)
+                    INPUT_SECTION_FLAGS(SHF_ALLOC&SHF_EXECINSTR) *(.b)
+                    INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE) *(.c)
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_version_labels_read_the_same_with_or_without_spaces() {
+    // ld reads `global :` like `global:`, and a pattern ends at `;`.
+    check(
+        "VERSION {\n  V1 { global : foo ; bar*;local :*; } ;\n}\n",
+        expect![[r#"
+            VERSION {
+                V1 {
+                    global:
+                        foo;
+                        bar*;
+                    local:
+                        *;
+                };
             }
         "#]],
     );
@@ -326,7 +556,7 @@ fn format_included_fragments() {
          MEMORY { INCLUDE memory.ld }\n\
          SECTIONS { INCLUDE sections.ld .text : { INCLUDE body.ld } }\n\
          //- /memory.ld\n\
-         RAM:ORIGIN=0,LENGTH=1K FLASH : ORIGIN = 1K, LENGTH = 1K\n\
+         RAM : ORIGIN =0,LENGTH = 1K FLASH : ORIGIN = 1K, LENGTH = 1K\n\
          //- /sections.ld\n\
          .rodata : { *(.rodata) } . = ALIGN(4) ;\n\
          //- /body.ld\n\

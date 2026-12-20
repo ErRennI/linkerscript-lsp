@@ -13,9 +13,14 @@
 //!
 //! Spaces are never added inside names and patterns, nor removed where
 //! that would change how the text is read: `foo.o/*c*/` is one pattern, and
-//! `a /*c*/` a name and a comment.
+//! `a /*c*/` a name and a comment. GNU ld reads names further than this
+//! crate's lexer does (see [`NameChars`]): `.text,` and `x=1` are names to
+//! ld outside expressions, and `x/y` is a symbol in expressions. Where a
+//! character that would continue such a name follows one, the formatter
+//! keeps the space between them, or its absence, as written; it only turns
+//! a space into a line break or back.
 
-use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 
 use crate::{Analysis, FileId};
 
@@ -95,6 +100,90 @@ impl Code {
             Code::Node(_) => None,
         }
     }
+
+    fn range(&self) -> TextRange {
+        match self {
+            Code::Token(t) => t.text_range(),
+            Code::Node(n) => n.text_range(),
+        }
+    }
+
+    /// The node it is in, or that it is.
+    fn node(&self) -> Option<SyntaxNode> {
+        match self {
+            Code::Token(t) => t.parent(),
+            Code::Node(n) => Some(n.clone()),
+        }
+    }
+
+    /// Whether it is part of an expression, which GNU ld reads with the
+    /// rules of expressions.
+    fn in_expression(&self) -> bool {
+        self.node()
+            .is_some_and(|node| node.ancestors().any(|n| is_expression(&n)))
+    }
+
+    /// Whether it directly follows `prev` in the input, with nothing between.
+    fn follows(&self, prev: &Code) -> bool {
+        prev.range().end() == self.range().start()
+    }
+}
+
+/// An expression node. The target of an assignment and the names after
+/// `>`, `AT>` and `:` and of a version node are no expressions to GNU ld.
+fn is_expression(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        BIN_EXPR | PREFIX_EXPR | TERNARY_EXPR | PAREN_EXPR | CALL_EXPR | LITERAL => true,
+        NAME_REF | DOT_EXPR => match node.parent() {
+            Some(parent) if parent.kind() == ASSIGNMENT => {
+                parent.first_child().as_ref() != Some(node)
+            }
+            Some(parent) => !matches!(
+                parent.kind(),
+                REGION_REF | LMA_REGION_REF | PHDR_REF | VERSION_NODE
+            ),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The characters with which GNU ld (2.42, `ldlex.l`) goes on reading a
+/// name: a name ends only at a character not in its set.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NameChars {
+    /// A name outside expressions, such as a file or section name, a
+    /// pattern, a memory region or the target of an assignment: `.text,`
+    /// and `x=1` are names.
+    Name,
+    /// A symbol in an expression: `x/y` and `./2` are symbols, but `x-1`
+    /// is a subtraction.
+    Symbol,
+}
+
+impl NameChars {
+    fn contains(self, c: char) -> bool {
+        let others = match self {
+            NameChars::Name => "_./\\$~-+:[],=&!<>*?^",
+            NameChars::Symbol => "_./\\$~",
+        };
+        c.is_ascii_alphanumeric() || others.contains(c)
+    }
+}
+
+/// Tokens that GNU ld reads alone, with or without spaces around them,
+/// unless written right after a name that goes on through them: `>`,
+/// `AT>` and `:` before a region or segment, `=` before an origin, length
+/// or fill pattern, and `global:` and `local:` (checked with GNU ld 2.42).
+fn read_alone(token: &SyntaxToken) -> bool {
+    let parent = token.parent().map(|p| p.kind());
+    matches!(
+        (token.kind(), parent),
+        (GT, Some(REGION_REF | LMA_REGION_REF))
+            | (IDENT, Some(LMA_REGION_REF | VERSION_SCOPE))
+            | (COLON, Some(PHDR_REF | VERSION_SCOPE))
+            | (EQ, Some(ORIGIN_SPEC | LENGTH_SPEC | FILL_EXPR))
+    )
 }
 
 enum Piece {
@@ -108,6 +197,11 @@ enum Piece {
         /// The indentation of its line if it starts one only because a
         /// comment ends the line before.
         continuation: usize,
+        /// Whether it is part of an expression.
+        in_expression: bool,
+        /// The name that GNU ld reads through its end, if any: a character
+        /// of this set written right after it would be part of the name.
+        name: Option<NameChars>,
     },
     Comment {
         token: SyntaxToken,
@@ -269,12 +363,53 @@ impl Collector {
     }
 
     fn code(&mut self, code: Code, continuation: usize) {
+        let in_expression = code.in_expression();
+        let name = self.name_through(&code, in_expression);
         self.pieces.push(Piece::Code {
             code,
             newlines_before: std::mem::take(&mut self.newlines),
             line: self.line.take(),
             continuation,
+            in_expression,
+            name,
         });
+    }
+
+    /// The name that GNU ld reads through the end of `code`, which is to be
+    /// pushed after the pieces so far.
+    fn name_through(&self, code: &Code, in_expression: bool) -> Option<NameChars> {
+        let text = code.text();
+        let (first, last) = (text.chars().next()?, text.chars().last()?);
+        let last_code = self.pieces.iter().rev().find_map(|piece| match piece {
+            Piece::Code {
+                code,
+                in_expression,
+                name,
+                ..
+            } => Some((code, *in_expression, *name)),
+            Piece::Comment { .. } => None,
+        });
+        // Written right after a name that goes on through it.
+        if let Some((prev, _, Some(name))) = last_code {
+            if code.follows(prev) && text.chars().all(|c| name.contains(c)) {
+                return Some(name);
+            }
+        }
+        if in_expression {
+            // A symbol starts with a letter, `_`, `.`, `\` or `$`.
+            let starts_symbol = first.is_ascii_alphabetic() || "_.\\$".contains(first);
+            return (starts_symbol && NameChars::Symbol.contains(last))
+                .then_some(NameChars::Symbol);
+        }
+        // ld reads the token after an expression with the rules of
+        // expressions, so a `,` or `:` there is read alone.
+        let after_expression = last_code.is_some_and(|(_, in_expression, _)| in_expression);
+        if (after_expression && matches!(code.first_kind(), COMMA | COLON))
+            || code.token().is_some_and(read_alone)
+        {
+            return None;
+        }
+        NameChars::Name.contains(last).then_some(NameChars::Name)
     }
 }
 
@@ -306,12 +441,28 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                 newlines_before,
                 line,
                 continuation,
+                ..
             } => {
                 let close = code.first_kind() == R_CURLY;
-                match *line {
+                // `Some(joined)` where GNU ld would read a name of the
+                // previous piece on into this one if they were joined:
+                // then they stay joined, or apart, as written.
+                let kept = match prev {
+                    Some(Piece::Code {
+                        code: prev,
+                        name: Some(name),
+                        ..
+                    }) => code
+                        .text()
+                        .starts_with(|c| name.contains(c))
+                        .then(|| code.follows(prev)),
+                    _ => None,
+                };
+                match (*line, kept) {
+                    (_, Some(true)) => {}
                     // Code written after a comment that has a line of its
                     // own stays after it.
-                    Some(_)
+                    (Some(_), _)
                         if after_comment
                             && !out.line_has_code
                             && *newlines_before == 0
@@ -319,16 +470,17 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                     {
                         out.out.push(' ');
                     }
-                    Some(depth) => out.start_line(prev.is_some(), blank && !close, depth),
-                    None if after_comment && *newlines_before > 0 => {
+                    (Some(depth), _) => out.start_line(prev.is_some(), blank && !close, depth),
+                    (None, Some(false)) => out.out.push(' '),
+                    (None, None) if after_comment && *newlines_before > 0 => {
                         out.start_line(true, false, *continuation);
                     }
-                    None if after_comment => {
+                    (None, None) if after_comment => {
                         if !matches!(code.first_kind(), R_PAREN | COMMA | SEMICOLON) {
                             out.out.push(' ');
                         }
                     }
-                    None => {
+                    (None, None) => {
                         if last_code.is_some_and(|last| space_between(last, code)) {
                             out.out.push(' ');
                         }
@@ -371,13 +523,15 @@ impl Printer<'_> {
 }
 
 /// Whether one space separates `prev` and `next`, written on one line with
-/// nothing between them. Written without a space are `(` and what follows
-/// it, what precedes `)`, `,`, `;` and an argument list, a prefix operator
-/// and its operand, `!` in flags and memory attributes, `global:`, and `>`,
-/// `AT>` and `:` before a name. Joining these never changes how the text is
-/// read: no operator is made of a bracket or separator and another token,
-/// nor of a prefix operator and the first token of an operand (never `=`),
-/// and the parser glues none of these tokens to a name or pattern.
+/// nothing between them, where GNU ld would not read a name of `prev` on
+/// into `next` (that case keeps the spacing as written; see `print`).
+/// Written without a space are `(` and what follows it, what precedes `)`,
+/// `,`, `;` and an argument list, a prefix operator and its operand, `!` in
+/// flags and memory attributes, `global:`, and `>`, `AT>` and `:` before a
+/// name. Joining these does not change how this crate's lexer and parser
+/// read the text: no operator is made of a bracket or separator and another
+/// token, nor of a prefix operator and the first token of an operand
+/// (never `=`), and the parser glues none of these tokens to a name.
 fn space_between(prev: &Code, next: &Code) -> bool {
     let (after, before) = (prev.last_kind(), next.first_kind());
     if matches!(before, R_PAREN | COMMA | SEMICOLON) || after == L_PAREN {
