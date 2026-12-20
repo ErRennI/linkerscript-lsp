@@ -26,6 +26,70 @@ fn ast_memory_region_without_attrs() {
 }
 
 #[test]
+fn quoted_names_in_memory_and_references() {
+    let s = script(
+        "MEMORY { \"My Ram\" (rw) : ORIGIN = 0, LENGTH = 1K }\nSECTIONS { .d : {} >\"My Ram\" AT> \"My Ram\" :\"seg\" }",
+    );
+    let r = s.memory_regions().next().unwrap();
+    assert_eq!(r.name().unwrap().text(), "My Ram");
+    assert_eq!(r.attrs().as_deref(), Some("rw"));
+    let sec = s.output_sections().next().unwrap();
+    assert_eq!(sec.region().unwrap().text(), "My Ram");
+    assert_eq!(sec.lma_region().unwrap().text(), "My Ram");
+    assert_eq!(sec.phdrs().next().unwrap().text(), "seg");
+}
+
+#[test]
+fn dot_target_does_not_expose_rhs_as_target() {
+    let s = script(". = foo; x = y;");
+    let mut it = s.items();
+    let Some(Item::Assignment(dot)) = it.next() else {
+        panic!()
+    };
+    assert!(dot.target().is_none() && dot.target_is_dot());
+    let Some(Expr::NameRef(v)) = dot.value() else {
+        panic!()
+    };
+    assert_eq!(v.text(), "foo");
+    let Some(Item::Assignment(x)) = it.next() else {
+        panic!()
+    };
+    assert_eq!(x.target().unwrap().text(), "x");
+    assert!(!x.target_is_dot());
+    let Some(Expr::NameRef(v)) = x.value() else {
+        panic!()
+    };
+    assert_eq!(v.text(), "y");
+}
+
+#[test]
+fn missing_lhs_does_not_shift_operands() {
+    // Broken code: parse errors are expected here.
+    let p = parse("SECTIONS { .a : { = 5; } }");
+    let root = p.syntax_node();
+    if let Some(a) = root.descendants().find_map(syntax::ast::Assignment::cast) {
+        assert!(a.target().is_none());
+        assert!(!matches!(a.value(), Some(Expr::NameRef(_))));
+    }
+    let p = parse("x = a + ;");
+    let bin = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::BinExpr::cast)
+        .unwrap();
+    assert!(bin.lhs().is_some());
+    assert!(bin.rhs().is_none());
+    let p = parse("x = * 3;");
+    for b in p
+        .syntax_node()
+        .descendants()
+        .filter_map(syntax::ast::BinExpr::cast)
+    {
+        assert!(b.lhs().is_none() || b.rhs().is_none() || b.op().is_some());
+    }
+}
+
+#[test]
 fn ast_output_section_regions() {
     let s = script("SECTIONS { .data : {} >RAM AT> FLASH :text :data }");
     let sec = s.output_sections().next().unwrap();

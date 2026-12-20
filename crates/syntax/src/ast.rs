@@ -281,11 +281,23 @@ impl Assignment {
     /// The assigned symbol; `None` for `.` (see [`Assignment::target_is_dot`])
     /// or a missing target.
     pub fn target(&self) -> Option<NameRef> {
-        child(&self.0)
+        match self.lhs() {
+            Some(Expr::NameRef(n)) => Some(n),
+            _ => None,
+        }
     }
 
     pub fn target_is_dot(&self) -> bool {
-        child::<DotExpr>(&self.0).is_some()
+        matches!(self.lhs(), Some(Expr::Dot(_)))
+    }
+
+    /// The expression before the operator.
+    fn lhs(&self) -> Option<Expr> {
+        let op = self.op()?;
+        self.0
+            .children()
+            .take_while(|n| n.text_range().end() <= op.text_range().start())
+            .find_map(Expr::cast)
     }
 
     /// The assignment operator, `=`, `+=`, ...
@@ -312,7 +324,7 @@ impl Assignment {
 
     /// The assigned expression (the one after the target).
     pub fn value(&self) -> Option<Expr> {
-        children::<Expr>(&self.0).nth(1)
+        expr_after(&self.0, &self.op()?)
     }
 
     pub fn is_provide(&self) -> bool {
@@ -411,11 +423,15 @@ impl Literal {
 
 impl BinExpr {
     pub fn lhs(&self) -> Option<Expr> {
-        child(&self.0)
+        let op = self.op()?;
+        self.0
+            .children()
+            .take_while(|n| n.text_range().end() <= op.text_range().start())
+            .find_map(Expr::cast)
     }
 
     pub fn rhs(&self) -> Option<Expr> {
-        children(&self.0).nth(1)
+        expr_after(&self.0, &self.op()?)
     }
 
     pub fn op(&self) -> Option<SyntaxToken> {
@@ -468,6 +484,13 @@ impl CallExpr {
             .into_iter()
             .flat_map(|list| list.children().filter_map(Expr::cast).collect::<Vec<_>>())
     }
+}
+
+/// The first expression child of `node` that starts after `token`.
+fn expr_after(node: &SyntaxNode, token: &SyntaxToken) -> Option<Expr> {
+    node.children()
+        .filter(|n| n.text_range().start() >= token.text_range().end())
+        .find_map(Expr::cast)
 }
 
 /// The first non-trivia token directly under `node`: the operator of a

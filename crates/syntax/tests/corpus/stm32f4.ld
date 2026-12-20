@@ -1,12 +1,10 @@
-/* Linker script for a Cortex-M4 microcontroller with 1M flash and 192K RAM. */
-
+/* Corpus sample: Cortex-M part with flash, RAM and core-coupled RAM. */
 ENTRY(Reset_Handler)
 
-/* Highest address of the user mode stack */
 _estack = ORIGIN(RAM) + LENGTH(RAM);
 
-_Min_Heap_Size = 0x200;  /* required amount of heap  */
-_Min_Stack_Size = 0x400; /* required amount of stack */
+_Min_Heap_Size = 0x200;
+_Min_Stack_Size = 0x400;
 
 MEMORY
 {
@@ -17,28 +15,28 @@ MEMORY
 
 SECTIONS
 {
-  /* The startup code goes first into FLASH */
+
   .isr_vector :
   {
     . = ALIGN(4);
-    KEEP(*(.isr_vector)) /* Startup code */
+    KEEP(*(.isr_vector))
     . = ALIGN(4);
   } >FLASH
 
   .text :
   {
     . = ALIGN(4);
-    *(.text)           /* .text sections (code) */
-    *(.text*)          /* .text* sections (code) */
-    *(.glue_7)         /* glue arm to thumb code */
-    *(.glue_7t)        /* glue thumb to arm code */
+    *(.text)
+    *(.text*)
+    *(.glue_7)
+    *(.glue_7t)
     *(.eh_frame)
 
     KEEP (*(.init))
     KEEP (*(.fini))
 
     . = ALIGN(4);
-    _etext = .;        /* define a global symbols at end of code */
+    _etext = .;
   } >FLASH
 
   .rodata :
@@ -79,17 +77,16 @@ SECTIONS
     PROVIDE_HIDDEN (__fini_array_end = .);
   } >FLASH
 
-  /* used by the startup to initialize data */
   _sidata = LOADADDR(.data);
 
   .data :
   {
     . = ALIGN(4);
-    _sdata = .;        /* create a global symbol at data start */
+    _sdata = .;
     *(.data)
     *(.data*)
     . = ALIGN(4);
-    _edata = .;        /* define a global symbol at data end */
+    _edata = .;
   } >RAM AT> FLASH
 
   _siccmram = LOADADDR(.ccmram);
@@ -127,7 +124,6 @@ SECTIONS
     . = ALIGN(8);
   } >RAM
 
-  /* Remove information from the standard libraries */
   /DISCARD/ :
   {
     libc.a ( * )

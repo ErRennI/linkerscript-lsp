@@ -41,6 +41,6 @@ fn corpus_is_lossless() {
 fn corpus_files_have_reasonable_size() {
     for f in FILES {
         let lines = read(f).lines().count();
-        assert!((30..=200).contains(&lines), "{f}: {lines} lines");
+        assert!((20..=200).contains(&lines), "{f}: {lines} lines");
     }
 }

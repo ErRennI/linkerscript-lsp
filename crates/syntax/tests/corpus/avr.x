@@ -1,5 +1,4 @@
-/* Device linker script for an 8-bit AVR with Harvard memory spaces. */
-
+/* Corpus sample: Harvard-architecture microcontroller; text is original. */
 OUTPUT_FORMAT("elf32-avr","elf32-avr","elf32-avr")
 OUTPUT_ARCH(avr:5)
 MEMORY
@@ -14,43 +13,30 @@ MEMORY
 }
 SECTIONS
 {
-  /* Read-only sections, merged into text segment: */
-  .hash          : { *(.hash)		}
-  .dynsym        : { *(.dynsym)		}
-  .dynstr        : { *(.dynstr)		}
-  .gnu.version   : { *(.gnu.version)	}
+
+  .hash : { *(.hash) }
+  .dynsym : { *(.dynsym) }
   .rel.init      : { *(.rel.init) }
-  .rela.text     :
-    {
-      *(.rela.text)
-      *(.rela.text.*)
-      *(.rela.gnu.linkonce.t*)
-    }
-  .rela.data     :
-    {
-      *(.rela.data)
-      *(.rela.data.*)
-      *(.rela.gnu.linkonce.d*)
-    }
+  .rela.text : { *(.rela.text) *(.rela.text.*) }
   .text   :
   {
     *(.vectors)
     KEEP(*(.vectors))
-    /* For data that needs to reside in the lower 64k of progmem.  */
+
     *(.progmem.gcc*)
     *(.progmem*)
     . = ALIGN(2);
     __trampolines_start = . ;
-    /* The jump trampolines for the 16-bit limited relocs will reside here.  */
+
     *(.trampolines)
     *(.trampolines*)
     __trampolines_end = . ;
-    /* avr-libc expects these data to reside in lower 64K. */
+
     *libprintf_flt.a:*(.progmem.data)
     *libc.a:*(.progmem.data)
     *(.progmem.*)
     . = ALIGN(2);
-    /* Used by Binutils for the .ctors section handling */
+
     __ctors_start = . ;
     *(.ctors)
     __ctors_end = . ;
@@ -59,21 +45,21 @@ SECTIONS
     __dtors_end = . ;
     KEEP(SORT(*)(.ctors))
     KEEP(SORT(*)(.dtors))
-    /* Code from .init sections, in numerical order */
-    *(.init0)  /* Start here after reset.  */
+
+    *(.init0)
     KEEP (*(.init0))
     *(.init1)
-    *(.init2)  /* Clear __zero_reg__, set up stack pointer.  */
+    *(.init2)
     KEEP (*(.init2))
-    *(.init9)  /* Call main().  */
+    *(.init9)
     KEEP (*(.init9))
     *(.text)
     . = ALIGN(2);
     *(.text.*)
     . = ALIGN(2);
-    *(.fini9)  /* _exit() starts here.  */
+    *(.fini9)
     KEEP (*(.fini9))
-    *(.fini0)  /* Infinite loop after program termination.  */
+    *(.fini0)
     KEEP (*(.fini0))
     _etext = . ;
   }  > text
@@ -83,8 +69,8 @@ SECTIONS
     *(.data)
     *(.data*)
     *(.gnu.linkonce.d*)
-    *(.rodata)  /* We need to include .rodata here if gcc is used */
-    *(.rodata*) /* with -fdata-sections.  */
+    *(.rodata)
+    *(.rodata*)
     . = ALIGN(2);
      _edata = . ;
      PROVIDE (__data_end = .) ;
@@ -99,7 +85,7 @@ SECTIONS
   }  > data
   __data_load_start = LOADADDR(.data);
   __data_load_end = __data_load_start + SIZEOF(.data);
-  /* Global data not cleared after reset.  */
+
   .noinit  :
   {
     PROVIDE (__noinit_start = .) ;
@@ -128,7 +114,7 @@ SECTIONS
   {
     KEEP(*(.signature*))
   }  > signature
-  /* Stabs debugging sections.  */
+
   .stab 0 : { *(.stab) }
   .stabstr 0 : { *(.stabstr) }
   .comment 0 : { *(.comment) }

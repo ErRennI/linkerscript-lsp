@@ -1,5 +1,4 @@
-/* Bare-metal RISC-V (RV32IMAC) linker script using a PHDRS-based layout. */
-
+/* Corpus sample: bare-metal RISC-V with explicit segments. */
 OUTPUT_ARCH("riscv")
 ENTRY(_start)
 

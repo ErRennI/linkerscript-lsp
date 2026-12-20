@@ -1,8 +1,4 @@
-/*
- * Kernel linker script in the style of an RTOS: memory regions are named
- * through aliases so that one script serves several boards.
- */
-
+/* Corpus sample: RTOS-style script using region aliases. */
 OUTPUT_FORMAT("elf32-littlearm", "elf32-bigarm", "elf32-littlearm")
 OUTPUT_ARCH(arm)
 ENTRY(__start)

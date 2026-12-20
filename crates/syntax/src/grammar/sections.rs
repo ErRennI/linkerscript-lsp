@@ -329,9 +329,9 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
     for _ in 0..prefix {
         p.bump_any();
     }
-    if p.at(IDENT) && !at_command_start(p) {
+    if p.at(STRING) || (p.at(IDENT) && !at_command_start(p)) {
         let name = p.start();
-        p.bump(IDENT);
+        p.bump_any();
         name.complete(p, NAME_REF);
     } else {
         p.error(missing);

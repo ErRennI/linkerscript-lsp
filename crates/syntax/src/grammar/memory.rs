@@ -18,6 +18,7 @@ pub(super) fn block(p: &mut Parser) {
             R_CURLY | EOF => break,
             IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => include_cmd(p),
             IDENT if p.nth(1) == COLON || !at_command_start(p) => region(p),
+            STRING => region(p),
             IDENT => break,
             ERROR => p.err_and_bump("unexpected character"),
             _ => p.err_and_bump("expected a memory region"),
@@ -29,7 +30,7 @@ pub(super) fn block(p: &mut Parser) {
 fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
-    p.bump(IDENT);
+    p.bump_any(); // an identifier, or a quoted string
     name.complete(p, NAME);
     if p.at(L_PAREN) {
         attrs(p);

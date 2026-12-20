@@ -1,5 +1,4 @@
-/* Kernel image linker script in the style of a big 64-bit kernel. */
-
+/* Corpus sample: large kernel-style script with PHDRS and AT(). */
 OUTPUT_ARCH(i386:x86-64)
 OUTPUT_FORMAT("elf64-x86-64")
 ENTRY(phys_startup_64)
@@ -7,11 +6,11 @@ ENTRY(phys_startup_64)
 jiffies = jiffies_64;
 
 PHDRS {
-	text PT_LOAD FLAGS(5);          /* R_E */
-	data PT_LOAD FLAGS(6);          /* RW_ */
-	percpu PT_LOAD FLAGS(6);        /* RW_ */
-	init PT_LOAD FLAGS(7);          /* RWE */
-	note PT_NOTE FLAGS(0);          /* ___ */
+	text PT_LOAD FLAGS(5);
+	data PT_LOAD FLAGS(6);
+	percpu PT_LOAD FLAGS(6);
+	init PT_LOAD FLAGS(7);
+	note PT_NOTE FLAGS(0);
 }
 
 SECTIONS
@@ -22,7 +21,7 @@ SECTIONS
 	.text : AT(ADDR(.text) - 0xffffffff80000000) {
 		_text = .;
 		_stext = .;
-		/* bootstrapping code */
+
 		*(.head.text)
 		*(.text .text.[0-9a-zA-Z_]*)
 		__sched_text_start = .;
@@ -90,9 +89,6 @@ SECTIONS
 	. = ALIGN(4096);
 	__init_end = .;
 
-	/*
-	 * Per-CPU data is linked at address zero and relocated at run time.
-	 */
 	. = ALIGN(4096);
 	.data..percpu 0 : AT(ADDR(.data..percpu) - 0xffffffff80000000) {
 		__per_cpu_load = .;
