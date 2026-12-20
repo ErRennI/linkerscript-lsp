@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub use eval::{eval, parse_number, region_bounds};
 pub use model::{Def, DefKind, Model, Ref};
-pub use syntax::{TextRange, TextSize};
+pub use syntax::{FragmentKind, TextRange, TextSize};
 
 use syntax::Parse;
 use workspace::Workspace;
@@ -68,9 +68,18 @@ impl Analysis {
         self.workspace.text(file)
     }
 
-    /// The syntax tree of `file`; that of an empty file if it was removed.
+    /// The syntax tree of `file`, parsed as [`Analysis::fragment_kind`];
+    /// that of an empty file if it was removed.
     pub fn parse(&self, file: FileId) -> &Parse {
         self.workspace.parse(file)
+    }
+
+    /// What `file` is parsed as: the inside of the block that includes it,
+    /// as GNU ld reads it. When `INCLUDE`s in different blocks name it, the
+    /// first one in the file with the lowest id decides. A file that no
+    /// `INCLUDE` names, or a removed one, is a script.
+    pub fn fragment_kind(&self, file: FileId) -> FragmentKind {
+        self.workspace.kind(file)
     }
 
     /// The file at `path`, if it is loaded: given by `set_file` or read

@@ -1,5 +1,6 @@
 use expect_test::expect_file;
-use syntax::{parse, SyntaxKind, SyntaxNode};
+use syntax::ast::{AstNode, Script};
+use syntax::{parse, parse_fragment, FragmentKind, SyntaxKind, SyntaxNode};
 
 /// The CST in rowan's `{:#?}` format followed by one line per error.
 fn debug_tree(text: &str) -> String {
@@ -384,10 +385,15 @@ fn unfinished_expressions_recover() {
 
 /// Parses `text` on a thread with the default test stack size, 2 MB.
 fn parse_on_small_stack(text: String) {
+    parse_fragment_on_small_stack(text, FragmentKind::Script);
+}
+
+/// Like [`parse_on_small_stack`], with `text` parsed as included in `kind`.
+fn parse_fragment_on_small_stack(text: String, kind: FragmentKind) {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            let p = parse(&text);
+            let p = parse_fragment(&text, kind);
             assert!(!p.errors().is_empty());
             assert_eq!(p.syntax_node().text().to_string(), text);
         })
@@ -980,6 +986,83 @@ fn junk_in_keep_is_skipped() {
     }
 }
 
+/// Words for random input: tokens, keywords and names, alone or glued.
+const FUZZ_WORDS: &[&str] = &[
+    "{",
+    "}",
+    "(",
+    ")",
+    ":",
+    ";",
+    ",",
+    "=",
+    ">",
+    "AT",
+    "AT>",
+    ".text",
+    "*",
+    "?",
+    "-",
+    "/",
+    "[",
+    "]",
+    "!",
+    "&",
+    "KEEP",
+    "SORT",
+    "EXCLUDE_FILE",
+    "INPUT_SECTION_FLAGS",
+    "NOLOAD",
+    "TYPE",
+    "READONLY",
+    "OVERLAY",
+    "NOCROSSREFS",
+    "ALIGN",
+    "ONLY_IF_RO",
+    "BYTE",
+    "FILL",
+    "CONSTRUCTORS",
+    "PROVIDE",
+    "ASSERT",
+    "INCLUDE",
+    "ENTRY",
+    "MEMORY",
+    "/DISCARD/",
+    "0x10",
+    "\"s\"",
+    ".",
+    "a.o",
+    "libc.a:x.o",
+    "o1/*.o",
+    " ",
+    "\n",
+    "/* c */",
+    "@",
+    "=0",
+];
+
+/// A fixed xorshift sequence, which keeps random tests deterministic: each
+/// call gives a number below its argument.
+fn xorshift() -> impl FnMut(usize) -> usize {
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    move |bound| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    }
+}
+
+/// Appends up to 11 random `words` to `text`, some followed by a space.
+fn push_random_words(text: &mut String, words: &[&str], next: &mut impl FnMut(usize) -> usize) {
+    for _ in 0..next(12) {
+        text.push_str(words[next(words.len())]);
+        if next(3) == 0 {
+            text.push(' ');
+        }
+    }
+}
+
 /// Random token runs inside each kind of `SECTIONS` construct. In debug
 /// builds this also catches loops that stop consuming tokens.
 #[test]
@@ -998,75 +1081,292 @@ fn random_section_input_never_panics() {
         "SECTIONS { .t : ",
         "SECTIONS { .t : { } ",
     ];
-    let words = [
-        "{",
-        "}",
-        "(",
-        ")",
-        ":",
-        ";",
-        ",",
-        "=",
-        ">",
-        "AT",
-        "AT>",
-        ".text",
-        "*",
-        "?",
-        "-",
-        "/",
-        "[",
-        "]",
-        "!",
-        "&",
-        "KEEP",
-        "SORT",
-        "EXCLUDE_FILE",
-        "INPUT_SECTION_FLAGS",
-        "NOLOAD",
-        "TYPE",
-        "READONLY",
-        "OVERLAY",
-        "NOCROSSREFS",
-        "ALIGN",
-        "ONLY_IF_RO",
-        "BYTE",
-        "FILL",
-        "CONSTRUCTORS",
-        "PROVIDE",
-        "ASSERT",
-        "INCLUDE",
-        "ENTRY",
-        "MEMORY",
-        "/DISCARD/",
-        "0x10",
-        "\"s\"",
-        ".",
-        "a.o",
-        "libc.a:x.o",
-        "o1/*.o",
-        " ",
-        "\n",
-        "/* c */",
-        "@",
-        "=0",
-    ];
-    // A fixed xorshift sequence keeps the test deterministic.
-    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
-    let mut next = |bound: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % bound as u64) as usize
-    };
+    let mut next = xorshift();
     for i in 0..24_000 {
         let mut text = String::from(contexts[i % contexts.len()]);
-        for _ in 0..next(12) {
-            text.push_str(words[next(words.len())]);
-            if next(3) == 0 {
-                text.push(' ');
-            }
-        }
+        push_random_words(&mut text, FUZZ_WORDS, &mut next);
         assert_eq!(parse(&text).syntax_node().text().to_string(), text);
+    }
+}
+
+// Fragments: files that are included in a block, parsed as its contents.
+
+/// Kinds of the nodes directly under the root of `text` parsed in `kind`,
+/// after checking that it parses without errors and losslessly.
+fn fragment_children(text: &str, kind: FragmentKind) -> Vec<SyntaxKind> {
+    let p = parse_fragment(text, kind);
+    let root = p.syntax_node();
+    assert!(
+        p.errors().is_empty(),
+        "{text:?}: {:?}\n{root:#?}",
+        p.errors()
+    );
+    assert_eq!(root.text().to_string(), text);
+    assert_eq!(root.kind(), SyntaxKind::SCRIPT);
+    root.children().map(|n| n.kind()).collect()
+}
+
+/// Texts of the nodes of `kind` in `text` parsed in `fragment`.
+fn fragment_node_texts(text: &str, fragment: FragmentKind, kind: SyntaxKind) -> Vec<String> {
+    parse_fragment(text, fragment)
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == kind)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+#[test]
+fn script_fragment_is_a_whole_script() {
+    for s in SAMPLES {
+        let (whole, fragment) = (parse(s), parse_fragment(s, FragmentKind::Script));
+        assert_eq!(
+            format!("{:#?}", whole.syntax_node()),
+            format!("{:#?}", fragment.syntax_node())
+        );
+        assert_eq!(whole.errors(), fragment.errors());
+    }
+}
+
+#[test]
+fn memory_body_fragment() {
+    use SyntaxKind::*;
+    let text = "/* regions */\n\
+                FLASH (rx) : ORIGIN = 0, LENGTH = 1M\n\
+                \"R A M\" (rw) : org = 0x20000000, l = 128K\n\
+                INCLUDE more.ld\n";
+    assert_eq!(
+        fragment_children(text, FragmentKind::MemoryBody),
+        [MEMORY_REGION, MEMORY_REGION, INCLUDE_CMD]
+    );
+    let root = parse_fragment(text, FragmentKind::MemoryBody).syntax_node();
+    let names: Vec<_> = Script::cast(root)
+        .unwrap()
+        .memory_regions()
+        .map(|r| r.name().unwrap().text())
+        .collect();
+    assert_eq!(names, ["FLASH", "R A M"]);
+}
+
+#[test]
+fn sections_body_fragment() {
+    use SyntaxKind::*;
+    let text = ".text : { *(.text*) } > FLASH\n\
+                _etext = .;\n\
+                PROVIDE(_end = .);\n\
+                ASSERT(_etext < 0x1000, \"too big\");\n\
+                OVERLAY : { .a { *(.a) } }\n\
+                ENTRY(main)\n\
+                INCLUDE more.ld\n\
+                /DISCARD/ : { *(.comment) }\n";
+    assert_eq!(
+        fragment_children(text, FragmentKind::SectionsBody),
+        [
+            OUTPUT_SECTION,
+            ASSIGNMENT,
+            PROVIDE,
+            ASSERT_CMD,
+            OVERLAY_CMD,
+            COMMAND,
+            INCLUDE_CMD,
+            OUTPUT_SECTION
+        ]
+    );
+    let root = parse_fragment(text, FragmentKind::SectionsBody).syntax_node();
+    let names: Vec<_> = Script::cast(root)
+        .unwrap()
+        .output_sections()
+        .map(|s| s.name().unwrap().text())
+        .collect();
+    assert_eq!(names, [".text", "/DISCARD/"]);
+}
+
+#[test]
+fn output_section_body_fragment() {
+    use SyntaxKind::*;
+    let text = "*(.text .text.*)\n\
+                KEEP(*(.isr_vector))\n\
+                SORT(*)(.ctors)\n\
+                LONG(0)\n\
+                FILL(0xff)\n\
+                . = ALIGN(4);\n\
+                _etext = .;\n\
+                PROVIDE(_x = .);\n\
+                ASSERT(1, \"m\");\n\
+                CONSTRUCTORS\n\
+                INCLUDE more.ld\n";
+    assert_eq!(
+        fragment_children(text, FragmentKind::OutputSectionBody),
+        [
+            INPUT_SECTION,
+            KEEP,
+            INPUT_SECTION,
+            DATA_CMD,
+            FILL_CMD,
+            ASSIGNMENT,
+            ASSIGNMENT,
+            PROVIDE,
+            ASSERT_CMD,
+            CONSTRUCTORS,
+            INCLUDE_CMD
+        ]
+    );
+}
+
+#[test]
+fn empty_fragments_have_no_errors() {
+    for kind in [
+        FragmentKind::MemoryBody,
+        FragmentKind::SectionsBody,
+        FragmentKind::OutputSectionBody,
+    ] {
+        assert_eq!(fragment_children("", kind), []);
+        assert_eq!(fragment_children(" /* c */\n", kind), []);
+    }
+}
+
+#[test]
+fn stray_brace_in_fragment_is_one_error() {
+    use FragmentKind::*;
+    for (kind, text, item) in [
+        (
+            MemoryBody,
+            "FLASH : ORIGIN = 0, LENGTH = 1M\n}\nRAM : ORIGIN = 1, LENGTH = 2\n",
+            SyntaxKind::MEMORY_REGION,
+        ),
+        (
+            SectionsBody,
+            ".a : { *(.a) }\n}\n.b : { *(.b) }\n",
+            SyntaxKind::OUTPUT_SECTION,
+        ),
+        (
+            OutputSectionBody,
+            "*(.a)\n}\n*(.b)\n",
+            SyntaxKind::INPUT_SECTION,
+        ),
+    ] {
+        let p = parse_fragment(text, kind);
+        let root = p.syntax_node();
+        assert_eq!(root.text().to_string(), text);
+        let errors: Vec<_> = p
+            .errors()
+            .iter()
+            .map(|e| (e.message.as_str(), &text[e.range]))
+            .collect();
+        assert_eq!(errors, [("unmatched `}`", "}")], "{root:#?}");
+        assert_eq!(fragment_node_texts(text, kind, item).len(), 2, "{root:#?}");
+    }
+}
+
+#[test]
+fn misplaced_command_in_fragment_is_one_error() {
+    use FragmentKind::*;
+    use SyntaxKind::*;
+    // What cannot appear in the block is reported and parsed as it would
+    // be outside of it, so its contents are still seen.
+    let text =
+        "FLASH : ORIGIN = 0, LENGTH = 1\nSECTIONS { .t : {} }\nRAM : ORIGIN = 1, LENGTH = 2\n";
+    let p = parse_fragment(text, MemoryBody);
+    assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
+    assert_eq!(&text[p.errors()[0].range], "SECTIONS");
+    assert_eq!(
+        fragment_node_texts(text, MemoryBody, OUTPUT_SECTION),
+        [".t : {}"]
+    );
+    assert_eq!(
+        fragment_node_texts(text, MemoryBody, MEMORY_REGION).len(),
+        2
+    );
+
+    let text = ".a : {}\nMEMORY { R : o = 0, l = 1 }\n.b : {}\n";
+    let p = parse_fragment(text, SectionsBody);
+    assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
+    assert_eq!(&text[p.errors()[0].range], "MEMORY");
+    assert_eq!(
+        fragment_node_texts(text, SectionsBody, MEMORY_REGION).len(),
+        1
+    );
+    assert_eq!(
+        fragment_node_texts(text, SectionsBody, OUTPUT_SECTION).len(),
+        2
+    );
+
+    // An output section cannot be nested in another.
+    let text = "*(.a)\n.t : { *(.b) }\n*(.c)\n";
+    let p = parse_fragment(text, OutputSectionBody);
+    assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
+    assert_eq!(&text[p.errors()[0].range], ".t");
+    assert_eq!(
+        fragment_node_texts(text, OutputSectionBody, OUTPUT_SECTION),
+        [".t : { *(.b) }"]
+    );
+    assert_eq!(
+        fragment_node_texts(text, OutputSectionBody, INPUT_SECTION).len(),
+        3
+    );
+
+    let text = "*(.a)\nMEMORY { R : o = 0, l = 1 }\n*(.b)\n";
+    let p = parse_fragment(text, OutputSectionBody);
+    assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
+    assert_eq!(
+        fragment_node_texts(text, OutputSectionBody, MEMORY_REGION).len(),
+        1
+    );
+    assert_eq!(
+        fragment_node_texts(text, OutputSectionBody, INPUT_SECTION).len(),
+        2
+    );
+}
+
+#[test]
+fn deep_nesting_in_fragments_does_not_overflow() {
+    use FragmentKind::*;
+    parse_fragment_on_small_stack(format!("*({}", "SORT(".repeat(100_000)), OutputSectionBody);
+    parse_fragment_on_small_stack("SORT(".repeat(100_000), OutputSectionBody);
+    parse_fragment_on_small_stack("KEEP(".repeat(100_000), OutputSectionBody);
+    parse_fragment_on_small_stack(
+        format!(".t : {{ *({}", "SORT(".repeat(100_000)),
+        SectionsBody,
+    );
+    parse_fragment_on_small_stack(format!("R : ORIGIN = {}0", "(".repeat(100_000)), MemoryBody);
+}
+
+/// Random token runs in each kind of fragment, also after the start of a
+/// construct. In debug builds this also catches loops that stop consuming
+/// tokens.
+#[test]
+fn random_fragment_input_never_panics() {
+    use FragmentKind::*;
+    let contexts = [
+        (MemoryBody, ""),
+        (MemoryBody, "R "),
+        (MemoryBody, "R (rx) : ORIGIN = 0, "),
+        (SectionsBody, ""),
+        (SectionsBody, ".t : "),
+        (SectionsBody, "OVERLAY : { "),
+        (OutputSectionBody, ""),
+        (OutputSectionBody, "*("),
+        (OutputSectionBody, "KEEP("),
+    ];
+    let memory_words = [
+        "FLASH",
+        "(rx)",
+        "rwx",
+        "ORIGIN",
+        "LENGTH",
+        "org",
+        "l",
+        "0x20000000",
+        "128K",
+    ];
+    let words: Vec<&str> = FUZZ_WORDS.iter().chain(&memory_words).copied().collect();
+    let mut next = xorshift();
+    for i in 0..18_000 {
+        let (kind, prefix) = contexts[i % contexts.len()];
+        let mut text = String::from(prefix);
+        push_random_words(&mut text, &words, &mut next);
+        let p = parse_fragment(&text, kind);
+        assert_eq!(p.syntax_node().kind(), SyntaxKind::SCRIPT);
+        assert_eq!(p.syntax_node().text().to_string(), text, "{kind:?}");
     }
 }

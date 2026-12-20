@@ -13,6 +13,13 @@ const ATTR_LETTERS: &str = "rwxailRWXAIL";
 /// The current token must be `{`.
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
+    items(p);
+    p.expect(R_CURLY);
+}
+
+/// The regions and `INCLUDE`s inside `MEMORY { }`, up to `}`, the end of
+/// the input or a command that cannot appear there.
+pub(super) fn items(p: &mut Parser) {
     loop {
         match p.current() {
             R_CURLY | EOF => break,
@@ -24,7 +31,6 @@ pub(super) fn block(p: &mut Parser) {
             _ => p.err_and_bump("expected a memory region"),
         }
     }
-    p.expect(R_CURLY);
 }
 
 fn region(p: &mut Parser) {

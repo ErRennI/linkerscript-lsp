@@ -10,6 +10,10 @@
 //! the including file, then in that file's `SEARCH_DIR`s, then in those of
 //! the root it was reached from. A relative `SEARCH_DIR` is relative to the
 //! directory of the file that names it.
+//!
+//! GNU ld reads an included file as the inside of the block the `INCLUDE`
+//! is in, so each file is parsed in the context of the `INCLUDE`s that name
+//! it; see [`Workspace::update_kinds`].
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -17,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use syntax::ast::{AstNode, IncludeCmd, Name};
-use syntax::{Parse, SyntaxNode, TextRange};
+use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::model::command_args;
 use crate::FileId;
@@ -35,11 +39,18 @@ pub(crate) struct Workspace {
 
 struct File {
     text: String,
-    parse: Parse,
     from_disk: bool,
+    /// What the file is parsed as.
+    kind: FragmentKind,
+    /// The syntax tree of the file parsed as `kind`.
+    parse: Parse,
+    /// The trees of the file parsed as other kinds before, kept for when
+    /// its context changes back.
+    other_parses: HashMap<FragmentKind, Parse>,
+    /// The `INCLUDE`s in `parse`.
     includes: Vec<Include>,
-    /// The `SEARCH_DIR`s of the file, made absolute against its directory
-    /// if it is.
+    /// The `SEARCH_DIR`s in `parse`, made absolute against the directory of
+    /// the file if it is.
     search_dirs: Vec<PathBuf>,
 }
 
@@ -48,43 +59,90 @@ struct Include {
     path: String,
     /// The range of the path as written.
     range: TextRange,
+    /// What the included file is read as here.
+    context: FragmentKind,
     target: Option<FileId>,
 }
 
 impl File {
-    fn new(path: &Path, text: String, from_disk: bool) -> File {
-        let parse = syntax::parse(&text);
-        let root = parse.syntax_node();
+    fn new(path: &Path, text: String, from_disk: bool, kind: FragmentKind) -> File {
+        let parse = syntax::parse_fragment(&text, kind);
+        let mut file = File {
+            text,
+            from_disk,
+            kind,
+            parse,
+            other_parses: HashMap::new(),
+            includes: Vec::new(),
+            search_dirs: Vec::new(),
+        };
+        file.index(path);
+        file
+    }
+
+    /// Makes the file parsed as `kind`, parsing it anew unless it was
+    /// parsed so before, and reads its `INCLUDE`s (with no targets) and
+    /// `SEARCH_DIR`s again.
+    fn set_kind(&mut self, path: &Path, kind: FragmentKind) {
+        if kind == self.kind {
+            return;
+        }
+        let parse = match self.other_parses.remove(&kind) {
+            Some(parse) => parse,
+            None => syntax::parse_fragment(&self.text, kind),
+        };
+        let old = std::mem::replace(&mut self.parse, parse);
+        self.other_parses.insert(self.kind, old);
+        self.kind = kind;
+        self.index(path);
+    }
+
+    /// Reads the `INCLUDE`s and `SEARCH_DIR`s from `parse`.
+    fn index(&mut self, path: &Path) {
+        let root = self.parse.syntax_node();
         let dir = parent_dir(path);
-        let includes = root
+        self.includes = root
             .descendants()
             .filter_map(IncludeCmd::cast)
-            .filter_map(|cmd| cmd.syntax().children().find_map(Name::cast))
-            .map(|name| Include {
-                path: name.text(),
-                range: name.syntax().text_range(),
-                target: None,
+            .filter_map(|cmd| {
+                let name = cmd.syntax().children().find_map(Name::cast)?;
+                Some(Include {
+                    path: name.text(),
+                    range: name.syntax().text_range(),
+                    context: include_context(cmd.syntax(), self.kind),
+                    target: None,
+                })
             })
             .collect();
-        let search_dirs = root
+        self.search_dirs = root
             .descendants()
             .flat_map(|node: SyntaxNode| command_args(&node, "SEARCH_DIR"))
             .map(|name| normalize(&dir.join(name.text())))
             .collect();
-        File {
-            text,
-            parse,
-            from_disk,
-            includes,
-            search_dirs,
-        }
     }
+}
+
+/// What a file included by `include` is read as: the inside of the block
+/// around `include`, or, outside of any, what the file of `include` is
+/// read as (`file_kind`).
+fn include_context(include: &SyntaxNode, file_kind: FragmentKind) -> FragmentKind {
+    include
+        .ancestors()
+        .find_map(|node| match node.kind() {
+            SyntaxKind::MEMORY_CMD => Some(FragmentKind::MemoryBody),
+            SyntaxKind::SECTIONS_CMD => Some(FragmentKind::SectionsBody),
+            SyntaxKind::SECTION_BODY => Some(FragmentKind::OutputSectionBody),
+            _ => None,
+        })
+        .unwrap_or(file_kind)
 }
 
 impl Workspace {
     pub(crate) fn set_file(&mut self, path: PathBuf, text: String) -> FileId {
         let id = self.intern(normalize(&path));
-        let file = File::new(&self.paths[index(id)], text, false);
+        // Most likely the file is still included where it was.
+        let kind = self.kind(id);
+        let file = File::new(&self.paths[index(id)], text, false, kind);
         self.files[index(id)] = Some(file);
         self.resolve_includes();
         id
@@ -106,14 +164,19 @@ impl Workspace {
         self.file(id).map_or("", |f| &f.text)
     }
 
-    /// The syntax tree of a loaded file; that of an empty file for a
-    /// removed one.
+    /// The syntax tree of a loaded file, parsed as [`Workspace::kind`];
+    /// that of an empty file for a removed one.
     pub(crate) fn parse(&self, id: FileId) -> &Parse {
         static EMPTY: OnceLock<Parse> = OnceLock::new();
         match self.file(id) {
             Some(f) => &f.parse,
             None => EMPTY.get_or_init(|| syntax::parse("")),
         }
+    }
+
+    /// What a loaded file is parsed as; a removed one is a script.
+    pub(crate) fn kind(&self, id: FileId) -> FragmentKind {
+        self.file(id).map_or(FragmentKind::Script, |f| f.kind)
     }
 
     /// The loaded file at `path`.
@@ -183,9 +246,44 @@ impl Workspace {
     }
 
     /// Resolves every `INCLUDE` reachable from a root, reading files from
-    /// disk as needed, and drops files read from disk that are no longer
-    /// reachable.
+    /// disk as needed, parses each file in its context, and drops files
+    /// read from disk that are no longer reachable.
     fn resolve_includes(&mut self) {
+        let mut reached = self.resolve_targets();
+        // A file parsed in a new context can have other `INCLUDE`s, or the
+        // same ones in other blocks, so this repeats until the contexts
+        // settle. Each round settles at least the next level of nesting,
+        // unless contexts go round an include cycle; the bound stops that.
+        for _ in 0..=self.files.len() {
+            if !self.update_kinds(&reached) {
+                break;
+            }
+            reached = self.resolve_targets();
+        }
+        for (i, slot) in self.files.iter_mut().enumerate() {
+            let from_disk = slot.as_ref().is_some_and(|f| f.from_disk);
+            if from_disk && !reached.contains(&FileId(i as u32)) {
+                *slot = None;
+            }
+        }
+        self.includers.clear();
+        for (i, file) in self.files.iter().enumerate() {
+            for target in file
+                .iter()
+                .flat_map(|f| &f.includes)
+                .filter_map(|i| i.target)
+            {
+                self.includers
+                    .entry(target)
+                    .or_default()
+                    .push(FileId(i as u32));
+            }
+        }
+    }
+
+    /// Sets the target of every `INCLUDE` reachable from a root, reading
+    /// files from disk as needed. Returns the files reached.
+    fn resolve_targets(&mut self) -> HashSet<FileId> {
         for file in self.files.iter_mut().flatten() {
             for include in &mut file.includes {
                 include.target = None;
@@ -223,25 +321,36 @@ impl Workspace {
                 }
             }
         }
+        reached
+    }
+
+    /// Parses each `reached` file in the context of the `INCLUDE`s that name
+    /// it: the first of them, in the file with the lowest id. So all of them
+    /// decide when they agree, and the file with the lowest id when they do
+    /// not. A file that no `INCLUDE` names is a script. Files not reached
+    /// are about to be dropped and are left alone. Returns whether a file
+    /// got a new context; its `INCLUDE`s then need resolving again.
+    fn update_kinds(&mut self, reached: &HashSet<FileId>) -> bool {
+        let mut kinds: HashMap<FileId, FragmentKind> = HashMap::new();
+        for include in self.files.iter().flatten().flat_map(|f| &f.includes) {
+            if let Some(target) = include.target {
+                kinds.entry(target).or_insert(include.context);
+            }
+        }
+        let mut changed = false;
         for (i, slot) in self.files.iter_mut().enumerate() {
-            let from_disk = slot.as_ref().is_some_and(|f| f.from_disk);
-            if from_disk && !reached.contains(&FileId(i as u32)) {
-                *slot = None;
+            let id = FileId(i as u32);
+            let Some(file) = slot else { continue };
+            if !reached.contains(&id) {
+                continue;
+            }
+            let kind = kinds.get(&id).copied().unwrap_or(FragmentKind::Script);
+            if kind != file.kind {
+                file.set_kind(&self.paths[i], kind);
+                changed = true;
             }
         }
-        self.includers.clear();
-        for (i, file) in self.files.iter().enumerate() {
-            for target in file
-                .iter()
-                .flat_map(|f| &f.includes)
-                .filter_map(|i| i.target)
-            {
-                self.includers
-                    .entry(target)
-                    .or_default()
-                    .push(FileId(i as u32));
-            }
-        }
+        changed
     }
 
     fn include(&self, file: FileId, i: usize) -> &Include {
@@ -269,12 +378,14 @@ impl Workspace {
                 candidates.push(candidate);
             }
         }
-        candidates.into_iter().find_map(|c| self.load(c))
+        let context = file.includes[i].context;
+        candidates.into_iter().find_map(|c| self.load(c, context))
     }
 
     /// The loaded file at `path` (normalized), else the file read from disk
-    /// there, if it is a regular file that can be read.
-    fn load(&mut self, path: PathBuf) -> Option<FileId> {
+    /// there, if it is a regular file that can be read; this one is parsed
+    /// as `kind`.
+    fn load(&mut self, path: PathBuf, kind: FragmentKind) -> Option<FileId> {
         if let Some(&id) = self.ids.get(&path) {
             if self.file(id).is_some() {
                 return Some(id);
@@ -287,7 +398,7 @@ impl Workspace {
         let bytes = fs::read(&path).ok()?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let id = self.intern(path);
-        self.files[index(id)] = Some(File::new(&self.paths[index(id)], text, true));
+        self.files[index(id)] = Some(File::new(&self.paths[index(id)], text, true, kind));
         Some(id)
     }
 }

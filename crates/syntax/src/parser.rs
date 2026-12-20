@@ -209,6 +209,14 @@ impl<'t> Parser<'t> {
         self.push_error(message, TextRange::empty(offset));
     }
 
+    /// Reports `message` at the current token, without consuming it.
+    pub(crate) fn error_at_current(&mut self, message: &str) {
+        match self.tokens.get(self.pos) {
+            Some(&(_, range)) => self.push_error(message, range),
+            None => self.error(message),
+        }
+    }
+
     /// Reports the current token as unexpected and wraps it in an `ERROR_NODE`.
     pub(crate) fn err_and_bump(&mut self, message: &str) {
         if self.at(EOF) {

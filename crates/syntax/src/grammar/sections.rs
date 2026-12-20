@@ -62,25 +62,37 @@ const NAME_LOOKAHEAD: usize = 16;
 /// The current token must be `{`.
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
+    items(p);
+    p.expect(R_CURLY);
+}
+
+/// The items inside `SECTIONS { }`, up to `}`, the end of the input or a
+/// command that cannot appear there.
+pub(super) fn items(p: &mut Parser) {
+    item_list(p, item);
+}
+
+/// Items parsed by `item`, with `;`s allowed between them, up to `}`, the
+/// end of the input or an item that `item` declines.
+fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
     loop {
         match p.current() {
             R_CURLY | EOF => break,
             SEMICOLON => p.bump(SEMICOLON),
             ERROR => p.err_and_bump("unexpected character"),
             _ => {
-                if !sections_item(p) {
+                if !item(p) {
                     break;
                 }
             }
         }
     }
-    p.expect(R_CURLY);
 }
 
 /// One item directly inside `SECTIONS`. Returns `false`, consuming nothing,
 /// at a command that cannot appear there, which means the block was left
 /// unclosed.
-fn sections_item(p: &mut Parser) -> bool {
+pub(super) fn item(p: &mut Parser) -> bool {
     if p.at_kw("OVERLAY") && !ASSIGN_OPS.contains(&p.nth(1)) {
         overlay(p);
         return true;
@@ -344,20 +356,15 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
 fn body(p: &mut Parser) {
     let m = p.start();
     p.bump(L_CURLY);
-    loop {
-        match p.current() {
-            R_CURLY | EOF => break,
-            SEMICOLON => p.bump(SEMICOLON),
-            ERROR => p.err_and_bump("unexpected character"),
-            _ => {
-                if !body_item(p) {
-                    break;
-                }
-            }
-        }
-    }
+    body_items(p);
     p.expect(R_CURLY);
     m.complete(p, SECTION_BODY);
+}
+
+/// The items of a section body, up to `}`, the end of the input, a command
+/// that cannot appear there or the next output section.
+pub(super) fn body_items(p: &mut Parser) {
+    item_list(p, body_item);
 }
 
 /// One statement or input section description in a section body. Returns

@@ -7,6 +7,7 @@ mod sections;
 mod version;
 
 use crate::parser::Parser;
+use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
 
 /// How a top-level keyword is parsed.
@@ -72,12 +73,45 @@ const NAME_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, MINUS, PLUS, SLASH, COLON, L_BRACK, R_BRACK, TILDE, EQ,
 ];
 
-pub(crate) fn script(p: &mut Parser) {
+/// The whole input, as a script or as the inside of the block it is
+/// included in, in a `SCRIPT` node.
+pub(crate) fn fragment(p: &mut Parser, kind: FragmentKind) {
     let m = p.start();
     while !p.at(EOF) {
-        top_level_item(p);
+        match kind {
+            FragmentKind::Script => top_level_item(p),
+            FragmentKind::MemoryBody => memory::items(p),
+            FragmentKind::SectionsBody => sections::items(p),
+            FragmentKind::OutputSectionBody => sections::body_items(p),
+        }
+        if kind != FragmentKind::Script && !p.at(EOF) {
+            misplaced_in_fragment(p, kind);
+        }
     }
     m.complete(p, SCRIPT);
+}
+
+/// What ended the items of a block in a fragment of `kind`, where no `}`
+/// closes them: a stray `}`, or something that cannot appear in the block.
+/// The latter is reported and parsed as it would be outside of the block,
+/// so that its contents are still seen.
+fn misplaced_in_fragment(p: &mut Parser, kind: FragmentKind) {
+    if p.at(R_CURLY) {
+        p.err_and_bump("unmatched `}`");
+        return;
+    }
+    let message = match kind {
+        FragmentKind::MemoryBody => "expected a memory region",
+        FragmentKind::SectionsBody => "expected an output section or statement",
+        _ => "expected an input section description or statement",
+    };
+    p.error_at_current(message);
+    // In a section body, this may be an output section or an `OVERLAY`,
+    // which are parsed as directly in `SECTIONS`.
+    if kind == FragmentKind::OutputSectionBody && sections::item(p) {
+        return;
+    }
+    top_level_item(p);
 }
 
 fn top_level_cmd(p: &Parser) -> Option<Cmd> {

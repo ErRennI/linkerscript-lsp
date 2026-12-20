@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::test_utils::{fixture, multi_fixture, multi_fixture_with_cursor};
-use crate::{Analysis, DefKind, FileId, TextRange, TextSize};
+use crate::{Analysis, DefKind, FileId, FragmentKind, TextRange, TextSize};
 
 use DefKind::*;
 
@@ -564,4 +564,279 @@ fn fixture_without_cursor_starts_at_zero() {
 fn analysis_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Analysis>();
+}
+
+const REGIONS: &str =
+    "FLASH (rx) : ORIGIN = 0, LENGTH = 1M\nRAM (rw) : ORIGIN = 0x20000000, LENGTH = 128K\n";
+
+fn file(an: &Analysis, path: &str) -> FileId {
+    an.file_for_path(Path::new(path)).unwrap()
+}
+
+/// Asserts that `file` is parsed in `kind`, without errors.
+fn assert_parsed_in(an: &Analysis, file: FileId, kind: FragmentKind) {
+    assert_eq!(an.fragment_kind(file), kind);
+    let parse = an.parse(file);
+    assert!(
+        parse.errors().is_empty(),
+        "{:?}\n{:#?}",
+        parse.errors(),
+        parse.syntax_node()
+    );
+}
+
+#[test]
+fn memory_fragment_defines_regions() {
+    let (an, main) = multi_fixture(&format!(
+        "//- /main.ld\nMEMORY {{ INCLUDE regions.ld }}\nSECTIONS {{ .text : {{}} > FLASH }}\n\
+         //- /regions.ld\n{REGIONS}"
+    ));
+    let regions = file(&an, "/fixture/regions.ld");
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+    assert_eq!(an.fragment_kind(main), FragmentKind::Script);
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Section, ".text"), (Region, "FLASH"), (Region, "RAM")])
+    );
+    let flash = an.model(main).defs_named(Region, "FLASH").next().cloned();
+    assert_eq!(flash.map(|d| d.file), Some(regions));
+    assert_eq!(
+        crate::region_bounds(&an, main, "RAM"),
+        Some((0x2000_0000, 128 * 1024))
+    );
+}
+
+#[test]
+fn sections_fragment_defines_sections() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1M }\nSECTIONS { INCLUDE sections.ld }\n\
+         //- /sections.ld\n.text : { *(.text*) } > FLASH\n_etext = .;\nPROVIDE(_end = .);\n",
+    );
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/sections.ld"),
+        FragmentKind::SectionsBody,
+    );
+    assert_eq!(
+        defs(&an, main),
+        named(&[
+            (Region, "FLASH"),
+            (Section, ".text"),
+            (Symbol, "_etext"),
+            (Symbol, "_end")
+        ])
+    );
+    assert_eq!(refs(&an, main), named(&[(Region, "FLASH")]));
+}
+
+#[test]
+fn output_section_fragment_defines_symbols() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS { .text : { INCLUDE text.ld } }\n\
+         //- /text.ld\n*(.text .text.*)\nKEEP(*(.init))\n. = ALIGN(4);\n_etext = .;\n",
+    );
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/text.ld"),
+        FragmentKind::OutputSectionBody,
+    );
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Section, ".text"), (Symbol, "_etext")])
+    );
+}
+
+#[test]
+fn file_without_includer_is_a_script() {
+    let (an, regions, _) = fixture(REGIONS);
+    assert_eq!(an.fragment_kind(regions), FragmentKind::Script);
+    assert!(!an.parse(regions).errors().is_empty());
+    assert_eq!(defs(&an, regions), named(&[]));
+}
+
+#[test]
+fn fragment_follows_its_includer() {
+    let (mut an, main) = multi_fixture(&format!(
+        "//- /main.ld\nMEMORY {{ INCLUDE regions.ld }}\n//- /regions.ld\n{REGIONS}"
+    ));
+    let regions = file(&an, "/fixture/regions.ld");
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+
+    // At the top level, the regions are not in a `MEMORY` block.
+    an.set_file(
+        PathBuf::from("/fixture/main.ld"),
+        "INCLUDE regions.ld\n".into(),
+    );
+    assert_eq!(an.fragment_kind(regions), FragmentKind::Script);
+    assert!(!an.parse(regions).errors().is_empty());
+    assert_eq!(defs(&an, main), named(&[]));
+
+    an.set_file(
+        PathBuf::from("/fixture/main.ld"),
+        "MEMORY { INCLUDE regions.ld }".into(),
+    );
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Region, "FLASH"), (Region, "RAM")])
+    );
+
+    an.remove_file(main);
+    assert_eq!(an.fragment_kind(regions), FragmentKind::Script);
+}
+
+#[test]
+fn fragment_edited_keeps_its_context() {
+    let (mut an, main) = multi_fixture(&format!(
+        "//- /main.ld\nMEMORY {{ INCLUDE regions.ld }}\n//- /regions.ld\n{REGIONS}"
+    ));
+    let regions = an.set_file(
+        PathBuf::from("/fixture/regions.ld"),
+        "ROM : ORIGIN = 0, LENGTH = 1K\n".into(),
+    );
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+    assert_eq!(defs(&an, main), named(&[(Region, "ROM")]));
+}
+
+#[test]
+fn nested_include_inherits_the_context() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { INCLUDE a.ld }\n\
+         //- /a.ld\nFLASH : ORIGIN = 0, LENGTH = 1M\nINCLUDE b.ld\n\
+         //- /b.ld\nRAM : ORIGIN = 0x20000000, LENGTH = 128K\n",
+    );
+    assert_parsed_in(&an, file(&an, "/fixture/a.ld"), FragmentKind::MemoryBody);
+    assert_parsed_in(&an, file(&an, "/fixture/b.ld"), FragmentKind::MemoryBody);
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Region, "FLASH"), (Region, "RAM")])
+    );
+}
+
+#[test]
+fn include_context_comes_from_the_fragment_parse() {
+    // Only parsed as the inside of `SECTIONS` is `{ INCLUDE text.ld }` a
+    // section body.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS { INCLUDE sections.ld }\n\
+         //- /sections.ld\n.text : { INCLUDE text.ld }\n\
+         //- /text.ld\n*(.text*)\n_etext = .;\n",
+    );
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/sections.ld"),
+        FragmentKind::SectionsBody,
+    );
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/text.ld"),
+        FragmentKind::OutputSectionBody,
+    );
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Section, ".text"), (Symbol, "_etext")])
+    );
+}
+
+#[test]
+fn disagreeing_includers_lowest_id_wins() {
+    let text = "//- /a.ld\nMEMORY { INCLUDE frag.ld }\n\
+                //- /b.ld\nSECTIONS { INCLUDE frag.ld }\n\
+                //- /frag.ld\nR : ORIGIN = 0, LENGTH = 1\n";
+    let (an, _) = multi_fixture(text);
+    assert_parsed_in(&an, file(&an, "/fixture/frag.ld"), FragmentKind::MemoryBody);
+
+    let (an, _) = multi_fixture(
+        "//- /a.ld\nSECTIONS { .t : { INCLUDE frag.ld } }\n\
+         //- /b.ld\nINCLUDE frag.ld\n\
+         //- /frag.ld\n*(.t)\n",
+    );
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/frag.ld"),
+        FragmentKind::OutputSectionBody,
+    );
+
+    // Within one file, the first `INCLUDE` decides.
+    let (an, _) = multi_fixture(
+        "//- /a.ld\nINCLUDE frag.ld\nMEMORY { INCLUDE frag.ld }\n//- /frag.ld\nx = 1;\n",
+    );
+    assert_parsed_in(&an, file(&an, "/fixture/frag.ld"), FragmentKind::Script);
+}
+
+#[test]
+fn fragment_include_cycle_terminates() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nMEMORY { INCLUDE b.ld }\n\
+         //- /b.ld\nR : ORIGIN = 0, LENGTH = 1\nINCLUDE c.ld\n\
+         //- /c.ld\nINCLUDE b.ld\nS : ORIGIN = 1, LENGTH = 1\n",
+    );
+    assert_parsed_in(&an, file(&an, "/fixture/b.ld"), FragmentKind::MemoryBody);
+    assert_parsed_in(&an, file(&an, "/fixture/c.ld"), FragmentKind::MemoryBody);
+    assert_eq!(defs(&an, a), named(&[(Region, "R"), (Region, "S")]));
+}
+
+#[test]
+fn fragment_read_from_disk() {
+    let dir = TempDir::new("fragment_read_from_disk");
+    let regions_path = dir.write("regions.ld", REGIONS);
+    let mut an = Analysis::default();
+    let main = an.set_file(
+        dir.0.join("main.ld"),
+        "MEMORY { INCLUDE regions.ld }\n".into(),
+    );
+    let regions = an
+        .file_for_path(&regions_path)
+        .expect("regions.ld read from disk");
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Region, "FLASH"), (Region, "RAM")])
+    );
+}
+
+/// Scripts that include each other at random, in and out of blocks. Whatever
+/// contexts they settle in, each file is parsed losslessly, and nothing
+/// hangs or panics.
+#[test]
+fn random_include_graphs_settle() {
+    let words = [
+        "INCLUDE a.ld",
+        "INCLUDE b.ld",
+        "INCLUDE c.ld",
+        "MEMORY {",
+        "SECTIONS {",
+        ".t : {",
+        "OVERLAY : {",
+        "}",
+        "R : o = 0, l = 1",
+        "*(.t)",
+        "x = 1;",
+        "\n",
+    ];
+    // A fixed xorshift sequence keeps the test deterministic.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for _ in 0..500 {
+        let mut an = Analysis::default();
+        let mut files = Vec::new();
+        for name in ["a", "b", "c"] {
+            let mut text = String::new();
+            for _ in 0..next(8) {
+                text.push_str(words[next(words.len())]);
+                text.push(' ');
+            }
+            let path = PathBuf::from(format!("/fixture/{name}.ld"));
+            files.push((an.set_file(path, text.clone()), text));
+        }
+        for (file, text) in &files {
+            assert_eq!(an.parse(*file).syntax_node().to_string(), *text);
+            an.model(*file);
+        }
+    }
 }

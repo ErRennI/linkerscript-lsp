@@ -35,11 +35,32 @@ impl Parse {
     }
 }
 
+/// What a file is parsed as: a whole script, or the inside of the block
+/// that `INCLUDE`s it, where GNU ld reads the included text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FragmentKind {
+    /// A whole script, or a file included at the top level.
+    Script,
+    /// Memory regions, included in `MEMORY { }`.
+    MemoryBody,
+    /// Output sections and statements, included in `SECTIONS { }`.
+    SectionsBody,
+    /// Input section descriptions and statements, included in the `{ }` of
+    /// an output section.
+    OutputSectionBody,
+}
+
 /// Parses `text` into a tree whose text is exactly `text`. Never panics.
 pub fn parse(text: &str) -> Parse {
+    parse_fragment(text, FragmentKind::Script)
+}
+
+/// Parses `text` as a file included in `kind`. The root is a `SCRIPT` node
+/// holding what the block would hold inside its braces. Never panics.
+pub fn parse_fragment(text: &str, kind: FragmentKind) -> Parse {
     let tokens = lex(text);
     let mut p = parser::Parser::new(text, &tokens);
-    grammar::script(&mut p);
+    grammar::fragment(&mut p, kind);
     let (green, errors) = parser::build_tree(text, &tokens, p.finish());
     Parse { green, errors }
 }
