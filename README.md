@@ -51,21 +51,20 @@ vim.lsp.enable("linkerscript-lsp")
 
 ### Helix
 
-In `languages.toml`:
+Helix ships a built-in `ld` language; attach the server to it in `languages.toml`:
 
 ```toml
 [language-server.linkerscript-lsp]
 command = "linkerscript-lsp"
 
 [[language]]
-name = "linkerscript"
-scope = "source.ld"
+name = "ld"
 file-types = ["ld", "lds", "x"]
-comment-tokens = []
-block-comment-tokens = { start = "/*", end = "*/" }
 indent = { tab-width = 4, unit = "    " }
 language-servers = ["linkerscript-lsp"]
 ```
+
+Editor-side tree-sitter highlighting comes from third-party grammars, which may fail to parse some real-world scripts; the server's semantic tokens cover that.
 
 ## Development
 
