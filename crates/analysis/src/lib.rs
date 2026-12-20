@@ -2,6 +2,7 @@
 //!
 //! Positions are byte offsets ([`TextSize`]) into the text of a file.
 
+mod eval;
 mod model;
 mod workspace;
 
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use eval::{eval, parse_number, region_bounds};
 pub use model::{Def, DefKind, Model, Ref};
 pub use syntax::{TextRange, TextSize};
 
