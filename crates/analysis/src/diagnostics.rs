@@ -2,12 +2,14 @@
 //! defined twice, overlapping memory regions, unknown functions, wrong
 //! argument counts and invalid numbers.
 //!
-//! What may be fine in a valid GNU ld script is a warning: a symbol can
-//! come from an object file, and an `INCLUDE`d file can come from a library
-//! search path or a build directory. Undefined regions and segments are
-//! errors, unless a file that might define them was not seen.
+//! Severities follow what GNU ld (2.42) does: what it rejects is an error,
+//! what it accepts is at most a warning. So is what may be fine: a symbol
+//! can come from an object file, and an `INCLUDE`d file can come from a
+//! library search path or a build directory. What ld rejects for a missing
+//! definition (an undefined segment, a `REGION_ALIAS` of an undefined
+//! region) is only a warning when a file that might define it was not seen.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, TernaryExpr};
 use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
@@ -88,11 +90,10 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
             continue;
         }
         let (severity, code, message) = match r.kind {
-            DefKind::Region => (
-                severity,
-                "undefined-region",
-                format!("memory region `{}` is not defined{maybe}", r.name),
-            ),
+            DefKind::Region => {
+                let (severity, message) = undefined_region(root, r, severity, &maybe);
+                (severity, "undefined-region", message)
+            }
             DefKind::Phdr => (
                 severity,
                 "undefined-phdr",
@@ -120,6 +121,84 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
             message,
         });
     }
+}
+
+/// The severity and message of the use `r` of an undefined region, given
+/// those for a definition that may not have been seen. GNU ld only warns
+/// about such a region and makes one up, which starts at 0 and has the
+/// largest length, except in a `REGION_ALIAS`, which it rejects.
+fn undefined_region(
+    root: &SyntaxNode,
+    r: &Ref,
+    unseen: Severity,
+    maybe: &str,
+) -> (Severity, String) {
+    let name = &r.name;
+    let used = region_use(root, r);
+    if !maybe.is_empty() {
+        let severity = if used == RegionUse::Alias {
+            unseen
+        } else {
+            Severity::Warning
+        };
+        return (
+            severity,
+            format!("memory region `{name}` is not defined{maybe}"),
+        );
+    }
+    let what_ld_does = match used {
+        RegionUse::Alias => {
+            return (
+                Severity::Error,
+                format!(
+                    "memory region `{name}` is not defined; ld stops with an error at a \
+                     `REGION_ALIAS` of it"
+                ),
+            )
+        }
+        RegionUse::Place => " and place the section in its default region".to_string(),
+        RegionUse::LoadPlace => " and place the load address in its default region".to_string(),
+        RegionUse::Origin => format!(" and read `ORIGIN({name})` as 0"),
+        RegionUse::Length => format!(" and read `LENGTH({name})` as 0xffffffffffffffff"),
+        RegionUse::Other => String::new(),
+    };
+    (
+        Severity::Warning,
+        format!("memory region `{name}` is not defined (ld will warn{what_ld_does})"),
+    )
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RegionUse {
+    /// `>region`.
+    Place,
+    /// `AT>region`.
+    LoadPlace,
+    Origin,
+    Length,
+    /// The region of `REGION_ALIAS(alias, region)`.
+    Alias,
+    Other,
+}
+
+/// Where `r`, a use of a region, is.
+fn region_use(root: &SyntaxNode, r: &Ref) -> RegionUse {
+    let Some(node) = node_covering(root, r.range) else {
+        return RegionUse::Other;
+    };
+    node.ancestors()
+        .find_map(|n| match n.kind() {
+            SyntaxKind::REGION_REF => Some(RegionUse::Place),
+            SyntaxKind::LMA_REGION_REF => Some(RegionUse::LoadPlace),
+            SyntaxKind::REGION_ALIAS_CMD => Some(RegionUse::Alias),
+            SyntaxKind::CALL_EXPR => Some(match CallExpr::cast(n)?.func_name().as_str() {
+                "ORIGIN" => RegionUse::Origin,
+                "LENGTH" => RegionUse::Length,
+                _ => RegionUse::Other,
+            }),
+            _ => None,
+        })
+        .unwrap_or(RegionUse::Other)
 }
 
 /// Why a definition of a name used in `file` may be in a file that was not
@@ -217,34 +296,76 @@ fn roots(an: &Analysis, file: FileId) -> Vec<FileId> {
 /// script `root`, after an earlier definition. `/DISCARD/` and sections
 /// with a constraint such as `ONLY_IF_RO`, which may well have the name of
 /// another, are left out.
+///
+/// GNU ld only warns about a region declared again, and the later `ORIGIN`
+/// and `LENGTH` win; it rejects a `REGION_ALIAS` whose name is taken by an
+/// alias or by a region read before it. Which of two files ld reads first
+/// is not known here, so an alias after a region of another file is only a
+/// warning.
 fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>) {
     let model = an.model(root);
-    let mut regions = HashSet::new();
+    let mut regions: HashMap<&str, Vec<&Def>> = HashMap::new();
     let mut sections = HashSet::new();
     for def in &model.defs {
-        let (first, severity, code, what) = match def.kind {
-            DefKind::Region => (
-                regions.insert(def.name.as_str()),
-                Severity::Error,
-                "duplicate-region",
-                "memory region",
-            ),
-            DefKind::Section if def.name != "/DISCARD/" && !has_constraint(an, def) => (
-                sections.insert(def.name.as_str()),
-                Severity::Warning,
-                "duplicate-section",
-                "output section",
-            ),
-            _ => continue,
-        };
-        if !first && def.file == file {
-            out.push(Diagnostic {
-                range: def.name_range,
-                severity,
-                code,
-                message: format!("{what} `{}` is already defined", def.name),
-            });
+        match def.kind {
+            DefKind::Region => {
+                let earlier = regions.entry(def.name.as_str()).or_default();
+                if !earlier.is_empty() && def.file == file {
+                    out.push(duplicate_region(an, def, earlier));
+                }
+                earlier.push(def);
+            }
+            DefKind::Section if def.name != "/DISCARD/" && !has_constraint(an, def) => {
+                let first = sections.insert(def.name.as_str());
+                if !first && def.file == file {
+                    out.push(Diagnostic {
+                        range: def.name_range,
+                        severity: Severity::Warning,
+                        code: "duplicate-section",
+                        message: format!("output section `{}` is already defined", def.name),
+                    });
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// The diagnostic of the region or alias `def`, whose name the `earlier`
+/// definitions already took; see [`duplicates`].
+fn duplicate_region(an: &Analysis, def: &Def, earlier: &[&Def]) -> Diagnostic {
+    let is_alias = |d: &Def| defining_node(an, d, SyntaxKind::REGION_ALIAS_CMD).is_some();
+    let name = &def.name;
+    let (severity, message) = if !is_alias(def) {
+        (
+            Severity::Warning,
+            format!(
+                "memory region `{name}` is already defined (ld will warn and use this \
+                 ORIGIN and LENGTH for it)"
+            ),
+        )
+    } else if earlier.iter().any(|e| is_alias(e) || e.file == def.file) {
+        (
+            Severity::Error,
+            format!(
+                "memory region `{name}` is already defined; ld stops with an error at \
+                 this `REGION_ALIAS`"
+            ),
+        )
+    } else {
+        (
+            Severity::Warning,
+            format!(
+                "memory region `{name}` is already defined; ld stops with an error at \
+                 this `REGION_ALIAS` if it reads the region first"
+            ),
+        )
+    };
+    Diagnostic {
+        range: def.name_range,
+        severity,
+        code: "duplicate-region",
+        message,
     }
 }
 
@@ -366,8 +487,10 @@ fn calls(root: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// Numbers in expressions that GNU ld would not read as a 64-bit value.
-/// Digits in names and patterns, such as `2ndfile.o`, are no numbers.
+/// Numbers in expressions that are not valid 64-bit values. GNU ld reads
+/// some of them anyway, as [`ld_number_value`] says, which is a warning;
+/// the others are a syntax error for ld. Digits in names and patterns, such
+/// as `2ndfile.o`, are no numbers.
 fn numbers(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let tokens = root
         .descendants_with_tokens()
@@ -375,15 +498,91 @@ fn numbers(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         .filter(|t| t.kind() == SyntaxKind::NUMBER)
         .filter(|t| t.parent().is_some_and(|p| p.kind() == SyntaxKind::LITERAL));
     for token in tokens {
-        if parse_number(token.text()).is_none() {
-            out.push(Diagnostic {
-                range: token.text_range(),
-                severity: Severity::Error,
-                code: "invalid-number",
-                message: format!("invalid number `{}`", token.text()),
-            });
+        let text = token.text();
+        if parse_number(text).is_some() {
+            continue;
         }
+        let (severity, message) = match ld_number_value(text) {
+            Some(value) => {
+                let value = if value < 10 {
+                    value.to_string()
+                } else {
+                    format!("{value:#x}")
+                };
+                (
+                    Severity::Warning,
+                    format!("`{text}` is not a valid number; ld reads it as {value}"),
+                )
+            }
+            None => (
+                Severity::Error,
+                format!("`{text}` is not a number; ld stops with a syntax error"),
+            ),
+        };
+        out.push(Diagnostic {
+            range: token.text_range(),
+            severity,
+            code: "invalid-number",
+            message,
+        });
     }
+}
+
+/// The value that GNU ld (2.42) gives the number token `text`, which starts
+/// with a digit, if it reads the whole token as one number. Its lexer takes
+/// `digits` or `0x hexdigits`, optionally followed by `K` or `M`, and reads
+/// them with `strtoul` in base 0 (so a leading `0` means octal); and it
+/// takes `hexdigits` followed by one of `h x o b d` (in either case), read
+/// with `strtoul` in the base of that letter. `strtoul` stops at the first
+/// digit that is invalid in the base, so `08` is 0, and gives the largest
+/// value on overflow; the scaling by `K` or `M` wraps.
+fn ld_number_value(text: &str) -> Option<u64> {
+    let (body, scale) = match text.as_bytes().last()? {
+        b'K' | b'k' => (&text[..text.len() - 1], 1 << 10),
+        b'M' | b'm' => (&text[..text.len() - 1], 1 << 20),
+        _ => (text, 1),
+    };
+    let plain = match strip_hex_prefix(body) {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if plain {
+        return Some(strtoul(body, 0).wrapping_mul(scale));
+    }
+    let (digits, suffix) = text.split_at(text.len() - 1);
+    let base = match suffix {
+        "h" | "H" | "x" | "X" => 16,
+        "o" | "O" => 8,
+        "b" | "B" => 2,
+        "d" | "D" => 10,
+        _ => return None,
+    };
+    let hex_digits = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    hex_digits.then(|| strtoul(text, base))
+}
+
+fn strip_hex_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+}
+
+/// C's `strtoul` on `text` in `base` (0: decided by a `0x` or `0` prefix),
+/// for text that starts with a digit: the value of the digits up to the
+/// first one invalid in the base, or the largest value on overflow.
+fn strtoul(text: &str, base: u32) -> u64 {
+    let (digits, base) = match (base, strip_hex_prefix(text)) {
+        (0 | 16, Some(hex)) => (hex, 16),
+        (0, None) if text.starts_with('0') => (text, 8),
+        (0, None) => (text, 10),
+        (base, _) => (text, base),
+    };
+    let mut value: u64 = 0;
+    for digit in digits.chars().map_while(|c| c.to_digit(base)) {
+        value = value
+            .checked_mul(u64::from(base))
+            .and_then(|v| v.checked_add(u64::from(digit)))
+            .unwrap_or(u64::MAX);
+    }
+    value
 }
 
 /// The node of `kind` whose range is the full range of `def`.

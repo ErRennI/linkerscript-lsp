@@ -119,11 +119,17 @@ fn syntax_error_is_error() {
 
 #[test]
 fn undefined_region() {
+    // GNU ld only warns, and places the section in its default region.
     let text = "MEMORY{RAM:o=0,l=1K} SECTIONS{.d:{} >FLSH}";
     assert_codes(text, &["undefined-region"]);
     let (d, covered) = only(text, "undefined-region");
-    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "FLSH");
+    assert_eq!(
+        d.message,
+        "memory region `FLSH` is not defined (ld will warn and place the section in \
+         its default region)"
+    );
 }
 
 #[test]
@@ -136,12 +142,45 @@ fn region_alias_counts() {
 
 #[test]
 fn undefined_region_everywhere_a_region_is_named() {
-    assert_codes(
+    let d = diags(
         "MEMORY{RAM:o=0,l=1K}\n\
          REGION_ALIAS(\"R\", ROM)\n\
          SECTIONS{.d:{} >RAM AT>FLSH}\n\
-         x = ORIGIN(NOPE);\n",
-        &["undefined-region", "undefined-region", "undefined-region"],
+         x = ORIGIN(NOPE) + LENGTH(NOPE);\n",
+    );
+    let found: Vec<_> = d.iter().map(|d| (d.code, d.severity)).collect();
+    use Severity::*;
+    // ld rejects only the alias of an undefined region.
+    assert_eq!(
+        found,
+        [
+            ("undefined-region", Error),
+            ("undefined-region", Warning),
+            ("undefined-region", Warning),
+            ("undefined-region", Warning),
+        ],
+        "{d:#?}"
+    );
+    assert_eq!(
+        d[0].message,
+        "memory region `ROM` is not defined; ld stops with an error at a \
+         `REGION_ALIAS` of it"
+    );
+    assert!(
+        d[1].message.contains("place the load address"),
+        "{}",
+        d[1].message
+    );
+    assert!(
+        d[2].message.contains("read `ORIGIN(NOPE)` as 0"),
+        "{}",
+        d[2].message
+    );
+    assert!(
+        d[3].message
+            .contains("read `LENGTH(NOPE)` as 0xffffffffffffffff"),
+        "{}",
+        d[3].message
     );
 }
 
@@ -212,8 +251,24 @@ fn unresolved_include_elsewhere_in_the_closure_downgrades() {
     let d = diagnostics(&an, main);
     assert_eq!(codes(&d), ["undefined-region", "undefined-phdr"], "{d:#?}");
     assert!(d.iter().all(|d| d.severity == Severity::Warning), "{d:#?}");
+    assert!(d[1].message.contains("`missing.ld`"), "{}", d[1].message);
     let a = file(&an, "/fixture/a.ld");
     assert_eq!(codes(&diagnostics(&an, a)), ["include-not-found"]);
+}
+
+#[test]
+fn unresolved_include_downgrades_region_alias_and_phdr() {
+    let text = "INCLUDE memory.x
+REGION_ALIAS(\"R\", FLASH)
+SECTIONS { .t : {} :text }
+";
+    let d = diags(text);
+    assert_eq!(
+        codes(&d),
+        ["include-not-found", "undefined-region", "undefined-phdr"],
+        "{d:#?}"
+    );
+    assert!(d.iter().all(|d| d.severity == Severity::Warning), "{d:#?}");
 }
 
 #[test]
@@ -302,19 +357,57 @@ fn overlap_across_include() {
 
 #[test]
 fn duplicate_region() {
+    // GNU ld only warns, and the later ORIGIN and LENGTH win.
     let text = "MEMORY { R : o = 0, l = 1  S : o = 1, l = 1  R : o = 2, l = 1 }";
     assert_codes(text, &["duplicate-region"]);
     let (d, _) = only(text, "duplicate-region");
-    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.severity, Severity::Warning);
     assert_eq!(usize::from(d.range.start()), text.rfind("R :").unwrap());
+    assert_eq!(
+        d.message,
+        "memory region `R` is already defined (ld will warn and use this ORIGIN and \
+         LENGTH for it)"
+    );
 }
 
 #[test]
 fn duplicate_region_alias() {
-    assert_codes(
+    // GNU ld rejects an alias whose name is taken.
+    let d = diags(
         "MEMORY{A:o=0,l=1} REGION_ALIAS(\"A\", A) REGION_ALIAS(\"B\", A) REGION_ALIAS(\"B\", A)",
-        &["duplicate-region", "duplicate-region"],
     );
+    assert_eq!(codes(&d), ["duplicate-region", "duplicate-region"]);
+    assert!(d.iter().all(|d| d.severity == Severity::Error), "{d:#?}");
+    assert_eq!(
+        d[0].message,
+        "memory region `A` is already defined; ld stops with an error at this \
+         `REGION_ALIAS`"
+    );
+}
+
+#[test]
+fn region_after_alias_of_the_same_name_is_warning() {
+    // ld warns and redefines the region the alias stands for.
+    let text = "MEMORY{A:o=0,l=1}\nREGION_ALIAS(\"R\", A)\nMEMORY{R:o=0x300,l=1}\n";
+    let (d, covered) = only(text, "duplicate-region");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "R");
+}
+
+#[test]
+fn alias_after_region_in_another_file_is_warning() {
+    // Which one ld reads first is not known, and ld only rejects the
+    // alias when the region comes first.
+    let (an, _) = multi_fixture(
+        "//- /main.ld\nREGION_ALIAS(\"R\", A)\nINCLUDE mem.ld\n\
+         //- /mem.ld\nMEMORY { A : o = 0, l = 1  R : o = 2, l = 1 }\n",
+    );
+    let main = file(&an, "/fixture/main.ld");
+    assert!(diagnostics(&an, main).is_empty());
+    let mem = file(&an, "/fixture/mem.ld");
+    let d = diagnostics(&an, mem);
+    assert_eq!(codes(&d), ["duplicate-region"]);
+    assert_eq!(d[0].severity, Severity::Warning);
 }
 
 #[test]
@@ -325,7 +418,9 @@ fn duplicate_region_across_include() {
     );
     assert!(diagnostics(&an, main).is_empty());
     let more = file(&an, "/fixture/more.ld");
-    assert_eq!(codes(&diagnostics(&an, more)), ["duplicate-region"]);
+    let d = diagnostics(&an, more);
+    assert_eq!(codes(&d), ["duplicate-region"]);
+    assert_eq!(d[0].severity, Severity::Warning);
 }
 
 #[test]
@@ -529,17 +624,45 @@ fn arg_count_is_not_reported_on_syntax_errors() {
 // invalid-number
 
 #[test]
-fn invalid_number() {
-    for (text, number) in [
-        ("x = 0b101;\n", "0b101"),
-        ("x = 08;\n", "08"),
-        ("x = 0x10000000000000000;\n", "0x10000000000000000"),
-        ("MEMORY { R : o = 0, l = 12x }\n", "12x"),
+fn invalid_number_that_ld_reads() {
+    // The values GNU ld 2.42 gives these: a digit invalid in the base ends
+    // the number, a suffix letter sets the base, overflow saturates.
+    for (number, value) in [
+        ("08", "0"),
+        ("019", "1"),
+        ("0x", "0"),
+        ("12x", "0x12"),
+        ("8o", "0"),
+        ("1Ad", "1"),
+        ("2b", "0"),
+        ("0x10000000000000000", "0xffffffffffffffff"),
+        ("99999999999999999999", "0xffffffffffffffff"),
+        ("18446744073709551615K", "0xfffffffffffffc00"),
     ] {
-        assert_codes(text, &["invalid-number"]);
-        let (d, covered) = only(text, "invalid-number");
-        assert_eq!(d.severity, Severity::Error);
+        let text = format!("MEMORY {{ R : o = 0, l = {number} }}\n");
+        assert_codes(&text, &["invalid-number"]);
+        let (d, covered) = only(&text, "invalid-number");
+        assert_eq!(d.severity, Severity::Warning, "{number}");
         assert_eq!(covered, number);
+        assert_eq!(
+            d.message,
+            format!("`{number}` is not a valid number; ld reads it as {value}")
+        );
+    }
+}
+
+#[test]
+fn invalid_number_that_ld_rejects() {
+    for number in ["0b101", "1_000", "1e", "0xGG", "1KM", "1Fhk", "0x1h"] {
+        let text = format!("x = {number};\n");
+        assert_codes(&text, &["invalid-number"]);
+        let (d, covered) = only(&text, "invalid-number");
+        assert_eq!(d.severity, Severity::Error, "{number}");
+        assert_eq!(covered, number);
+        assert_eq!(
+            d.message,
+            format!("`{number}` is not a number; ld stops with a syntax error")
+        );
     }
 }
 
