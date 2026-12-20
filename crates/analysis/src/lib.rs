@@ -23,7 +23,7 @@ mod test_utils;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -61,7 +61,7 @@ pub struct FileRange {
 pub struct Analysis {
     workspace: Workspace,
     /// The model of each file whose model has been asked for since the
-    /// last change.
+    /// last change that may have changed it.
     models: Mutex<HashMap<FileId, Arc<Model>>>,
 }
 
@@ -69,16 +69,16 @@ impl Analysis {
     /// Sets the text of the file at `path`, adding it if it is new. The
     /// same path (after lexical normalization) always gets the same id.
     pub fn set_file(&mut self, path: PathBuf, text: String) -> FileId {
-        let id = self.workspace.set_file(path, text);
-        self.invalidate();
+        let (id, affected) = self.workspace.set_file(path, text);
+        self.invalidate(&affected);
         id
     }
 
     /// Forgets the text given for `file`. If another file still includes
     /// it, it is read from disk again.
     pub fn remove_file(&mut self, file: FileId) {
-        self.workspace.remove_file(file);
-        self.invalidate();
+        let affected = self.workspace.remove_file(file);
+        self.invalidate(&affected);
     }
 
     /// The loaded files, in id order.
@@ -170,10 +170,11 @@ impl Analysis {
         model
     }
 
-    fn invalidate(&mut self) {
+    /// Forgets the models of `files`.
+    fn invalidate(&mut self, files: &HashSet<FileId>) {
         self.models
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .retain(|file, _| !files.contains(file));
     }
 }

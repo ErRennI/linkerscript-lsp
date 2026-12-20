@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::test_utils::{fixture, multi_fixture, multi_fixture_with_cursor};
-use crate::{Analysis, DefKind, FileId, FragmentKind, TextRange, TextSize};
+use crate::{Analysis, DefKind, FileId, FragmentKind, Model, TextRange, TextSize};
 
 use DefKind::*;
 
@@ -465,6 +466,110 @@ fn set_file_invalidates_models() {
     assert_eq!(defs(&an, b), named(&[(Symbol, "z")]));
 }
 
+/// An edit leaves the models of files that cannot depend on it as they are.
+#[test]
+fn cache_invalidation_scoped() {
+    let (mut an, a) =
+        multi_fixture("//- /a.ld\nINCLUDE b.ld\na = 1;\n//- /b.ld\nb = 1;\n//- /c.ld\nc = 1;\n");
+    let b = file(&an, "/fixture/b.ld");
+    let c = file(&an, "/fixture/c.ld");
+    let (model_a, model_c) = (an.model(a), an.model(c));
+    an.set_file(PathBuf::from("/fixture/b.ld"), "b2 = 1;".into());
+    assert!(
+        Arc::ptr_eq(&model_c, &an.model(c)),
+        "unrelated model rebuilt"
+    );
+    assert!(!Arc::ptr_eq(&model_a, &an.model(a)), "includer model kept");
+    assert_eq!(defs(&an, a), named(&[(Symbol, "a"), (Symbol, "b2")]));
+
+    let model_a = an.model(a);
+    an.set_file(PathBuf::from("/fixture/c.ld"), "c2 = 1;".into());
+    an.remove_file(c);
+    assert!(
+        Arc::ptr_eq(&model_a, &an.model(a)),
+        "unrelated model rebuilt"
+    );
+    assert!(Arc::ptr_eq(&an.model(a), &an.model(a)), "model not cached");
+    assert_eq!(defs(&an, b), named(&[(Symbol, "a"), (Symbol, "b2")]));
+}
+
+/// An `INCLUDE` that names another file once one nearer is given drops the
+/// file it named before from the closure of the includer, though neither
+/// of them changed.
+#[test]
+fn include_retargeted_by_a_new_file() {
+    let (mut an, q) = multi_fixture(
+        "//- /q.ld\nSEARCH_DIR(lib)\nINCLUDE x.ld\nq = 1;\n//- /lib/x.ld\nfar = 1;\n",
+    );
+    let far = file(&an, "/fixture/lib/x.ld");
+    assert_eq!(defs(&an, far), named(&[(Symbol, "q"), (Symbol, "far")]));
+    let near = an.set_file(PathBuf::from("/fixture/x.ld"), "near = 1;".into());
+    assert_eq!(defs(&an, far), named(&[(Symbol, "far")]));
+    assert_eq!(defs(&an, q), named(&[(Symbol, "q"), (Symbol, "near")]));
+    an.remove_file(near);
+    assert_eq!(defs(&an, far), named(&[(Symbol, "q"), (Symbol, "far")]));
+}
+
+/// Random edits of random include graphs, in and out of blocks and with
+/// search directories: each model the analysis gives after an edit,
+/// whether it kept it from before the edit or not, is the one built anew
+/// from the include closure.
+#[test]
+fn cached_models_match_fresh_ones_after_random_edits() {
+    let words = [
+        "INCLUDE a.ld",
+        "INCLUDE b.ld",
+        "INCLUDE c.ld",
+        "INCLUDE d.ld",
+        "SEARCH_DIR(sub)",
+        "MEMORY {",
+        "SECTIONS {",
+        ".t : {",
+        "}",
+        "R : o = 0, l = 1",
+        "*(.t)",
+        "x = 1;",
+        "y = x;",
+    ];
+    let paths = [
+        "/fixture/a.ld",
+        "/fixture/b.ld",
+        "/fixture/c.ld",
+        "/fixture/sub/b.ld",
+        "/fixture/sub/d.ld",
+        "/fixture/other/a.ld",
+    ];
+    // A fixed xorshift sequence keeps the test deterministic.
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for _ in 0..200 {
+        let mut an = Analysis::default();
+        for _ in 0..12 {
+            let path = PathBuf::from(paths[next(paths.len())]);
+            match (next(6), an.file_for_path(&path)) {
+                (0, Some(file)) => an.remove_file(file),
+                _ => {
+                    let text: Vec<&str> = (0..next(7)).map(|_| words[next(words.len())]).collect();
+                    an.set_file(path, text.join("\n"));
+                }
+            }
+            for file in an.files() {
+                let mut closure = an.include_closure(file);
+                closure.sort_by_key(|f| f.0);
+                let fresh = Model::build(closure.iter().map(|&f| (f, an.parse(f))));
+                let model = an.model(file);
+                assert_eq!(model.defs, fresh.defs, "{}", an.file_path(file).display());
+                assert_eq!(model.refs, fresh.refs, "{}", an.file_path(file).display());
+            }
+        }
+    }
+}
+
 #[test]
 fn remove_file() {
     let (mut an, a) = multi_fixture("//- /a.ld\nINCLUDE b.ld\nx = 1;\n//- /b.ld\ny = 1;\n");
@@ -550,6 +655,20 @@ fn files_read_from_disk_are_dropped_when_no_longer_included() {
     an.set_file(dir.0.join("a.ld"), String::new());
     assert_eq!(an.file_for_path(&b_path), None);
     assert_eq!(an.include_closure(a), vec![a]);
+}
+
+/// Each edit looks for the files that `INCLUDE`s did not find so far, also
+/// the `INCLUDE`s of files that the edit does not touch.
+#[test]
+fn file_that_appears_on_disk_is_found_at_the_next_edit() {
+    let dir = TempDir::new("file_that_appears_on_disk");
+    let mut an = Analysis::default();
+    let a = an.set_file(dir.0.join("a.ld"), "INCLUDE b.ld\na = 1;\n".into());
+    an.set_file(dir.0.join("c.ld"), "c = 1;\n".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "a")]));
+    dir.write("b.ld", "b = 1;\n");
+    an.set_file(dir.0.join("c.ld"), "c = 2;\n".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "a"), (Symbol, "b")]));
 }
 
 #[test]

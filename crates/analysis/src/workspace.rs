@@ -35,6 +35,10 @@ pub(crate) struct Workspace {
     files: Vec<Option<File>>,
     /// For each file, the files that include it.
     includers: HashMap<FileId, Vec<FileId>>,
+    /// The files whose tree changed in the change being made: the file
+    /// set or removed, and files read from disk, dropped or parsed in
+    /// another context.
+    changed: HashSet<FileId>,
 }
 
 struct File {
@@ -210,21 +214,72 @@ fn include_context(include: &SyntaxNode, file_kind: FragmentKind) -> FragmentKin
 }
 
 impl Workspace {
-    pub(crate) fn set_file(&mut self, path: PathBuf, text: String) -> FileId {
+    /// Sets the text of the file at `path`. Returns its id, and the files
+    /// whose include closure or the trees in it may have changed (see
+    /// [`Workspace::affected`]).
+    pub(crate) fn set_file(&mut self, path: PathBuf, text: String) -> (FileId, HashSet<FileId>) {
         let id = self.intern(normalize(&path));
+        let before = self.edges();
         // Most likely the file is still included where it was.
         let kind = self.kind(id);
         let file = File::new(&self.paths[index(id)], text, false, kind);
         self.files[index(id)] = Some(file);
+        self.changed.insert(id);
         self.resolve_includes();
-        id
+        (id, self.affected(before))
     }
 
-    pub(crate) fn remove_file(&mut self, id: FileId) {
-        if let Some(slot) = self.files.get_mut(index(id)) {
-            *slot = None;
-            self.resolve_includes();
+    /// Forgets the text given for `id`. Returns the files whose include
+    /// closure or the trees in it may have changed (see
+    /// [`Workspace::affected`]).
+    pub(crate) fn remove_file(&mut self, id: FileId) -> HashSet<FileId> {
+        let before = self.edges();
+        match self.files.get_mut(index(id)) {
+            Some(slot) => *slot = None,
+            None => return HashSet::new(),
         }
+        self.changed.insert(id);
+        self.resolve_includes();
+        self.affected(before)
+    }
+
+    /// The include edges, as (includer, included file) pairs.
+    fn edges(&self) -> Vec<(FileId, FileId)> {
+        self.includers
+            .iter()
+            .flat_map(|(&target, includers)| includers.iter().map(move |&from| (from, target)))
+            .collect()
+    }
+
+    /// The files connected through `INCLUDE`s, before the change (`before`
+    /// holds the edges then) or after it, to a file whose tree changed
+    /// (`self.changed`, which this empties).
+    ///
+    /// The include closure of a file holds only files connected to it, and
+    /// only the trees of the files of the closure make its model. Unless a
+    /// tree changed, an `INCLUDE` names another file only if a file
+    /// appeared or went where it is looked up, and that file is one whose
+    /// tree changed. So the closure of a file and the trees in it stay the
+    /// same unless it is connected to such a file by the edges before or
+    /// after the change. Both count, mixed: when an `INCLUDE` names a new
+    /// file, the one it named before is connected to the new one only
+    /// through the includer, by an edge before and one after.
+    fn affected(&mut self, before: Vec<(FileId, FileId)>) -> HashSet<FileId> {
+        let mut neighbours: HashMap<FileId, Vec<FileId>> = HashMap::new();
+        for (from, to) in before.into_iter().chain(self.edges()) {
+            neighbours.entry(from).or_default().push(to);
+            neighbours.entry(to).or_default().push(from);
+        }
+        let mut affected = std::mem::take(&mut self.changed);
+        let mut stack: Vec<FileId> = affected.iter().copied().collect();
+        while let Some(f) = stack.pop() {
+            for &next in neighbours.get(&f).into_iter().flatten() {
+                if affected.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        affected
     }
 
     /// The loaded files, in id order.
@@ -369,6 +424,7 @@ impl Workspace {
             let from_disk = slot.as_ref().is_some_and(|f| f.from_disk);
             if from_disk && !reached.contains(&FileId(i as u32)) {
                 *slot = None;
+                self.changed.insert(FileId(i as u32));
             }
         }
         self.includers.clear();
@@ -456,6 +512,7 @@ impl Workspace {
             };
             if kind != file.kind {
                 file.set_kind(&self.paths[i], kind);
+                self.changed.insert(id);
                 changed = true;
             }
         }
@@ -508,6 +565,7 @@ impl Workspace {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let id = self.intern(path);
         self.files[index(id)] = Some(File::new(&self.paths[index(id)], text, true, kind));
+        self.changed.insert(id);
         Some(id)
     }
 }

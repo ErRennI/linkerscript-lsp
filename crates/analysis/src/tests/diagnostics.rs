@@ -858,6 +858,85 @@ fn half_typed_code_reports_once_and_goes_on() {
     assert_eq!(codes(&d), ["syntax"], "{d:#?}");
 }
 
+// After edits: each check below asks for the diagnostics of every file
+// before the edit, so that whatever an analysis keeps from them is there.
+
+fn all_diagnostics(an: &Analysis) -> Vec<Vec<Diagnostic>> {
+    an.files().into_iter().map(|f| diagnostics(an, f)).collect()
+}
+
+/// Sets `path` to `text` and returns the codes of the diagnostics of
+/// `of`.
+fn codes_after_edit(an: &mut Analysis, path: &str, text: &str, of: &str) -> Vec<&'static str> {
+    all_diagnostics(an);
+    an.set_file(PathBuf::from(path), text.to_string());
+    codes(&diagnostics(an, file(an, of)))
+}
+
+#[test]
+fn includer_diagnostics_follow_an_edit_of_the_included_file() {
+    let (mut an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE regions.ld\nSECTIONS { .text : {} > FLASH }\n\
+         //- /regions.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    assert_eq!(codes(&diagnostics(&an, main)), Vec::<&str>::new());
+    let renamed = "MEMORY { ROM : ORIGIN = 0, LENGTH = 1K }\n";
+    let after = codes_after_edit(&mut an, "/fixture/regions.ld", renamed, "/fixture/main.ld");
+    assert_eq!(after, ["undefined-region"]);
+    let back = "MEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\n";
+    let after = codes_after_edit(&mut an, "/fixture/regions.ld", back, "/fixture/main.ld");
+    assert_eq!(after, Vec::<&str>::new());
+}
+
+#[test]
+fn sibling_diagnostics_follow_an_edit_of_the_other_sibling() {
+    let (mut an, _) = multi_fixture(
+        "//- /main.ld\nINCLUDE regions.ld\nINCLUDE sections.ld\n\
+         //- /regions.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\n\
+         //- /sections.ld\nSECTIONS { .text : {} > FLASH }\n",
+    );
+    let renamed = "MEMORY { ROM : ORIGIN = 0, LENGTH = 1K }\n";
+    let after = codes_after_edit(
+        &mut an,
+        "/fixture/regions.ld",
+        renamed,
+        "/fixture/sections.ld",
+    );
+    assert_eq!(after, ["undefined-region"]);
+}
+
+#[test]
+fn diagnostics_follow_an_include_added_and_removed() {
+    let (mut an, _) = multi_fixture(
+        "//- /main.ld\n_offset = 4;\nSECTIONS { .text : {} > FLASH }\n\
+         //- /regions.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\n\
+         _flash_end = ORIGIN(FLASH) + LENGTH(FLASH) - _offset;\n",
+    );
+    let main = "/fixture/main.ld";
+    let regions = "/fixture/regions.ld";
+    let without = "_offset = 4;\nSECTIONS { .text : {} > FLASH }\n";
+    let with = "INCLUDE regions.ld\n_offset = 4;\nSECTIONS { .text : {} > FLASH }\n";
+
+    assert_eq!(
+        codes_after_edit(&mut an, main, with, main),
+        Vec::<&str>::new()
+    );
+    // The included file now sees the symbol of its new includer.
+    assert_eq!(
+        codes(&diagnostics(&an, file(&an, regions))),
+        Vec::<&str>::new()
+    );
+
+    assert_eq!(
+        codes_after_edit(&mut an, main, without, main),
+        ["undefined-region"]
+    );
+    assert_eq!(
+        codes(&diagnostics(&an, file(&an, regions))),
+        ["undefined-symbol"]
+    );
+}
+
 // The documentation table.
 
 #[test]
