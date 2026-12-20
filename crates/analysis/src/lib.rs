@@ -60,9 +60,18 @@ pub struct FileRange {
 #[derive(Default)]
 pub struct Analysis {
     workspace: Workspace,
-    /// The model of each file whose model has been asked for since the
-    /// last change that may have changed it.
-    models: Mutex<HashMap<FileId, Arc<Model>>>,
+    /// The models asked for since the last change that may have changed
+    /// them.
+    models: Mutex<Models>,
+}
+
+#[derive(Default)]
+struct Models {
+    /// The model of each file.
+    of_file: HashMap<FileId, Arc<Model>>,
+    /// The model of each include closure, in id order. Files with the same
+    /// closure, such as the files of an include chain, share its model.
+    of_closure: HashMap<Vec<FileId>, Arc<Model>>,
 }
 
 impl Analysis {
@@ -159,22 +168,34 @@ impl Analysis {
     /// The definitions and uses of names in the include closure of `file`.
     pub fn model(&self, file: FileId) -> Arc<Model> {
         let mut models = self.models.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(model) = models.get(&file) {
+        if let Some(model) = models.of_file.get(&file) {
             return Arc::clone(model);
         }
         // Files in id order, so that definitions keep a stable order.
         let mut closure = self.include_closure(file);
         closure.sort_by_key(|f| f.0);
-        let model = Arc::new(Model::build(closure.iter().map(|&f| (f, self.parse(f)))));
-        models.insert(file, Arc::clone(&model));
+        let model = match models.of_closure.get(&closure) {
+            Some(model) => Arc::clone(model),
+            None => {
+                let model = Arc::new(Model::build(closure.iter().map(|&f| (f, self.parse(f)))));
+                models.of_closure.insert(closure, Arc::clone(&model));
+                model
+            }
+        };
+        models.of_file.insert(file, Arc::clone(&model));
         model
     }
 
-    /// Forgets the models of `files`.
+    /// Forgets the models of `files`, and those of closures that hold one
+    /// of them.
     fn invalidate(&mut self, files: &HashSet<FileId>) {
-        self.models
+        let models = self
+            .models
             .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|file, _| !files.contains(file));
+            .unwrap_or_else(PoisonError::into_inner);
+        models.of_file.retain(|file, _| !files.contains(file));
+        models
+            .of_closure
+            .retain(|closure, _| !closure.iter().any(|file| files.contains(file)));
     }
 }

@@ -521,6 +521,27 @@ fn cache_invalidation_scoped() {
     assert_eq!(defs(&an, b), named(&[(Symbol, "a"), (Symbol, "b2")]));
 }
 
+/// Files with the same include closure have the same model, built once;
+/// scripts that include the same file have closures of their own.
+#[test]
+fn files_with_one_closure_share_its_model() {
+    let (mut an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE a.ld\nINCLUDE b.ld\n//- /a.ld\na = 1;\n//- /b.ld\nb = 1;\n\
+         //- /other.ld\nINCLUDE b.ld\n",
+    );
+    let a = file(&an, "/fixture/a.ld");
+    let other = file(&an, "/fixture/other.ld");
+    assert!(Arc::ptr_eq(&an.model(main), &an.model(a)));
+    assert!(!Arc::ptr_eq(&an.model(main), &an.model(other)));
+
+    let before = an.model(a);
+    an.set_file(PathBuf::from("/fixture/b.ld"), "b2 = 1;".into());
+    assert!(!Arc::ptr_eq(&before, &an.model(a)));
+    assert!(Arc::ptr_eq(&an.model(main), &an.model(a)));
+    assert_eq!(defs(&an, a), named(&[(Symbol, "a"), (Symbol, "b2")]));
+    assert_eq!(defs(&an, other), named(&[(Symbol, "b2")]));
+}
+
 /// An `INCLUDE` that names another file once one nearer is given drops the
 /// file it named before from the closure of the includer, though neither
 /// of them changed.
