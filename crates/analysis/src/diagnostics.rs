@@ -64,8 +64,16 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         duplicates(an, file, root_file, &mut out);
         overlaps(an, file, root_file, &mut out);
     }
-    calls(&root, parse.errors(), &mut out);
-    numbers(&root, &mut out);
+    // Calls and numbers in one walk over the nodes: walking a tree costs.
+    let mut numbers = Vec::new();
+    for node in root.descendants() {
+        match node.kind() {
+            SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut out),
+            SyntaxKind::LITERAL => number(&node, &mut numbers),
+            _ => {}
+        }
+    }
+    out.append(&mut numbers);
     finish(out)
 }
 
@@ -457,84 +465,84 @@ fn overlaps(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>
     }
 }
 
-/// Calls of functions that do not exist, and calls with a wrong number of
-/// arguments. The count is not checked where the call has a syntax error.
-/// `AT(...)` and `FLAGS(...)` of a segment are no function calls.
-fn calls(root: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
-    let calls = root
-        .descendants()
-        .filter(|n| n.parent().is_none_or(|p| p.kind() != SyntaxKind::PHDR))
-        .filter_map(CallExpr::cast);
-    for call in calls {
-        let Some(name_token) = call.syntax().first_token() else {
-            continue;
-        };
-        let name = name_token.text();
-        let doc = docs::lookup(name);
-        let Some(doc) = doc.filter(|d| d.kind == DocKind::Function) else {
-            let message = if doc.is_some() {
-                format!("`{name}` cannot be used in an expression")
-            } else {
-                match docs::lookup(&name.to_ascii_uppercase()) {
-                    Some(d) if d.kind == DocKind::Function => {
-                        format!("unknown function `{name}`; did you mean `{}`?", d.name)
-                    }
-                    _ => format!("unknown function `{name}`"),
-                }
-            };
-            out.push(Diagnostic {
-                range: name_token.text_range(),
-                severity: Severity::Error,
-                code: "unknown-function",
-                message,
-            });
-            continue;
-        };
-        let range = call.syntax().text_range();
-        if errors
-            .iter()
-            .any(|e| range.contains_inclusive(e.range.start()))
-        {
-            continue;
-        }
-        let count = call.args().count();
-        let (min, max) = (usize::from(doc.min_args), usize::from(doc.max_args));
-        if (min..=max).contains(&count) {
-            continue;
-        }
-        let expected = match (min, max) {
-            (1, 1) => "1 argument".to_string(),
-            (min, max) if min == max => format!("{min} arguments"),
-            (min, max) => format!("{min} or {max} arguments"),
-        };
-        let given = match count {
-            1 => "1 was given".to_string(),
-            n => format!("{n} were given"),
-        };
-        let args = call
-            .syntax()
-            .children()
-            .find(|n| n.kind() == SyntaxKind::ARG_LIST)
-            .map_or(range, |list| list.text_range());
-        out.push(Diagnostic {
-            range: args,
-            severity: Severity::Error,
-            code: "arg-count",
-            message: format!("`{name}` takes {expected}, but {given}"),
-        });
+/// A call, `node`, of a function that does not exist, or with a wrong
+/// number of arguments. The count is not checked where the call has a
+/// syntax error. `AT(...)` and `FLAGS(...)` of a segment are no function
+/// calls.
+fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
+    if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PHDR) {
+        return;
     }
+    let Some(call) = CallExpr::cast(node.clone()) else {
+        return;
+    };
+    let Some(name_token) = call.syntax().first_token() else {
+        return;
+    };
+    let name = name_token.text();
+    let doc = docs::lookup(name);
+    let Some(doc) = doc.filter(|d| d.kind == DocKind::Function) else {
+        let message = if doc.is_some() {
+            format!("`{name}` cannot be used in an expression")
+        } else {
+            match docs::lookup(&name.to_ascii_uppercase()) {
+                Some(d) if d.kind == DocKind::Function => {
+                    format!("unknown function `{name}`; did you mean `{}`?", d.name)
+                }
+                _ => format!("unknown function `{name}`"),
+            }
+        };
+        out.push(Diagnostic {
+            range: name_token.text_range(),
+            severity: Severity::Error,
+            code: "unknown-function",
+            message,
+        });
+        return;
+    };
+    let range = call.syntax().text_range();
+    if errors
+        .iter()
+        .any(|e| range.contains_inclusive(e.range.start()))
+    {
+        return;
+    }
+    let count = call.args().count();
+    let (min, max) = (usize::from(doc.min_args), usize::from(doc.max_args));
+    if (min..=max).contains(&count) {
+        return;
+    }
+    let expected = match (min, max) {
+        (1, 1) => "1 argument".to_string(),
+        (min, max) if min == max => format!("{min} arguments"),
+        (min, max) => format!("{min} or {max} arguments"),
+    };
+    let given = match count {
+        1 => "1 was given".to_string(),
+        n => format!("{n} were given"),
+    };
+    let args = call
+        .syntax()
+        .children()
+        .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+        .map_or(range, |list| list.text_range());
+    out.push(Diagnostic {
+        range: args,
+        severity: Severity::Error,
+        code: "arg-count",
+        message: format!("`{name}` takes {expected}, but {given}"),
+    });
 }
 
-/// Numbers in expressions that are not valid 64-bit values. GNU ld reads
-/// some of them anyway, as [`ld_number_value`] says, which is a warning;
-/// the others are a syntax error for ld. Digits in names and patterns, such
-/// as `2ndfile.o`, are no numbers.
-fn numbers(root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
-    let tokens = root
-        .descendants_with_tokens()
+/// A number of the literal `node` that is not a valid 64-bit value. GNU ld
+/// reads some of them anyway, as [`ld_number_value`] says, which is a
+/// warning; the others are a syntax error for ld. Digits in names and
+/// patterns, such as `2ndfile.o`, are no numbers.
+fn number(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let tokens = node
+        .children_with_tokens()
         .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == SyntaxKind::NUMBER)
-        .filter(|t| t.parent().is_some_and(|p| p.kind() == SyntaxKind::LITERAL));
+        .filter(|t| t.kind() == SyntaxKind::NUMBER);
     for token in tokens {
         let text = token.text();
         if parse_number(text).is_some() {

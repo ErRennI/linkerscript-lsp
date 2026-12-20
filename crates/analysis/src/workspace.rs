@@ -136,28 +136,27 @@ impl File {
             .or_insert_with(|| syntax::parse_fragment(&self.text, kind))
     }
 
-    /// Reads the `INCLUDE`s and `SEARCH_DIR`s from `parse`.
+    /// Reads the `INCLUDE`s and `SEARCH_DIR`s from `parse`, in one walk
+    /// over the tree.
     fn index(&mut self, path: &Path) {
-        let root = self.parse.syntax_node();
         let dir = parent_dir(path);
-        self.includes = root
-            .descendants()
-            .filter_map(IncludeCmd::cast)
-            .filter_map(|cmd| {
-                let name = cmd.syntax().children().find_map(Name::cast)?;
-                Some(Include {
-                    path: name.text(),
-                    range: name.syntax().text_range(),
-                    context: include_context(cmd.syntax(), self.kind),
-                    target: None,
-                })
-            })
-            .collect();
-        self.search_dirs = root
-            .descendants()
-            .flat_map(|node: SyntaxNode| command_args(&node, "SEARCH_DIR"))
-            .map(|name| normalize(&dir.join(name.text())))
-            .collect();
+        self.includes.clear();
+        self.search_dirs.clear();
+        for node in self.parse.syntax_node().descendants() {
+            if let Some(cmd) = IncludeCmd::cast(node.clone()) {
+                if let Some(name) = cmd.syntax().children().find_map(Name::cast) {
+                    self.includes.push(Include {
+                        path: name.text(),
+                        range: name.syntax().text_range(),
+                        context: include_context(cmd.syntax(), self.kind),
+                        target: None,
+                    });
+                }
+            }
+            for name in command_args(&node, "SEARCH_DIR") {
+                self.search_dirs.push(normalize(&dir.join(name.text())));
+            }
+        }
     }
 }
 
