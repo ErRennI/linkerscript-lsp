@@ -1,0 +1,15 @@
+id = "linkerscript-lsp"
+name = "Linker Script (LSP)"
+version = "0.1.0"
+schema_version = 1
+authors = ["linkerscript-lsp contributors"]
+description = "GNU ld linker script support backed by the linkerscript-lsp language server."
+repository = "https://example.invalid/linkerscript-lsp"
+
+[grammars.linkerscript]
+repository = "https://github.com/amaanq/tree-sitter-linkerscript"
+rev = "f99011a3554213b654985a4b0a65b3b032ec4621"
+
+[language_servers.linkerscript-lsp]
+name = "Linker Script Language Server"
+languages = ["Linker Script"]

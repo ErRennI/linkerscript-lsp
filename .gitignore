@@ -1,1 +1,3 @@
 /target
+/zed-extension/target
+/zed-extension/Cargo.lock
