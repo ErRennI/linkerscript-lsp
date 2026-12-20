@@ -111,6 +111,15 @@ struct Doc {
     version: i32,
 }
 
+/// The diagnostics of an open document, or the message of the panic that
+/// computing them ended in.
+#[derive(Debug)]
+struct Published {
+    uri: lsp::Uri,
+    version: i32,
+    diagnostics: Result<Vec<lsp::Diagnostic>, String>,
+}
+
 impl State {
     /// The file of the document `uri`: an open one, or one read from disk
     /// for an `INCLUDE`.
@@ -135,19 +144,30 @@ impl State {
     }
 
     /// The diagnostics of every open document, with its version.
-    fn diagnostics(
+    fn diagnostics(&self, encoding: PositionEncoding) -> Vec<Published> {
+        self.diagnostics_with(encoding, analysis::diagnostics)
+    }
+
+    /// The diagnostics of every open document as `compute` finds them,
+    /// with its version. Each document's are computed apart, so that a
+    /// panic for one of them is the error of that document only.
+    fn diagnostics_with(
         &self,
         encoding: PositionEncoding,
-    ) -> Vec<(lsp::Uri, Vec<lsp::Diagnostic>, i32)> {
+        compute: impl Fn(&Analysis, FileId) -> Vec<analysis::Diagnostic>,
+    ) -> Vec<Published> {
         self.docs
             .iter()
-            .map(|(uri, doc)| {
-                let index = LineIndex::new(self.analysis.file_text(doc.file), encoding);
-                let diagnostics = analysis::diagnostics(&self.analysis, doc.file)
-                    .into_iter()
-                    .map(|d| convert::diagnostic(&index, d))
-                    .collect();
-                (uri.clone(), diagnostics, doc.version)
+            .map(|(uri, doc)| Published {
+                uri: uri.clone(),
+                version: doc.version,
+                diagnostics: catch(|| {
+                    let index = LineIndex::new(self.analysis.file_text(doc.file), encoding);
+                    compute(&self.analysis, doc.file)
+                        .into_iter()
+                        .map(|d| convert::diagnostic(&index, d))
+                        .collect()
+                }),
             })
             .collect()
     }
@@ -214,23 +234,37 @@ impl FileQuery<'_> {
             .filter_map(|range| locator.location(range))
             .collect()
     }
+}
 
-    /// The range from the start of the name typed before `offset`, an
-    /// identifier or a quoted name, to `offset`; empty without one. It
-    /// does not reach back over a line break.
-    fn word_before(&self, offset: TextSize) -> TextRange {
-        let root = self.an.parse(self.file).syntax_node();
-        let start = root
-            .token_at_offset(offset)
-            .left_biased()
-            .filter(|t| matches!(t.kind(), SyntaxKind::IDENT | SyntaxKind::STRING))
-            .map_or(offset, |t| t.text_range().start());
-        let line_start = self.index.text()[..usize::from(offset)]
-            .rfind(['\n', '\r'])
-            .map_or(0, |i| i + 1);
-        let line_start = TextSize::try_from(line_start).unwrap_or(offset);
-        TextRange::new(start.max(line_start).min(offset), offset)
-    }
+/// The range a quoted name completed at `offset` replaces: all of the
+/// identifier or quoted name that holds the character before `offset`, so
+/// that no part of it or of its quotes is left over, within the line of
+/// `offset` (as LSP asks of a completion edit); empty at `offset` without
+/// one.
+fn word_range(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
+    let root = an.parse(file).syntax_node();
+    let Some(word) = root
+        .token_at_offset(offset)
+        .left_biased()
+        .filter(|t| matches!(t.kind(), SyntaxKind::IDENT | SyntaxKind::STRING))
+        .map(|t| t.text_range())
+        .filter(|range| range.start() < offset)
+    else {
+        return TextRange::empty(offset);
+    };
+    let text = an.file_text(file);
+    let at = usize::from(offset);
+    let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
+    // Offsets of the text fit in `u32`, as those of the token do.
+    let (line_start, line_end) = (
+        TextSize::from(line_start as u32),
+        TextSize::from(line_end as u32),
+    );
+    TextRange::new(
+        word.start().max(line_start),
+        word.end().min(line_end).max(offset),
+    )
 }
 
 /// Turns ranges in any file into LSP locations, with one line index for
@@ -344,29 +378,36 @@ impl Backend {
 
     /// Changes the state with `f`, then publishes the diagnostics of every
     /// open document, as a change of one file can change those of the
-    /// files that include it or that it includes. `f` returns documents
-    /// whose diagnostics are to be cleared. A panic in `f` is logged.
-    async fn update(&self, method: &str, f: impl FnOnce(&mut State) -> Vec<lsp::Uri>) {
+    /// files that include it or that it includes, and clears those of the
+    /// document `cleared`. A panic in `f`, or in the diagnostics of one
+    /// document, is logged; the diagnostics of the other documents are
+    /// still published.
+    async fn update(&self, method: &str, cleared: Option<lsp::Uri>, f: impl FnOnce(&mut State)) {
         let mut state = self.state.write().await;
         let encoding = self.config().encoding;
-        let result = catch(|| {
-            let cleared = f(&mut state);
-            (cleared, state.diagnostics(encoding))
-        });
+        let changed = catch(|| f(&mut state));
+        let published = state.diagnostics(encoding);
         // Published before a later change can publish newer diagnostics.
         let state = state.downgrade();
-        match result {
-            Ok((cleared, published)) => {
-                for uri in cleared {
-                    self.client.publish_diagnostics(uri, Vec::new(), None).await;
-                }
-                for (uri, diagnostics, version) in published {
+        if let Err(message) = changed {
+            self.log_panic(method, &message).await;
+        }
+        if let Some(uri) = cleared {
+            self.client.publish_diagnostics(uri, Vec::new(), None).await;
+        }
+        for published in published {
+            match published.diagnostics {
+                Ok(diagnostics) => {
                     self.client
-                        .publish_diagnostics(uri, diagnostics, Some(version))
-                        .await;
+                        .publish_diagnostics(published.uri, diagnostics, Some(published.version))
+                        .await
+                }
+                Err(message) => {
+                    let uri = published.uri.as_str();
+                    let message = format!("diagnostics of `{uri}`: {message}");
+                    self.log_panic(method, &message).await;
                 }
             }
-            Err(message) => self.log_panic(method, &message).await,
         }
         drop(state);
     }
@@ -477,11 +518,10 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: lsp::DidOpenTextDocumentParams) {
         let doc = params.text_document;
-        self.update("textDocument/didOpen", |state| {
+        self.update("textDocument/didOpen", None, |state| {
             let file = state.analysis.set_file(uri_to_path(&doc.uri), doc.text);
             let version = doc.version;
             state.docs.insert(doc.uri, Doc { file, version });
-            Vec::new()
         })
         .await;
     }
@@ -493,38 +533,35 @@ impl LanguageServer for Backend {
         let Some(change) = params.content_changes.into_iter().last() else {
             return;
         };
-        self.update("textDocument/didChange", |state| {
+        self.update("textDocument/didChange", None, |state| {
             if let Some(doc) = state.docs.get_mut(&uri) {
                 doc.version = version;
                 state.analysis.set_file(uri_to_path(&uri), change.text);
             }
-            Vec::new()
         })
         .await;
     }
 
     async fn did_save(&self, _: lsp::DidSaveTextDocumentParams) {
-        self.update("textDocument/didSave", |_| Vec::new()).await;
+        self.update("textDocument/didSave", None, |_| {}).await;
     }
 
     async fn did_close(&self, params: lsp::DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
-        self.update("textDocument/didClose", |state| {
+        self.update("textDocument/didClose", Some(uri.clone()), |state| {
             if let Some(doc) = state.docs.remove(&uri) {
                 if !state.is_open(doc.file) {
                     // Read from disk again if another file includes it.
                     state.analysis.remove_file(doc.file);
                 }
             }
-            vec![uri]
         })
         .await;
     }
 
     async fn did_change_watched_files(&self, params: lsp::DidChangeWatchedFilesParams) {
-        self.update("workspace/didChangeWatchedFiles", |state| {
-            state.reload(params.changes);
-            Vec::new()
+        self.update("workspace/didChangeWatchedFiles", None, |state| {
+            state.reload(params.changes)
         })
         .await;
     }
@@ -536,7 +573,7 @@ impl LanguageServer for Backend {
         let at = params.text_document_position;
         self.query_file("textDocument/completion", &at.text_document.uri, |q| {
             let offset = q.offset(at.position);
-            let word = q.index.range(q.word_before(offset));
+            let word = q.index.range(word_range(q.an, q.file, offset));
             let items = analysis::completions(q.an, q.file, offset)
                 .into_iter()
                 .map(|item| convert::completion_item(item, word, q.config.snippets))
@@ -757,7 +794,79 @@ impl LanguageServer for Backend {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    /// The text of the word range at `$0` in `text`.
+    fn word_at(text: &str) -> String {
+        let offset = TextSize::try_from(text.find("$0").unwrap()).unwrap();
+        let text = text.replace("$0", "");
+        let mut an = Analysis::default();
+        let file = an.set_file(PathBuf::from("/project/main.ld"), text.clone());
+        let range = word_range(&an, file, offset);
+        assert!(
+            range.contains_inclusive(offset),
+            "{range:?} misses {offset:?}"
+        );
+        text[range].to_string()
+    }
+
+    #[test]
+    fn word_range_is_the_whole_name_at_the_cursor() {
+        assert_eq!(word_at("SECTIONS { .data : { } >CC$0X }"), "CCX");
+        assert_eq!(word_at("SECTIONS { .data : { } >CC$0 }"), "CC");
+        assert_eq!(word_at("SECTIONS { .data : { } >CC$0) }"), "CC");
+        assert_eq!(
+            word_at("SECTIONS { .data : { } >\"CC RAM\"$0 }"),
+            "\"CC RAM\""
+        );
+        assert_eq!(word_at("SECTIONS { .data : { } > $0 }"), "");
+        assert_eq!(word_at("$0"), "");
+        // The cursor before a name is not in it.
+        assert_eq!(word_at("$0CC"), "");
+    }
+
+    #[test]
+    fn word_range_stays_on_the_line_of_the_cursor() {
+        assert_eq!(word_at("x = \"ab\ncd\"$0;"), "cd\"");
+        assert_eq!(word_at("x = \"ab\r\ncd\"$0;"), "cd\"");
+        assert_eq!(word_at("x = \"a$0b\ncd\";"), "\"ab");
+        assert_eq!(word_at("x = \"a$0b\r\ncd\";"), "\"ab");
+    }
+
+    #[test]
+    fn a_panic_in_the_diagnostics_of_one_document_spares_the_others() {
+        let mut state = State::default();
+        for name in ["a.ld", "b.ld"] {
+            let uri: lsp::Uri = format!("file:///project/{name}").parse().unwrap();
+            let text = "SECTIONS { .text : { } > FLSH }\n".to_string();
+            let file = state.analysis.set_file(uri_to_path(&uri), text);
+            state.docs.insert(uri, Doc { file, version: 3 });
+        }
+        let broken = state
+            .analysis
+            .file_for_path(Path::new("/project/a.ld"))
+            .unwrap();
+        let mut published = state.diagnostics_with(PositionEncoding::Utf16, |an, file| {
+            assert_ne!(file, broken, "injected panic");
+            analysis::diagnostics(an, file)
+        });
+        published.sort_by(|a, b| a.uri.cmp(&b.uri));
+        let [a, b] = &published[..] else {
+            panic!("two documents expected: {published:?}");
+        };
+        assert_eq!(a.uri.as_str(), "file:///project/a.ld");
+        let message = a.diagnostics.as_ref().unwrap_err();
+        assert!(message.contains("injected panic"), "{message}");
+        assert_eq!(b.uri.as_str(), "file:///project/b.ld");
+        assert_eq!(b.version, 3);
+        let diagnostics = b.diagnostics.as_ref().expect("b is not broken");
+        assert_eq!(
+            diagnostics[0].code,
+            Some(lsp::NumberOrString::String("undefined-region".to_string()))
+        );
+    }
 
     #[test]
     fn panics_are_caught_with_their_message() {

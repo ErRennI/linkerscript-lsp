@@ -51,8 +51,8 @@ pub fn completion_kind(kind: CompletionKind) -> lsp::CompletionItemKind {
     }
 }
 
-/// `item` as an LSP completion item. `word` is the range of the name typed
-/// at the cursor (empty at the cursor if none is), which a quoted name
+/// `item` as an LSP completion item. `word` is the range of the name at
+/// the cursor (empty at the cursor if there is none), which a quoted name
 /// replaces, so that a quote typed already is not doubled; `snippets` is
 /// whether the client supports snippets. Without snippets, an item with a
 /// snippet inserts its label.

@@ -156,6 +156,16 @@ impl Client {
         }
     }
 
+    /// The errors the server logged, among the notifications received so
+    /// far.
+    fn logged_errors(&self) -> Vec<Value> {
+        self.pending
+            .iter()
+            .filter(|m| m["method"] == "window/logMessage" && m["params"]["type"] == 1)
+            .cloned()
+            .collect()
+    }
+
     /// The diagnostics of the next `publishDiagnostics` for `uri`.
     fn diagnostics(&mut self, uri: &str) -> Vec<Value> {
         let params = self.notification("textDocument/publishDiagnostics", |p| p["uri"] == uri);
@@ -359,6 +369,8 @@ fn initialize_and_diagnostics() {
         .find(|d| d["code"] == "undefined-region")
         .unwrap_or_else(|| panic!("no undefined-region in {diagnostics:?}"));
     assert_eq!(undefined["source"], "linkerscript");
+    // A warning (ruling R18): GNU ld warns and links.
+    assert_eq!(undefined["severity"], 2);
     assert_eq!(
         undefined["range"],
         json!({ "start": position(7, 26), "end": position(7, 30) })
@@ -497,6 +509,21 @@ fn completion_roundtrip() {
     );
     assert_eq!(quoted["filterText"], "\"CC RAM\"");
     assert_eq!(quoted["kind"], 9, "a region is a module");
+
+    // With the cursor inside a name, the whole name is replaced.
+    client.change(URI, 3, &REGIONS.replace("} >\n", "} >CCX\n"));
+    let completion = client.request("textDocument/completion", at(URI, 7, 28));
+    let items = completion.get("items").unwrap_or(&completion);
+    let quoted = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "CC RAM")
+        .unwrap_or_else(|| panic!("no `CC RAM` in {completion}"));
+    assert_eq!(
+        quoted["textEdit"]["range"],
+        json!({ "start": position(7, 26), "end": position(7, 29) })
+    );
 }
 
 #[test]
@@ -675,28 +702,39 @@ fn stale_positions_do_not_crash() {
     let (mut client, _) = Client::start(json!({}));
     client.open(URI, FEATURES);
     for (line, character) in [(1000, 1000), (0, 1000), (12, 7), (2, u32::MAX)] {
-        for method in [
-            "textDocument/hover",
-            "textDocument/completion",
-            "textDocument/signatureHelp",
-            "textDocument/definition",
-            "textDocument/references",
-            "textDocument/prepareRename",
+        let mut completion = at(URI, line, character);
+        completion["context"] = json!({ "triggerKind": 1 });
+        let mut references = at(URI, line, character);
+        references["context"] = json!({ "includeDeclaration": true });
+        let inlay_hints = json!({
+            "textDocument": { "uri": URI },
+            "range": { "start": position(line, character), "end": position(line + 5, 0) }
+        });
+        for (method, params) in [
+            ("textDocument/hover", at(URI, line, character)),
+            ("textDocument/completion", completion),
+            ("textDocument/signatureHelp", at(URI, line, character)),
+            ("textDocument/definition", at(URI, line, character)),
+            ("textDocument/references", references),
+            ("textDocument/prepareRename", at(URI, line, character)),
+            ("textDocument/inlayHint", inlay_hints),
         ] {
-            let mut params = at(URI, line, character);
-            params["context"] = json!({ "includeDeclaration": true });
-            client.response(method, params);
+            let response = client.response(method, params);
+            assert!(
+                response.get("error").is_none(),
+                "{method} at {line}:{character}: {response}"
+            );
         }
+        // Nothing to rename there: refused as a failed request at most.
         let mut params = at(URI, line, character);
         params["newName"] = json!("X");
-        client.response("textDocument/rename", params);
-        client.response(
-            "textDocument/inlayHint",
-            json!({
-                "textDocument": { "uri": URI },
-                "range": { "start": position(line, character), "end": position(line + 5, 0) }
-            }),
-        );
+        let response = client.response("textDocument/rename", params);
+        if let Some(error) = response.get("error") {
+            assert_eq!(
+                error["code"], -32803,
+                "rename at {line}:{character}: {response}"
+            );
+        }
     }
     // A document the client never opened.
     let unknown = client.request("textDocument/hover", at("file:///project/missing.ld", 0, 0));
@@ -716,6 +754,8 @@ fn stale_positions_do_not_crash() {
         .unwrap()
         .contains("KEEP"));
     assert!(client.child.try_wait().unwrap().is_none());
+    // No request ended in an internal error.
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
 }
 
 #[test]
