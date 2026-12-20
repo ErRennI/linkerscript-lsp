@@ -1,0 +1,162 @@
+//! Hover.
+
+use crate::hover;
+use crate::test_utils::{fixture, multi_fixture_with_cursor};
+
+/// The hover at `$0` in `text`.
+fn at(text: &str) -> Option<(String, String)> {
+    let (an, file, offset) = fixture(text);
+    let result = hover(&an, file, offset)?;
+    let shown = an.file_text(file)[result.range].to_string();
+    Some((shown, result.markdown))
+}
+
+#[track_caller]
+fn md(text: &str) -> String {
+    at(text).unwrap_or_else(|| panic!("{text:?}: no hover")).1
+}
+
+const MEM: &str = "MEMORY { RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K }\n";
+
+#[test]
+fn hover_function_doc() {
+    let (shown, md) = at("x = AL$0IGN(4);").unwrap();
+    assert_eq!(shown, "ALIGN");
+    assert!(
+        md.starts_with("```ld\nALIGN(align)\nALIGN(exp, align)\n```"),
+        "{md}"
+    );
+    assert!(md.contains(crate::docs::lookup("ALIGN").unwrap().doc));
+}
+
+#[test]
+fn hover_command_and_section_keyword() {
+    assert!(md("ENT$0RY(main)").contains("ENTRY("));
+    assert!(md("SECTIONS { .text : { KE$0EP(*(.isr)) } }").contains("KEEP("));
+}
+
+#[test]
+fn hover_region_shows_end() {
+    let md = md(&format!("{MEM}SECTIONS {{ .text : {{ }} > R$0AM }}"));
+    assert!(
+        md.contains("origin 0x20000000 · length 128 KiB · end 0x20020000"),
+        "{md}"
+    );
+    assert!(md.contains("(rwx)"), "{md}");
+}
+
+#[test]
+fn hover_region_lengths_use_exact_units() {
+    let md1 = md("MEMORY { R$0 : ORIGIN = 0, LENGTH = 2M }");
+    assert!(md1.contains("length 2 MiB"), "{md1}");
+    let md2 = md("MEMORY { R$0 : ORIGIN = 0, LENGTH = 1500 }");
+    assert!(md2.contains("length 1500 bytes"), "{md2}");
+    let md3 = md("MEMORY { R$0 : ORIGIN = 0, LENGTH = 0 }");
+    assert!(md3.contains("length 0 bytes"), "{md3}");
+}
+
+#[test]
+fn hover_region_alias() {
+    let md = md(&format!("{MEM}REGION_ALIAS(\"FL$0ASH\", RAM)"));
+    assert!(md.contains("alias of RAM"), "{md}");
+    assert!(md.contains("origin 0x20000000"), "{md}");
+}
+
+#[test]
+fn hover_symbol_value() {
+    let md = md(&format!(
+        "{MEM}_estack = ORIGIN(RAM) + LENGTH(RAM);\nx = _est$0ack;"
+    ));
+    assert!(md.contains("= 0x20020000"), "{md}");
+    assert!(md.contains("_estack = ORIGIN(RAM) + LENGTH(RAM);"), "{md}");
+}
+
+#[test]
+fn hover_symbol_definition_site() {
+    let md = md(&format!("{MEM}_est$0ack = ORIGIN(RAM) + LENGTH(RAM);"));
+    assert!(md.contains("= 0x20020000"), "{md}");
+}
+
+#[test]
+fn hover_provide_default() {
+    let md = md("PROVIDE(_stack = 0x1000);\nx = _st$0ack;");
+    assert!(
+        md.contains("PROVIDE default (an object file may override it)"),
+        "{md}"
+    );
+    assert!(md.contains("0x1000"), "{md}");
+}
+
+#[test]
+fn hover_symbol_without_value() {
+    let md = md("x = . + 4;\ny = x$0;");
+    assert!(!md.contains("= 0x"), "{md}");
+    assert!(md.contains("x = . + 4;"), "{md}");
+}
+
+#[test]
+fn hover_known_runtime_symbol() {
+    let md = md("EXTERN(x);\nPROVIDE(a = Defaul$0tHandler);");
+    assert!(
+        md.contains("defined in Rust code by `cortex-m-rt, riscv-rt`"),
+        "{md}"
+    );
+}
+
+#[test]
+fn hover_known_symbol_also_defined_in_script() {
+    let md = md("DefaultHandler = 0x10;\nx = Defaul$0tHandler;");
+    let def = md.find("DefaultHandler = 0x10;").expect("definition first");
+    let used = md.find("also uses it").expect("runtime note");
+    assert!(def < used, "{md}");
+    assert!(md.contains("cortex-m-rt"), "{md}");
+}
+
+#[test]
+fn hover_section() {
+    let md = md(&format!(
+        "{MEM}SECTIONS {{ .te$0xt : {{ *(.text) }} > RAM AT> RAM }}"
+    ));
+    assert!(md.contains(".text"), "{md}");
+    assert!(md.contains(">RAM"), "{md}");
+    assert!(md.contains("AT>RAM") || md.contains("AT> RAM"), "{md}");
+    assert!(!md.contains("*(.text)"), "{md}");
+}
+
+#[test]
+fn hover_expression_value() {
+    let (shown, md) = at("x = 0x$01000 + 4;").unwrap();
+    assert_eq!(shown, "0x1000");
+    assert!(md.contains("= 0x1000"), "{md}");
+    let (shown, md) = at("x = 0x1000 $0+ 4;").unwrap();
+    assert_eq!(shown, "+");
+    assert!(md.contains("= 0x1004"), "{md}");
+    assert_eq!(at("x = . $0+ 4;"), None);
+}
+
+#[test]
+fn hover_phdr() {
+    let md = md("PHDRS { te$0xt PT_LOAD FLAGS(5); }");
+    assert!(md.contains("text PT_LOAD"), "{md}");
+}
+
+#[test]
+fn hover_include_path() {
+    let (an, file, offset) = multi_fixture_with_cursor(
+        "//- /main.ld\nINCLUDE \"in$0c.ld\"\nINCLUDE missing.ld\n//- /inc.ld\nx = 1;\n",
+    );
+    let r = hover(&an, file, offset).unwrap();
+    assert!(r.markdown.contains("/fixture/inc.ld"), "{}", r.markdown);
+
+    let md = md("INCLUDE miss$0ing.ld");
+    assert!(md.contains("not found"), "{md}");
+}
+
+#[test]
+fn hover_unknown_none() {
+    assert_eq!(at("x = fo$0o;"), None);
+    assert_eq!(at("x = 1;$0 \n"), None);
+    assert_eq!(at("/* AL$0IGN */ x = 1;"), None);
+    assert_eq!(at("x = 1;  $0  y = 2;"), None);
+    assert_eq!(at("x = 1; $0"), None);
+}
