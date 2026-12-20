@@ -109,6 +109,12 @@ impl Analysis {
         self.workspace.unresolved_includes(file)
     }
 
+    /// The `INCLUDE`s of `file` that name a file found, in document order:
+    /// where the path of each starts, and the file it names.
+    pub(crate) fn resolved_includes(&self, file: FileId) -> Vec<(TextSize, FileId)> {
+        self.workspace.resolved_includes(file)
+    }
+
     /// The files whose `INCLUDE`s name `file`.
     pub(crate) fn includers(&self, file: FileId) -> &[FileId] {
         self.workspace.includers(file)

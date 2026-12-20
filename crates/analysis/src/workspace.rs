@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use syntax::ast::{AstNode, IncludeCmd, Name};
-use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange};
+use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::model::command_args;
 use crate::FileId;
@@ -259,6 +259,16 @@ impl Workspace {
             .includes
             .iter()
             .find_map(|i| i.target.filter(|&t| self.kind(t) != i.context))
+    }
+
+    /// The `INCLUDE`s of `id` that name a file found, in document order:
+    /// where the path of each starts, and the file.
+    pub(crate) fn resolved_includes(&self, id: FileId) -> Vec<(TextSize, FileId)> {
+        self.file(id)
+            .into_iter()
+            .flat_map(|f| &f.includes)
+            .filter_map(|i| Some((i.range.start(), i.target?)))
+            .collect()
     }
 
     /// The `INCLUDE`s of `id` that name no file found: the range and text

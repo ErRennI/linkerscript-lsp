@@ -394,15 +394,97 @@ fn region_after_alias_of_the_same_name_is_warning() {
     assert_eq!(covered, "R");
 }
 
+/// The diagnostics of each file of `fixture`, by path, for comparing
+/// analyses of the same files opened in different orders.
+fn diagnostics_by_path(fixture: &str) -> Vec<(String, Vec<Diagnostic>)> {
+    let (an, _) = multi_fixture(fixture);
+    let mut paths: Vec<String> = fixture
+        .lines()
+        .filter_map(|l| l.strip_prefix("//- "))
+        .map(|p| format!("/fixture{}", p.trim()))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| {
+            let d = diagnostics(&an, file(&an, &p));
+            (p, d)
+        })
+        .collect()
+}
+
+/// `files` (`//- /path` sections) as one fixture, in the given order.
+fn fixture_of(files: &[&str]) -> String {
+    files.concat()
+}
+
+// GNU ld reads an `INCLUDE`d file where the `INCLUDE` is, so that is where
+// its definitions come in the order of definitions.
+
+const READ_ORDER_REGIONS: [&str; 2] = [
+    "//- /main.ld\nINCLUDE more.ld\nMEMORY { RAM : ORIGIN = 0x1000, LENGTH = 1M }\n\
+     SECTIONS { .text : { *(.text) } > RAM }\n",
+    "//- /more.ld\nMEMORY { RAM : ORIGIN = 0x2000, LENGTH = 1M }\n",
+];
+
 #[test]
-fn alias_after_region_in_another_file_is_warning() {
-    // Which one ld reads first is not known, and ld only rejects the
-    // alias when the region comes first.
-    let (an, _) = multi_fixture(
-        "//- /main.ld\nREGION_ALIAS(\"R\", A)\nINCLUDE mem.ld\n\
-         //- /mem.ld\nMEMORY { A : o = 0, l = 1  R : o = 2, l = 1 }\n",
+fn duplicate_region_across_include() {
+    // ld 2.42: `main.ld:2: warning: redeclaration of memory region `RAM'`,
+    // and `.text` is at 0x1000.
+    let text = READ_ORDER_REGIONS[0]
+        .strip_prefix("//- /main.ld\n")
+        .unwrap();
+    let (an, main) = multi_fixture(&fixture_of(&READ_ORDER_REGIONS));
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["duplicate-region"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert_eq!(usize::from(d[0].range.start()), text.find("RAM :").unwrap());
+    assert!(d[0].message.contains("use this ORIGIN"), "{}", d[0].message);
+    let more = file(&an, "/fixture/more.ld");
+    assert!(diagnostics(&an, more).is_empty());
+}
+
+#[test]
+fn duplicate_region_from_memory_fragment() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { INCLUDE more.ld }\nMEMORY { RAM : o = 0x1000, l = 1M }\n\
+         //- /more.ld\nRAM : o = 0x2000, l = 1M\n",
     );
-    let main = file(&an, "/fixture/main.ld");
+    assert_eq!(codes(&diagnostics(&an, main)), ["duplicate-region"]);
+    let more = file(&an, "/fixture/more.ld");
+    assert!(diagnostics(&an, more).is_empty());
+}
+
+const READ_ORDER_ALIAS: [&str; 2] = [
+    "//- /main.ld\nINCLUDE mem.ld\nREGION_ALIAS(\"RAM\", FLASH)\n",
+    "//- /mem.ld\nMEMORY { FLASH : o = 0x100000, l = 1M  RAM : o = 0x1000, l = 0x1000 }\n",
+];
+
+#[test]
+fn alias_after_included_region_is_error() {
+    // ld 2.42: `main.ld:2: error: redefinition of memory region alias `RAM'`.
+    let (an, main) = multi_fixture(&fixture_of(&READ_ORDER_ALIAS));
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["duplicate-region"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Error);
+    assert_eq!(
+        d[0].message,
+        "memory region `RAM` is already defined; ld stops with an error at this \
+         `REGION_ALIAS`"
+    );
+    let mem = file(&an, "/fixture/mem.ld");
+    assert!(diagnostics(&an, mem).is_empty());
+}
+
+#[test]
+fn region_after_alias_across_include_is_warning() {
+    // ld 2.42: `mem.ld:1: warning: redeclaration of memory region `R'`, and
+    // the region `A` that `R` stands for moves to 0x3000.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { A : o = 0x1000, l = 0x1000 }\nREGION_ALIAS(\"R\", A)\n\
+         INCLUDE mem.ld\n\
+         //- /mem.ld\nMEMORY { R : o = 0x3000, l = 0x1000 }\n",
+    );
     assert!(diagnostics(&an, main).is_empty());
     let mem = file(&an, "/fixture/mem.ld");
     let d = diagnostics(&an, mem);
@@ -411,16 +493,51 @@ fn alias_after_region_in_another_file_is_warning() {
 }
 
 #[test]
-fn duplicate_region_across_include() {
+fn duplicate_section_across_include() {
     let (an, main) = multi_fixture(
-        "//- /main.ld\nMEMORY { R : o = 0, l = 1 }\nINCLUDE more.ld\n\
-         //- /more.ld\nMEMORY { R : o = 2, l = 1 }\n",
+        "//- /main.ld\nSECTIONS { INCLUDE sec.ld .text : { *(.data) } }\n\
+         //- /sec.ld\n.text : { *(.text) }\n",
+    );
+    assert_eq!(codes(&diagnostics(&an, main)), ["duplicate-section"]);
+    let sec = file(&an, "/fixture/sec.ld");
+    assert!(diagnostics(&an, sec).is_empty());
+}
+
+#[test]
+fn duplicates_do_not_depend_on_the_order_files_are_opened() {
+    for files in [READ_ORDER_REGIONS, READ_ORDER_ALIAS] {
+        let forward = diagnostics_by_path(&fixture_of(&files));
+        let backward = diagnostics_by_path(&fixture_of(&[files[1], files[0]]));
+        assert_eq!(forward, backward);
+        assert!(forward.iter().any(|(_, d)| !d.is_empty()), "{forward:#?}");
+    }
+}
+
+/// GNU ld reads such a file twice and warns about the regions it declares
+/// again; here a file counts where it is first read, so that a file
+/// included from many places costs one walk (a known gap, only ever a
+/// missed warning).
+#[test]
+fn file_included_twice_counts_once() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE mem.ld\nINCLUDE mem.ld\n\
+         //- /mem.ld\nMEMORY { RAM : o = 0, l = 1 }\n",
     );
     assert!(diagnostics(&an, main).is_empty());
-    let more = file(&an, "/fixture/more.ld");
-    let d = diagnostics(&an, more);
-    assert_eq!(codes(&d), ["duplicate-region"]);
-    assert_eq!(d[0].severity, Severity::Warning);
+    let mem = file(&an, "/fixture/mem.ld");
+    assert!(diagnostics(&an, mem).is_empty());
+}
+
+#[test]
+fn duplicates_in_an_include_cycle_terminate() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nMEMORY { R : o = 0, l = 1 }\nINCLUDE b.ld\n\
+         //- /b.ld\nINCLUDE a.ld\nMEMORY { R : o = 2, l = 1 }\n",
+    );
+    let b = file(&an, "/fixture/b.ld");
+    // Read from `a.ld`, the region of `b.ld` comes second.
+    assert_eq!(codes(&diagnostics(&an, b)), ["duplicate-region"]);
+    assert!(diagnostics(&an, a).is_empty());
 }
 
 #[test]

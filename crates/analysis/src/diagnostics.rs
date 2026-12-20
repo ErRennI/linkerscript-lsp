@@ -16,7 +16,7 @@ use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
-use crate::{eval, parse_number, Analysis, Def, DefKind, FileId, FragmentKind, Ref};
+use crate::{eval, parse_number, Analysis, Def, DefKind, FileId, FragmentKind, Model, Ref};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Severity {
@@ -293,27 +293,25 @@ fn roots(an: &Analysis, file: FileId) -> Vec<FileId> {
 }
 
 /// Regions and output sections in `file` that are defined again within the
-/// script `root`, after an earlier definition. `/DISCARD/` and sections
-/// with a constraint such as `ONLY_IF_RO`, which may well have the name of
-/// another, are left out.
+/// script `root`, after an earlier definition in the order GNU ld reads
+/// them (see [`read_order`]). `/DISCARD/` and sections with a constraint
+/// such as `ONLY_IF_RO`, which may well have the name of another, are left
+/// out.
 ///
 /// GNU ld only warns about a region declared again, and the later `ORIGIN`
-/// and `LENGTH` win; it rejects a `REGION_ALIAS` whose name is taken by an
-/// alias or by a region read before it. Which of two files ld reads first
-/// is not known here, so an alias after a region of another file is only a
-/// warning.
+/// and `LENGTH` win; it rejects a `REGION_ALIAS` whose name it has read
+/// before, as an alias or a region.
 fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>) {
     let model = an.model(root);
-    let mut regions: HashMap<&str, Vec<&Def>> = HashMap::new();
+    let mut regions = HashSet::new();
     let mut sections = HashSet::new();
-    for def in &model.defs {
+    for def in read_order(an, root, &model) {
         match def.kind {
             DefKind::Region => {
-                let earlier = regions.entry(def.name.as_str()).or_default();
-                if !earlier.is_empty() && def.file == file {
-                    out.push(duplicate_region(an, def, earlier));
+                let first = regions.insert(def.name.as_str());
+                if !first && def.file == file {
+                    out.push(duplicate_region(an, def));
                 }
-                earlier.push(def);
             }
             DefKind::Section if def.name != "/DISCARD/" && !has_constraint(an, def) => {
                 let first = sections.insert(def.name.as_str());
@@ -331,20 +329,11 @@ fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnosti
     }
 }
 
-/// The diagnostic of the region or alias `def`, whose name the `earlier`
-/// definitions already took; see [`duplicates`].
-fn duplicate_region(an: &Analysis, def: &Def, earlier: &[&Def]) -> Diagnostic {
-    let is_alias = |d: &Def| defining_node(an, d, SyntaxKind::REGION_ALIAS_CMD).is_some();
+/// The diagnostic of the region or alias `def`, whose name GNU ld has read
+/// before; see [`duplicates`].
+fn duplicate_region(an: &Analysis, def: &Def) -> Diagnostic {
     let name = &def.name;
-    let (severity, message) = if !is_alias(def) {
-        (
-            Severity::Warning,
-            format!(
-                "memory region `{name}` is already defined (ld will warn and use this \
-                 ORIGIN and LENGTH for it)"
-            ),
-        )
-    } else if earlier.iter().any(|e| is_alias(e) || e.file == def.file) {
+    let (severity, message) = if defining_node(an, def, SyntaxKind::REGION_ALIAS_CMD).is_some() {
         (
             Severity::Error,
             format!(
@@ -356,8 +345,8 @@ fn duplicate_region(an: &Analysis, def: &Def, earlier: &[&Def]) -> Diagnostic {
         (
             Severity::Warning,
             format!(
-                "memory region `{name}` is already defined; ld stops with an error at \
-                 this `REGION_ALIAS` if it reads the region first"
+                "memory region `{name}` is already defined (ld will warn and use this \
+                 ORIGIN and LENGTH for it)"
             ),
         )
     };
@@ -367,6 +356,55 @@ fn duplicate_region(an: &Analysis, def: &Def, earlier: &[&Def]) -> Diagnostic {
         code: "duplicate-region",
         message,
     }
+}
+
+/// The definitions of `model`, the model of the script `root`, in the order
+/// GNU ld reads them: the text of `root`, with each `INCLUDE`d file read
+/// where its `INCLUDE` is. A file included more than once counts where it
+/// is first read, and an include cycle is not followed around. Files that
+/// `root` does not reach (only in an include cycle with no root, see
+/// [`roots`]) follow, read the same way.
+fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> Vec<&'m Def> {
+    let mut by_file: HashMap<FileId, Vec<&Def>> = HashMap::new();
+    // The model holds the files in id order.
+    let mut files = vec![root];
+    for def in &model.defs {
+        let defs = by_file.entry(def.file).or_default();
+        if defs.is_empty() {
+            files.push(def.file);
+        }
+        defs.push(def);
+    }
+    let mut read = HashSet::new();
+    let mut out = Vec::with_capacity(model.defs.len());
+    for file in files {
+        if read.insert(file) {
+            read_file(an, file, &by_file, &mut read, &mut out);
+        }
+    }
+    out
+}
+
+/// Appends the definitions of `file` to `out` in the order GNU ld reads
+/// them, reading each `INCLUDE`d file that is not `read` yet where its
+/// `INCLUDE` is.
+fn read_file<'m>(
+    an: &Analysis,
+    file: FileId,
+    by_file: &HashMap<FileId, Vec<&'m Def>>,
+    read: &mut HashSet<FileId>,
+    out: &mut Vec<&'m Def>,
+) {
+    let mut defs = by_file.get(&file).into_iter().flatten().copied().peekable();
+    for (at, target) in an.resolved_includes(file) {
+        while let Some(def) = defs.next_if(|d| d.name_range.start() < at) {
+            out.push(def);
+        }
+        if read.insert(target) {
+            read_file(an, target, by_file, read, out);
+        }
+    }
+    out.extend(defs);
 }
 
 /// Whether the output section of `def` has a constraint (`ONLY_IF_RO`,
