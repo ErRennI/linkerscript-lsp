@@ -222,6 +222,13 @@ fn builtins_and_keywords_are_not_refs() {
 }
 
 #[test]
+fn phdr_none_is_not_a_ref() {
+    // `:NONE` places a section in no segment; it names no definition.
+    let (an, file, _) = fixture("PHDRS { text PT_LOAD; } SECTIONS { .a : {} :text .b : {} :NONE }");
+    assert_eq!(refs(&an, file), named(&[(Phdr, "text")]));
+}
+
+#[test]
 fn compound_assignment_target_is_a_def_not_a_ref() {
     let (an, file, _) = fixture("x = 1; x += y;");
     assert_eq!(defs(&an, file), named(&[(Symbol, "x"), (Symbol, "x")]));
@@ -332,6 +339,57 @@ fn include_closure_is_bidirectional() {
     // Every file of the closure sees the definitions of all of them.
     assert_eq!(defs(&an, c), named(&[(Symbol, "x"), (Symbol, "y")]));
     assert_eq!(defs(&an, d), named(&[(Symbol, "z")]));
+}
+
+#[test]
+fn roots_sharing_an_include_stay_apart() {
+    let (an, app) = multi_fixture(
+        "//- /app.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\nINCLUDE common.ld\n\
+         //- /boot.ld\nMEMORY { FLASH : ORIGIN = 0x8000, LENGTH = 1K }\nINCLUDE common.ld\n\
+         //- /common.ld\nSECTIONS { .text : {} > FLASH }\n",
+    );
+    let id = |p: &str| an.file_for_path(Path::new(p)).unwrap();
+    let (boot, common) = (id("/fixture/boot.ld"), id("/fixture/common.ld"));
+
+    // The shared file sees both scripts that include it ...
+    assert_eq!(an.include_closure(common), vec![common, app, boot]);
+    assert_eq!(an.model(common).defs_named(Region, "FLASH").count(), 2);
+    // ... but each script sees only itself and what it includes, also
+    // after the shared file's model was built.
+    assert_eq!(an.include_closure(app), vec![app, common]);
+    assert_eq!(an.include_closure(boot), vec![boot, common]);
+    let model = an.model(app);
+    let flash: Vec<_> = model.defs_named(Region, "FLASH").collect();
+    assert_eq!(flash.len(), 1);
+    assert_eq!(flash[0].file, app);
+}
+
+#[test]
+fn siblings_under_one_parent_see_each_other() {
+    let (an, link) = multi_fixture(
+        "//- /link.x\nINCLUDE memory.x\nINCLUDE sections.ld\n\
+         //- /memory.x\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1K }\nINCLUDE regions.x\n\
+         //- /regions.x\n_flash_size = 1K;\n\
+         //- /sections.ld\nSECTIONS { .text : {} > FLASH }\n",
+    );
+    let id = |p: &str| an.file_for_path(Path::new(p)).unwrap();
+    let (memory, regions, sections) = (
+        id("/fixture/memory.x"),
+        id("/fixture/regions.x"),
+        id("/fixture/sections.ld"),
+    );
+    assert_eq!(
+        an.include_closure(sections),
+        vec![sections, link, memory, regions]
+    );
+    assert_eq!(
+        defs(&an, sections),
+        named(&[
+            (Region, "FLASH"),
+            (Symbol, "_flash_size"),
+            (Section, ".text")
+        ])
+    );
 }
 
 #[test]

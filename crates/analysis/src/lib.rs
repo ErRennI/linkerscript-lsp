@@ -37,7 +37,7 @@ pub struct FileRange {
 pub struct Analysis {
     workspace: Workspace,
     /// The model of each file whose model has been asked for since the
-    /// last change; the files of one include closure share one.
+    /// last change.
     models: Mutex<HashMap<FileId, Arc<Model>>>,
 }
 
@@ -77,8 +77,10 @@ impl Analysis {
         self.workspace.file_for_path(path)
     }
 
-    /// `file` first, then every file that includes it or that it includes,
-    /// directly or not, in id order.
+    /// `file` first, then, in id order, every file that includes `file`
+    /// (directly or not) and every file that one of these or `file`
+    /// includes (directly or not). Two scripts that include the same file
+    /// are not in each other's closure.
     pub fn include_closure(&self, file: FileId) -> Vec<FileId> {
         self.workspace.include_closure(file)
     }
@@ -95,13 +97,11 @@ impl Analysis {
         if let Some(model) = models.get(&file) {
             return Arc::clone(model);
         }
-        // In id order, so that every file of the closure gets the same model.
+        // Files in id order, so that definitions keep a stable order.
         let mut closure = self.include_closure(file);
         closure.sort_by_key(|f| f.0);
         let model = Arc::new(Model::build(closure.iter().map(|&f| (f, self.parse(f)))));
-        for f in closure {
-            models.insert(f, Arc::clone(&model));
-        }
+        models.insert(file, Arc::clone(&model));
         model
     }
 

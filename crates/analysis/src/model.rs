@@ -233,7 +233,11 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
     let parent = name_ref.parent()?;
     match parent.kind() {
         REGION_REF | LMA_REGION_REF => return Some(DefKind::Region),
-        PHDR_REF => return Some(DefKind::Phdr),
+        // `:NONE` places a section in no segment.
+        PHDR_REF => {
+            let none = NameRef::cast(name_ref.clone()).is_some_and(|n| n.text() == "NONE");
+            return (!none).then_some(DefKind::Phdr);
+        }
         VERSION_NODE => return Some(DefKind::VersionNode),
         ASSIGNMENT => {
             let target = Assignment::cast(parent.clone()).and_then(|a| a.target());

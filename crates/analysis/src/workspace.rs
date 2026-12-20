@@ -11,7 +11,7 @@
 //! the root it was reached from. A relative `SEARCH_DIR` is relative to the
 //! directory of the file that names it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -122,20 +122,30 @@ impl Workspace {
         self.file(id).is_some().then_some(id)
     }
 
-    /// `id` first, then every other file connected to it by `INCLUDE`s in
-    /// either direction, in id order.
+    /// `id` first, then, in id order, every file that includes `id`
+    /// (directly or not) and every file that one of these or `id` includes
+    /// (directly or not). Two scripts that include the same file are not
+    /// in each other's closure.
     pub(crate) fn include_closure(&self, id: FileId) -> Vec<FileId> {
-        let mut seen = HashSet::from([id]);
-        let mut queue = VecDeque::from([id]);
-        while let Some(f) = queue.pop_front() {
+        let mut includers = HashSet::from([id]);
+        let mut stack = vec![id];
+        while let Some(f) = stack.pop() {
+            for &includer in self.includers.get(&f).into_iter().flatten() {
+                if includers.insert(includer) {
+                    stack.push(includer);
+                }
+            }
+        }
+        let mut seen = includers.clone();
+        let mut stack: Vec<FileId> = includers.into_iter().collect();
+        while let Some(f) = stack.pop() {
             let included = self
                 .file(f)
                 .into_iter()
                 .flat_map(|file| file.includes.iter().filter_map(|i| i.target));
-            let includers = self.includers.get(&f).into_iter().flatten().copied();
-            for next in included.chain(includers) {
-                if seen.insert(next) {
-                    queue.push_back(next);
+            for target in included {
+                if seen.insert(target) {
+                    stack.push(target);
                 }
             }
         }
