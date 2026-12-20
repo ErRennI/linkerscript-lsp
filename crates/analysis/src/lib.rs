@@ -85,10 +85,14 @@ impl Analysis {
     /// What `file` is parsed as: the inside of the block that includes it,
     /// as GNU ld reads it. When `INCLUDE`s in different blocks name it, the
     /// first one in the file with the lowest id decides. A file that no
-    /// `INCLUDE` names is a script, unless it has syntax errors as one but
-    /// none as the inside of a `MEMORY` block, a `SECTIONS` block or an
-    /// output section (tried in this order): then it is most likely
-    /// included there, and is parsed so. A removed file is a script.
+    /// `INCLUDE` names is a script, unless it has syntax errors as one,
+    /// does not start with a top-level command keyword, and parses without
+    /// errors as the inside of a `MEMORY` block, a `SECTIONS` block or an
+    /// output section (tried in this order), holding something found only
+    /// there (a memory region; an output section or `OVERLAY`; an input
+    /// section description with its sections, `KEEP`, a data or `FILL`
+    /// command, or a sorting keyword): then it is most likely included
+    /// there, and is parsed so. A removed file is a script.
     pub fn fragment_kind(&self, file: FileId) -> FragmentKind {
         self.workspace.kind(file)
     }

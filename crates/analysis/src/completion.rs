@@ -146,16 +146,7 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
     let Some(cursor) = Cursor::at(&root, offset) else {
         return Vec::new();
     };
-    // Alone, a half-typed word such as `SE` parses as an output section
-    // body, and a file that no `INCLUDE` names is then read as one. A file
-    // holding only that word is rather a new script.
-    let only_the_word = cursor.prev.is_none() && cursor.next().is_none();
-    let fragment = if only_the_word && an.includers(file).is_empty() {
-        FragmentKind::Script
-    } else {
-        an.fragment_kind(file)
-    };
-    let Some(context) = context(&cursor, &root, fragment) else {
+    let Some(context) = context(&cursor, &root, an.fragment_kind(file)) else {
         return Vec::new();
     };
     let names = |kind: DefKind, item_kind: CompletionKind| -> Vec<CompletionItem> {

@@ -50,6 +50,13 @@ pub enum FragmentKind {
     OutputSectionBody,
 }
 
+/// Whether `word` is the keyword of a top-level command, such as
+/// `SECTIONS`, `ENTRY` or `INCLUDE` (case-sensitive, as GNU ld keywords
+/// are).
+pub fn is_top_level_keyword(word: &str) -> bool {
+    grammar::is_top_level_keyword(word)
+}
+
 /// Parses `text` into a tree whose text is exactly `text`. Never panics.
 pub fn parse(text: &str) -> Parse {
     parse_fragment(text, FragmentKind::Script)

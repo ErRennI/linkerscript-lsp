@@ -118,6 +118,12 @@ fn misplaced_in_fragment(p: &mut Parser, kind: FragmentKind) {
     top_level_item(p);
 }
 
+/// Whether `word` is the keyword of a top-level command, such as
+/// `SECTIONS`, `ENTRY` or `INCLUDE`.
+pub(crate) fn is_top_level_keyword(word: &str) -> bool {
+    TOP_LEVEL.iter().any(|&(kw, _)| kw == word)
+}
+
 fn top_level_cmd(p: &Parser) -> Option<Cmd> {
     if !p.at(IDENT) {
         return None;

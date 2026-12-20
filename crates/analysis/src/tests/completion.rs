@@ -379,11 +379,10 @@ fn nothing_inside_a_command_or_block() {
     assert_labels("MEMORY { $0 }", &[]);
     assert_labels("MEMORY { RAM : ORIGIN = 0, LENGTH = 1K\n$0 }", &[]);
     assert_labels("PHDRS { $0 }", &[]);
-    assert_labels("ENTRY(main)\nSECTIONS $0", &[]);
+    assert_labels("SECTIONS $0", &[]);
     assert_labels("ENTRY(main)\nSECTIONS $0 {}", &[]);
-    // Alone, `ENTRY` and `INCLUDE` would be read as output section bodies.
-    assert_labels("MEMORY { }\nENTRY $0", &[]);
-    assert_labels("MEMORY { }\nINCLUDE $0", &[]);
+    assert_labels("ENTRY $0", &[]);
+    assert_labels("INCLUDE $0", &[]);
 }
 
 // Inside `SECTIONS`.
@@ -521,13 +520,21 @@ fn output_section_fragment_offers_body_items() {
 
 #[test]
 fn first_word_of_a_new_file_is_completed_as_a_script() {
-    // Alone, `SE` parses without errors as an output section body, and
-    // the file is read as one.
-    for text in ["SE$0", "/* new */\nME$0\n", "S$0E"] {
+    for text in [
+        "SE$0",
+        "/* new */\nME$0\n",
+        "S$0E",
+        "SECTIONS$0",
+        "ENTRY$0",
+        "SECTIONS$0 ",
+    ] {
         assert_contains(text, "SECTIONS");
         assert_contains(text, "MEMORY");
         assert_lacks(text, "KEEP");
     }
+    // After the keyword, only its `{` or `(` may follow.
+    assert_labels("SECTIONS $0", &[]);
+    assert_labels("ENTRY $0", &[]);
 }
 
 #[test]

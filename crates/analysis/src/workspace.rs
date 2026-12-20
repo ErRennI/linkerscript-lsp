@@ -98,18 +98,25 @@ impl File {
     }
 
     /// What the file is parsed as when no `INCLUDE` names it: a script,
-    /// unless it has syntax errors as one but none as the inside of a
-    /// `MEMORY` block, a `SECTIONS` block or an output section (tried in
-    /// this order). Such a file is most likely included in that block by
-    /// a script that is not open.
+    /// unless it has syntax errors as one, does not start with the keyword
+    /// of a top-level command, and parses without errors as the inside of
+    /// a `MEMORY` block, a `SECTIONS` block or an output section (tried in
+    /// this order) with something in it found only there (see
+    /// [`holds_block_content`]). Such a file is most likely included in
+    /// that block by a script that is not open; a half-typed script such as
+    /// `SECTIONS` or `SE` is not.
     fn standalone_kind(&mut self) -> FragmentKind {
         use FragmentKind::*;
-        if self.parse_as(Script).errors().is_empty() {
+        let script = self.parse_as(Script);
+        if script.errors().is_empty() || starts_with_command(&script.syntax_node()) {
             return Script;
         }
         [MemoryBody, SectionsBody, OutputSectionBody]
             .into_iter()
-            .find(|&kind| self.parse_as(kind).errors().is_empty())
+            .find(|&kind| {
+                let parse = self.parse_as(kind);
+                parse.errors().is_empty() && holds_block_content(&parse.syntax_node(), kind)
+            })
             .unwrap_or(Script)
     }
 
@@ -147,6 +154,34 @@ impl File {
             .map(|name| normalize(&dir.join(name.text())))
             .collect();
     }
+}
+
+/// Whether the first token of `root`, comments aside, is the keyword of a
+/// top-level command, such as `SECTIONS` or `ENTRY`.
+fn starts_with_command(root: &SyntaxNode) -> bool {
+    root.descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| !t.kind().is_trivia())
+        .is_some_and(|t| t.kind() == SyntaxKind::IDENT && syntax::is_top_level_keyword(t.text()))
+}
+
+/// Whether `root`, a file parsed as the inside of a block of `kind`, holds
+/// something found only there: a memory region; an output section or an
+/// `OVERLAY`; an input section description with its sections, `KEEP`, a
+/// data or `FILL` command, or a sorting keyword. A file name alone does
+/// not count, as any half-typed word reads as one.
+fn holds_block_content(root: &SyntaxNode, kind: FragmentKind) -> bool {
+    use SyntaxKind::*;
+    root.descendants().any(|node| match kind {
+        FragmentKind::Script => true,
+        FragmentKind::MemoryBody => node.kind() == MEMORY_REGION,
+        FragmentKind::SectionsBody => matches!(node.kind(), OUTPUT_SECTION | OVERLAY_CMD),
+        FragmentKind::OutputSectionBody => match node.kind() {
+            INPUT_SECTION => node.children().any(|c| c.kind() == SECTION_PATTERN_LIST),
+            KEEP | DATA_CMD | FILL_CMD | SORT_SPEC => true,
+            _ => false,
+        },
+    })
 }
 
 /// What a file included by `include` is read as: the inside of the block

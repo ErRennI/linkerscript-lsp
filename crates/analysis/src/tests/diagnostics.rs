@@ -832,6 +832,13 @@ fn standalone_script_with_syntax_error_reports_it() {
 }
 
 #[test]
+fn half_typed_command_alone_reports_its_syntax_error() {
+    let (an, file, _) = fixture("SECTIONS ");
+    assert_eq!(an.fragment_kind(file), FragmentKind::Script);
+    assert_eq!(codes(&diagnostics(&an, file)), ["syntax"]);
+}
+
+#[test]
 fn half_typed_code_reports_once_and_goes_on() {
     let d = diags("MEMORY { RAM : o = 0, l = 1K }\nSECTIONS { .text : { *(.text\n");
     assert_eq!(codes(&d), ["syntax"], "{d:#?}");

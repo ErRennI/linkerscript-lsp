@@ -687,6 +687,49 @@ fn standalone_fragment_is_parsed_as_one() {
     assert_parsed_in(&an, body, FragmentKind::OutputSectionBody);
 }
 
+/// A half-typed command or word parses without errors as an output
+/// section body (a lone file name), but nothing in it is characteristic of
+/// a block, and a file starting with a top-level keyword is a script.
+#[test]
+fn half_typed_command_alone_is_a_script() {
+    for text in [
+        "SECTIONS ",
+        "ENTRY ",
+        "SE",
+        "SECTIONS",
+        "MEMORY\n",
+        "foo.o bar.o\n",
+    ] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(an.fragment_kind(file), FragmentKind::Script, "{text:?}");
+    }
+}
+
+#[test]
+fn file_starting_with_a_top_level_keyword_is_a_script() {
+    // As a section body, `INCLUDE` and the input section parse fine.
+    let (an, file, _) = fixture("/* lead */ INCLUDE other.ld\n*(.text)\n");
+    assert_eq!(an.fragment_kind(file), FragmentKind::Script);
+}
+
+#[test]
+fn standalone_input_section_lines_are_a_body() {
+    for text in [
+        "*(.text)\n*(.rodata)\n",
+        "KEEP(*(.init))\n",
+        "LONG(0)\n",
+        "FILL(0xff)\n",
+        "SORT(*)(.ctors)\n",
+    ] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(
+            an.fragment_kind(file),
+            FragmentKind::OutputSectionBody,
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 fn standalone_fragment_includes_in_its_kind() {
     let (an, frag) =
