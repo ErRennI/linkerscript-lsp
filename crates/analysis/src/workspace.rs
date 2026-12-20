@@ -97,6 +97,33 @@ impl File {
         self.index(path);
     }
 
+    /// What the file is parsed as when no `INCLUDE` names it: a script,
+    /// unless it has syntax errors as one but none as the inside of a
+    /// `MEMORY` block, a `SECTIONS` block or an output section (tried in
+    /// this order). Such a file is most likely included in that block by
+    /// a script that is not open.
+    fn standalone_kind(&mut self) -> FragmentKind {
+        use FragmentKind::*;
+        if self.parse_as(Script).errors().is_empty() {
+            return Script;
+        }
+        [MemoryBody, SectionsBody, OutputSectionBody]
+            .into_iter()
+            .find(|&kind| self.parse_as(kind).errors().is_empty())
+            .unwrap_or(Script)
+    }
+
+    /// The tree of the file parsed as `kind`; one other than `self.kind`
+    /// is kept in `other_parses`.
+    fn parse_as(&mut self, kind: FragmentKind) -> &Parse {
+        if kind == self.kind {
+            return &self.parse;
+        }
+        self.other_parses
+            .entry(kind)
+            .or_insert_with(|| syntax::parse_fragment(&self.text, kind))
+    }
+
     /// Reads the `INCLUDE`s and `SEARCH_DIR`s from `parse`.
     fn index(&mut self, path: &Path) {
         let root = self.parse.syntax_node();
@@ -219,6 +246,21 @@ impl Workspace {
         closure
     }
 
+    /// The files whose `INCLUDE`s name `id`.
+    pub(crate) fn includers(&self, id: FileId) -> &[FileId] {
+        self.includers.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A file that an `INCLUDE` of `id` names but that is parsed as
+    /// something other than what this `INCLUDE` reads it as, because
+    /// another `INCLUDE` decides its context.
+    pub(crate) fn include_read_otherwise(&self, id: FileId) -> Option<FileId> {
+        self.file(id)?
+            .includes
+            .iter()
+            .find_map(|i| i.target.filter(|&t| self.kind(t) != i.context))
+    }
+
     /// The `INCLUDE`s of `id` that name no file found: the range and text
     /// of each path.
     pub(crate) fn unresolved_includes(&self, id: FileId) -> Vec<(TextRange, String)> {
@@ -327,9 +369,10 @@ impl Workspace {
     /// Parses each `reached` file in the context of the `INCLUDE`s that name
     /// it: the first of them, in the file with the lowest id. So all of them
     /// decide when they agree, and the file with the lowest id when they do
-    /// not. A file that no `INCLUDE` names is a script. Files not reached
-    /// are about to be dropped and are left alone. Returns whether a file
-    /// got a new context; its `INCLUDE`s then need resolving again.
+    /// not. A file that no `INCLUDE` names is parsed as its
+    /// [`File::standalone_kind`]. Files not reached are about to be dropped
+    /// and are left alone. Returns whether a file got a new context; its
+    /// `INCLUDE`s then need resolving again.
     fn update_kinds(&mut self, reached: &HashSet<FileId>) -> bool {
         let mut kinds: HashMap<FileId, FragmentKind> = HashMap::new();
         for include in self.files.iter().flatten().flat_map(|f| &f.includes) {
@@ -344,7 +387,10 @@ impl Workspace {
             if !reached.contains(&id) {
                 continue;
             }
-            let kind = kinds.get(&id).copied().unwrap_or(FragmentKind::Script);
+            let kind = match kinds.get(&id) {
+                Some(&kind) => kind,
+                None => file.standalone_kind(),
+            };
             if kind != file.kind {
                 file.set_kind(&self.paths[i], kind);
                 changed = true;

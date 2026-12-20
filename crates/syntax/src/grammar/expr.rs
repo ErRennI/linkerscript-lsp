@@ -163,11 +163,13 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
         // `. = ASSERT(...);`; a top-level `ASSERT` is a command instead.
         IDENT if p.current_text() == "ASSERT" && p.nth(1) == L_PAREN => Some(call_expr(p)),
         // A command keyword here means the expression was left unfinished.
-        IDENT if !super::at_command_start(p) => Some(if p.nth(1) == L_PAREN {
-            call_expr(p)
-        } else {
-            name_ref(p)
-        }),
+        IDENT if !super::at_command_start(p) => Some(
+            if p.nth(1) == L_PAREN && !super::sections::section_type_follows(p) {
+                call_expr(p)
+            } else {
+                name_ref(p)
+            },
+        ),
         _ => {
             p.err_recover("expected an expression", &[COMMA, COLON, R_PAREN]);
             None

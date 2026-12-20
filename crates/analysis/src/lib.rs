@@ -2,7 +2,10 @@
 //!
 //! Positions are byte offsets ([`TextSize`]) into the text of a file.
 
+mod diagnostics;
+pub mod docs;
 mod eval;
+pub mod known_symbols;
 mod model;
 mod workspace;
 
@@ -15,6 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use diagnostics::{diagnostics, Diagnostic, Severity};
 pub use eval::{eval, parse_number, region_bounds};
 pub use model::{Def, DefKind, Model, Ref};
 pub use syntax::{FragmentKind, TextRange, TextSize};
@@ -77,7 +81,10 @@ impl Analysis {
     /// What `file` is parsed as: the inside of the block that includes it,
     /// as GNU ld reads it. When `INCLUDE`s in different blocks name it, the
     /// first one in the file with the lowest id decides. A file that no
-    /// `INCLUDE` names, or a removed one, is a script.
+    /// `INCLUDE` names is a script, unless it has syntax errors as one but
+    /// none as the inside of a `MEMORY` block, a `SECTIONS` block or an
+    /// output section (tried in this order): then it is most likely
+    /// included there, and is parsed so. A removed file is a script.
     pub fn fragment_kind(&self, file: FileId) -> FragmentKind {
         self.workspace.kind(file)
     }
@@ -100,6 +107,18 @@ impl Analysis {
     /// each path as written, and the path without quotes.
     pub fn unresolved_includes(&self, file: FileId) -> Vec<(TextRange, String)> {
         self.workspace.unresolved_includes(file)
+    }
+
+    /// The files whose `INCLUDE`s name `file`.
+    pub(crate) fn includers(&self, file: FileId) -> &[FileId] {
+        self.workspace.includers(file)
+    }
+
+    /// A file that an `INCLUDE` of `file` names but that is parsed in
+    /// another context than this `INCLUDE`'s, as another `INCLUDE` decides
+    /// (see [`Analysis::fragment_kind`]).
+    pub(crate) fn include_read_otherwise(&self, file: FileId) -> Option<FileId> {
+        self.workspace.include_read_otherwise(file)
     }
 
     /// The definitions and uses of names in the include closure of `file`.

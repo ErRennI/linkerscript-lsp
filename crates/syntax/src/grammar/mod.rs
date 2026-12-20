@@ -100,12 +100,16 @@ fn misplaced_in_fragment(p: &mut Parser, kind: FragmentKind) {
         p.err_and_bump("unmatched `}`");
         return;
     }
-    let message = match kind {
-        FragmentKind::MemoryBody => "expected a memory region",
-        FragmentKind::SectionsBody => "expected an output section or statement",
-        _ => "expected an input section description or statement",
+    let block = match kind {
+        FragmentKind::MemoryBody => "MEMORY",
+        FragmentKind::SectionsBody => "SECTIONS",
+        _ => "output section body",
     };
-    p.error_at_current(message);
+    let message = format!(
+        "`{}` is not allowed inside an INCLUDEd {block} fragment",
+        p.current_text()
+    );
+    p.error_at_current(&message);
     // In a section body, this may be an output section or an `OVERLAY`,
     // which are parsed as directly in `SECTIONS`.
     if kind == FragmentKind::OutputSectionBody && sections::item(p) {

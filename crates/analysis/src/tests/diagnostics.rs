@@ -1,0 +1,708 @@
+//! Diagnostics, the keyword documentation table and the known symbols of
+//! the Rust embedded runtimes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::docs::{self, DocKind};
+use crate::known_symbols::lookup_known;
+use crate::test_utils::{fixture, multi_fixture};
+use crate::{diagnostics, Analysis, Diagnostic, FileId, FragmentKind, Severity};
+
+fn diags(text: &str) -> Vec<Diagnostic> {
+    let (an, file, _) = fixture(text);
+    diagnostics(&an, file)
+}
+
+fn codes(diags: &[Diagnostic]) -> Vec<&'static str> {
+    diags.iter().map(|d| d.code).collect()
+}
+
+/// Asserts that the diagnostics of `text`, in order, have the codes
+/// `expected`.
+#[track_caller]
+fn assert_codes(text: &str, expected: &[&str]) {
+    let d = diags(text);
+    assert_eq!(codes(&d), expected, "{text:?}\n{d:#?}");
+}
+
+/// The only diagnostic of `text` with `code`, and the text it covers.
+#[track_caller]
+fn only(text: &str, code: &str) -> (Diagnostic, String) {
+    let found: Vec<_> = diags(text).into_iter().filter(|d| d.code == code).collect();
+    assert_eq!(found.len(), 1, "{text:?}\n{found:#?}");
+    let d = found.into_iter().next().unwrap();
+    let covered = text[d.range].to_string();
+    (d, covered)
+}
+
+fn file(an: &Analysis, path: &str) -> FileId {
+    an.file_for_path(Path::new(path)).unwrap()
+}
+
+fn corpus_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../syntax/tests/corpus")
+}
+
+fn read_corpus(name: &str) -> String {
+    let path = corpus_dir().join(name);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn errors(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diags
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect()
+}
+
+// Whole scripts.
+
+#[test]
+fn valid_corpus_has_no_errors() {
+    let mut names: Vec<String> = fs::read_dir(corpus_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert!(names.len() >= 9, "{names:?}");
+    for name in names {
+        let mut an = Analysis::default();
+        let file = an.set_file(PathBuf::from(format!("/corpus/{name}")), read_corpus(&name));
+        let errors = errors(diagnostics(&an, file));
+        assert!(errors.is_empty(), "{name}: {errors:#?}");
+    }
+}
+
+#[test]
+fn rust_corpus_no_errors() {
+    let mut link = read_corpus("cortex_m_rt_link.x");
+    if !link.ends_with('\n') {
+        link.push('\n');
+    }
+    let memory = read_corpus("cortex_m_memory.x");
+    let (an, link_file) = multi_fixture(&format!("//- /link.x\n{link}//- /memory.x\n{memory}"));
+    let d = diagnostics(&an, link_file);
+    // Only `device.x`, which a device crate writes to `OUT_DIR`, is missing.
+    assert_eq!(codes(&d), ["include-not-found"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert_eq!(&link[d[0].range], "device.x");
+
+    let memory_file = file(&an, "/fixture/memory.x");
+    let d = diagnostics(&an, memory_file);
+    assert!(d.is_empty(), "{d:#?}");
+}
+
+#[test]
+fn valid_script_has_no_diagnostics() {
+    assert_codes(
+        "MEMORY { RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K }\n\
+         ENTRY(main)\n\
+         SECTIONS {\n\
+             .data : { _sdata = .; *(.data*) _edata = .; } > RAM\n\
+         }\n\
+         _size = _edata - _sdata;\n",
+        &[],
+    );
+}
+
+// syntax
+
+#[test]
+fn syntax_error_is_error() {
+    let (d, _) = only("SECTIONS { .text : { *(.text) }\n", "syntax");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.message, "expected `}`");
+}
+
+// undefined-region
+
+#[test]
+fn undefined_region() {
+    let text = "MEMORY{RAM:o=0,l=1K} SECTIONS{.d:{} >FLSH}";
+    assert_codes(text, &["undefined-region"]);
+    let (d, covered) = only(text, "undefined-region");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(covered, "FLSH");
+}
+
+#[test]
+fn region_alias_counts() {
+    assert_codes(
+        "MEMORY{RAM:o=0,l=1K} REGION_ALIAS(\"R\", RAM) SECTIONS{.d:{}>R}",
+        &[],
+    );
+}
+
+#[test]
+fn undefined_region_everywhere_a_region_is_named() {
+    assert_codes(
+        "MEMORY{RAM:o=0,l=1K}\n\
+         REGION_ALIAS(\"R\", ROM)\n\
+         SECTIONS{.d:{} >RAM AT>FLSH}\n\
+         x = ORIGIN(NOPE);\n",
+        &["undefined-region", "undefined-region", "undefined-region"],
+    );
+}
+
+#[test]
+fn region_from_include() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE regions.ld\nSECTIONS { .t : {} > FLASH }\n\
+         //- /regions.ld\nMEMORY { FLASH : ORIGIN = 0, LENGTH = 1M }\n",
+    );
+    let d = diagnostics(&an, main);
+    assert!(d.is_empty(), "{d:#?}");
+}
+
+#[test]
+fn region_from_memory_fragment() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { INCLUDE regions.ld }\nSECTIONS { .t : {} > FLASH }\n\
+         //- /regions.ld\nFLASH : ORIGIN = 0, LENGTH = 1M, RAM : ORIGIN = 1M, LENGTH = 1M\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+    let regions = file(&an, "/fixture/regions.ld");
+    assert!(diagnostics(&an, regions).is_empty());
+}
+
+// undefined-phdr
+
+#[test]
+fn undefined_phdr() {
+    let text = "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text :data }";
+    assert_codes(text, &["undefined-phdr"]);
+    let (d, covered) = only(text, "undefined-phdr");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(covered, "data");
+    assert_eq!(d.message, "segment `data` is not defined in `PHDRS`");
+    // GNU ld rejects a segment name also without any `PHDRS`.
+    assert_codes("SECTIONS { .t : {} :text }", &["undefined-phdr"]);
+}
+
+#[test]
+fn defined_phdr_and_none() {
+    assert_codes(
+        "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text .u : {} :NONE }",
+        &[],
+    );
+}
+
+// Downgrading undefined regions and segments.
+
+#[test]
+fn unresolved_include_downgrades_undefined_region() {
+    let text = "INCLUDE memory.x\nSECTIONS { .t : {} > FLASH }\n";
+    assert_codes(text, &["include-not-found", "undefined-region"]);
+    let (d, _) = only(text, "undefined-region");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(
+        d.message,
+        "memory region `FLASH` is not defined in the files found; it may be in \
+         `memory.x`, which was not found"
+    );
+}
+
+#[test]
+fn unresolved_include_elsewhere_in_the_closure_downgrades() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE a.ld\nSECTIONS { .t : {} > FLASH :text }\n\
+         //- /a.ld\nINCLUDE missing.ld\n",
+    );
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["undefined-region", "undefined-phdr"], "{d:#?}");
+    assert!(d.iter().all(|d| d.severity == Severity::Warning), "{d:#?}");
+    let a = file(&an, "/fixture/a.ld");
+    assert_eq!(codes(&diagnostics(&an, a)), ["include-not-found"]);
+}
+
+#[test]
+fn include_in_another_context_downgrades() {
+    // `frag.ld` is parsed as `a.ld` reads it, so the region `b.ld` gets
+    // from it is not seen.
+    let (an, _) = multi_fixture(
+        "//- /a.ld\nSECTIONS { INCLUDE frag.ld }\n\
+         //- /b.ld\nMEMORY { INCLUDE frag.ld }\nSECTIONS { .u : {} > FLASH }\n\
+         //- /frag.ld\nFLASH : ORIGIN = 0, LENGTH = 1M\n",
+    );
+    let b = file(&an, "/fixture/b.ld");
+    assert_eq!(
+        an.fragment_kind(file(&an, "/fixture/frag.ld")),
+        FragmentKind::SectionsBody
+    );
+    let d = diagnostics(&an, b);
+    assert_eq!(codes(&d), ["undefined-region"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert!(d[0].message.contains("`frag.ld`"), "{}", d[0].message);
+}
+
+#[test]
+fn standalone_fragment_downgrades_undefined_region() {
+    let text = ".text : { *(.text) } > FLASH\n";
+    let (an, file, _) = fixture(text);
+    assert_eq!(an.fragment_kind(file), FragmentKind::SectionsBody);
+    let d = diagnostics(&an, file);
+    assert_eq!(codes(&d), ["undefined-region"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert!(
+        d[0].message.contains("includes `main.ld`"),
+        "{}",
+        d[0].message
+    );
+}
+
+// overlapping-regions
+
+#[test]
+fn overlap() {
+    let text = "MEMORY{A:o=0,l=0x100 B:o=0x80,l=0x100}";
+    assert_codes(text, &["overlapping-regions"]);
+    let (d, covered) = only(text, "overlapping-regions");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "B");
+    assert!(d.message.contains("`A`"), "{}", d.message);
+}
+
+#[test]
+fn touching_not_overlap() {
+    assert_codes("MEMORY{A:o=0,l=0x100 B:o=0x100,l=0x100}", &[]);
+    assert_codes("MEMORY{A:o=0,l=0 B:o=0,l=0x100}", &[]);
+}
+
+#[test]
+fn overlap_needs_known_bounds() {
+    assert_codes("MEMORY{A:o=ABSOLUTE(0),l=0x100 B:o=0x80,l=0x100}", &[]);
+}
+
+#[test]
+fn overlap_at_the_top_of_the_address_space() {
+    assert_codes(
+        "MEMORY{A:o=0xFFFFFFFFFFFFFF00,l=0x100 B:o=0xFFFFFFFFFFFFFFF0,l=0x10}",
+        &["overlapping-regions"],
+    );
+}
+
+#[test]
+fn alias_does_not_overlap_its_region() {
+    assert_codes("MEMORY{A:o=0,l=0x100} REGION_ALIAS(\"B\", A)", &[]);
+}
+
+#[test]
+fn overlap_across_include() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { A : o = 0, l = 0x100 }\nINCLUDE more.ld\n\
+         //- /more.ld\nMEMORY { B : o = 0x80, l = 0x100 }\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+    let more = file(&an, "/fixture/more.ld");
+    assert_eq!(codes(&diagnostics(&an, more)), ["overlapping-regions"]);
+}
+
+// duplicate-region
+
+#[test]
+fn duplicate_region() {
+    let text = "MEMORY { R : o = 0, l = 1  S : o = 1, l = 1  R : o = 2, l = 1 }";
+    assert_codes(text, &["duplicate-region"]);
+    let (d, _) = only(text, "duplicate-region");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(usize::from(d.range.start()), text.rfind("R :").unwrap());
+}
+
+#[test]
+fn duplicate_region_alias() {
+    assert_codes(
+        "MEMORY{A:o=0,l=1} REGION_ALIAS(\"A\", A) REGION_ALIAS(\"B\", A) REGION_ALIAS(\"B\", A)",
+        &["duplicate-region", "duplicate-region"],
+    );
+}
+
+#[test]
+fn duplicate_region_across_include() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { R : o = 0, l = 1 }\nINCLUDE more.ld\n\
+         //- /more.ld\nMEMORY { R : o = 2, l = 1 }\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+    let more = file(&an, "/fixture/more.ld");
+    assert_eq!(codes(&diagnostics(&an, more)), ["duplicate-region"]);
+}
+
+#[test]
+fn shared_include_is_no_duplicate_across_roots() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nINCLUDE common.ld\nMEMORY { RAM : o = 0, l = 1 }\n\
+         SECTIONS { .t : {} > RAM }\n\
+         //- /b.ld\nINCLUDE common.ld\nMEMORY { RAM : o = 0, l = 1 }\n\
+         SECTIONS { .t : {} > RAM }\n\
+         //- /common.ld\nMEMORY { FLASH : o = 0x100, l = 1 }\nSECTIONS { .c : {} > FLASH }\n",
+    );
+    let common = file(&an, "/fixture/common.ld");
+    // The model of the shared file sees both scripts.
+    let model = an.model(common);
+    assert_eq!(model.defs_named(crate::DefKind::Region, "RAM").count(), 2);
+    for f in [a, file(&an, "/fixture/b.ld"), common] {
+        let d = diagnostics(&an, f);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+}
+
+// duplicate-section
+
+#[test]
+fn duplicate_section_is_warning() {
+    let text = "SECTIONS { .a : { *(.a) } .a : { *(.b) } }";
+    assert_codes(text, &["duplicate-section"]);
+    let (d, _) = only(text, "duplicate-section");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(usize::from(d.range.start()), text.rfind(".a :").unwrap());
+}
+
+#[test]
+fn discard_and_constrained_sections_are_not_duplicates() {
+    assert_codes(
+        "SECTIONS {\n\
+             /DISCARD/ : { *(.x) }\n\
+             /DISCARD/ : { *(.y) }\n\
+             .e : ONLY_IF_RO { *(.e) }\n\
+             .e : ONLY_IF_RW { *(.e) }\n\
+         }",
+        &[],
+    );
+}
+
+// include-not-found
+
+#[test]
+fn include_not_found_is_warning() {
+    let text = "INCLUDE nope.ld\n";
+    let (d, covered) = only(text, "include-not-found");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "nope.ld");
+    assert_codes(text, &["include-not-found"]);
+}
+
+#[test]
+fn found_include_is_no_diagnostic() {
+    let (an, main) = multi_fixture("//- /main.ld\nINCLUDE \"b.ld\"\n//- /b.ld\nx = 1;\n");
+    assert!(diagnostics(&an, main).is_empty());
+}
+
+// undefined-symbol
+
+#[test]
+fn undefined_symbol_is_warning() {
+    let text = "x = foo + 1;\n";
+    assert_codes(text, &["undefined-symbol"]);
+    let (d, covered) = only(text, "undefined-symbol");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "foo");
+}
+
+#[test]
+fn defined_symbols_are_not_warned() {
+    assert_codes(
+        "a = 1;\nPROVIDE(b = 2);\nSECTIONS { .t : { c = .; } }\nx = a + b + c + d;\nd = 4;\n",
+        &[],
+    );
+}
+
+#[test]
+fn symbol_from_include_is_defined() {
+    let (an, main) =
+        multi_fixture("//- /main.ld\nINCLUDE syms.ld\nx = foo;\n//- /syms.ld\nfoo = 1;\n");
+    assert!(diagnostics(&an, main).is_empty());
+}
+
+#[test]
+fn exempt_names_are_not_warned() {
+    assert_codes(
+        "ENTRY(start)\n\
+         EXTERN(ext1 ext2)\n\
+         x = DEFINED(maybe) ? 1 : 0;\n\
+         SECTIONS {\n\
+             . = SIZEOF_HEADERS;\n\
+             .n (TYPE = SHT_NOTE) : { *(.n) }\n\
+         }\n\
+         y = CONSTANT(MAXPAGESIZE) + SEGMENT_START(text, 0);\n",
+        &[],
+    );
+}
+
+#[test]
+fn defined_guard_exempts_the_guarded_use() {
+    assert_codes("x = DEFINED(foo) ? foo : 0;\n", &[]);
+    assert_codes("x = DEFINED(foo) ? bar : 0;\n", &["undefined-symbol"]);
+}
+
+#[test]
+fn cortex_m_rt_symbols_not_warned() {
+    assert_codes(
+        "PROVIDE(NonMaskableInt = DefaultHandler);\n\
+         EXTERN(__EXCEPTIONS);\n\
+         ENTRY(Reset);\n\
+         x = __pre_init;\n\
+         y = DefaultHandler_ + HardFault_ + DefaultPreInit;\n",
+        &[],
+    );
+}
+
+#[test]
+fn riscv_rt_symbols_not_warned() {
+    assert_codes(
+        "PROVIDE(hal_main = main);\n\
+         PROVIDE(ExceptionHandler = abort);\n\
+         x = _start + _setup_interrupts + _default_start_trap + _start_trap_rust;\n",
+        &[],
+    );
+}
+
+#[test]
+fn known_symbols_name_their_crate() {
+    let reset = lookup_known("Reset").unwrap();
+    assert_eq!(reset.source, "cortex-m-rt");
+    assert!(!reset.doc.is_empty());
+    assert_eq!(lookup_known("_start").unwrap().source, "riscv-rt");
+    assert_eq!(lookup_known("_mp_hook").unwrap().source, "riscv-rt");
+    let pre_init = lookup_known("__pre_init").unwrap().source;
+    assert!(
+        pre_init.contains("cortex-m-rt") && pre_init.contains("riscv-rt"),
+        "{pre_init}"
+    );
+    assert!(lookup_known("not_a_runtime_symbol").is_none());
+}
+
+// unknown-function
+
+#[test]
+fn unknown_function() {
+    let text = "x = FOO(1);\n";
+    assert_codes(text, &["unknown-function"]);
+    let (d, covered) = only(text, "unknown-function");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(covered, "FOO");
+}
+
+#[test]
+fn known_functions() {
+    assert_codes(
+        "MEMORY { R : o = 0, l = 1 }\n\
+         SECTIONS { .t : { *(.t) } }\n\
+         x = ALIGN(4) + MAX(1, 2) + MIN(1, 2) + ABSOLUTE(0) + LOG2CEIL(8) + NEXT(4)\n\
+             + BLOCK(4) + ADDR(.t) + SIZEOF(.t) + ALIGNOF(.t) + LOADADDR(.t)\n\
+             + ORIGIN(R) + LENGTH(R) + CONSTANT(COMMONPAGESIZE) + DEFINED(x);\n\
+         SECTIONS {\n\
+             . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));\n\
+             . = DATA_SEGMENT_RELRO_END(0, .);\n\
+             . = DATA_SEGMENT_END(.);\n\
+             . = SEGMENT_START(\"text-segment\", 0x400000);\n\
+             . = ASSERT(. < 0x1000, \"too big\");\n\
+         }\n",
+        &[],
+    );
+}
+
+#[test]
+fn keywords_that_are_no_functions() {
+    assert_codes("x = KEEP(1);\n", &["unknown-function"]);
+    assert_codes("x = align(4);\n", &["unknown-function"]);
+}
+
+// arg-count
+
+#[test]
+fn arg_count() {
+    let text = "x = MAX(1);\n";
+    assert_codes(text, &["arg-count"]);
+    let (d, _) = only(text, "arg-count");
+    assert_eq!(d.severity, Severity::Error);
+    assert_codes("x = ALIGN(1, 2, 3);\n", &["arg-count"]);
+    assert_codes("x = ABSOLUTE();\n", &["arg-count"]);
+    assert_codes("x = ALIGN(4) + ALIGN(., 4);\n", &[]);
+}
+
+#[test]
+fn arg_count_is_not_reported_on_syntax_errors() {
+    assert_codes("x = MAX(1, );\n", &["syntax"]);
+}
+
+// invalid-number
+
+#[test]
+fn invalid_number() {
+    for (text, number) in [
+        ("x = 0b101;\n", "0b101"),
+        ("x = 08;\n", "08"),
+        ("x = 0x10000000000000000;\n", "0x10000000000000000"),
+        ("MEMORY { R : o = 0, l = 12x }\n", "12x"),
+    ] {
+        assert_codes(text, &["invalid-number"]);
+        let (d, covered) = only(text, "invalid-number");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(covered, number);
+    }
+}
+
+#[test]
+fn valid_numbers_and_names_with_digits() {
+    assert_codes(
+        "x = 0x10K + 1Fh + 101b + 017 + 4M + 0;\n\
+         OUTPUT_ARCH(i386:x86-64)\n\
+         SECTIONS { .t : { 2ndfile.o(.text) *(.text.1x) } }\n",
+        &[],
+    );
+}
+
+// The result as a whole.
+
+#[test]
+fn diagnostics_are_sorted_and_only_in_the_file() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE other.ld\ny = BAR(1);\nx = foo;\n\
+         //- /other.ld\nz = baz;\nw = QUX(1);\n",
+    );
+    let d = diagnostics(&an, main);
+    assert_eq!(
+        codes(&d),
+        ["unknown-function", "undefined-symbol"],
+        "{d:#?}"
+    );
+    let len = an.file_text(main).len();
+    assert!(d.iter().all(|d| usize::from(d.range.end()) <= len));
+    assert!(d
+        .windows(2)
+        .all(|w| w[0].range.start() <= w[1].range.start()));
+}
+
+#[test]
+fn standalone_memory_fragment_has_no_diagnostics() {
+    let text =
+        "FLASH (rx) : ORIGIN = 0, LENGTH = 1M\nRAM (rw) : ORIGIN = 0x20000000, LENGTH = 128K\n";
+    let (an, file, _) = fixture(text);
+    assert_eq!(an.fragment_kind(file), FragmentKind::MemoryBody);
+    assert!(diagnostics(&an, file).is_empty());
+}
+
+#[test]
+fn standalone_script_with_syntax_error_reports_it() {
+    let text = "ENTRY(main\nSECTIONS { .text : { *(.text) } }\n";
+    let (an, file, _) = fixture(text);
+    assert_eq!(an.fragment_kind(file), FragmentKind::Script);
+    assert!(codes(&diagnostics(&an, file)).contains(&"syntax"));
+}
+
+#[test]
+fn half_typed_code_reports_once_and_goes_on() {
+    let d = diags("MEMORY { RAM : o = 0, l = 1K }\nSECTIONS { .text : { *(.text\n");
+    assert_eq!(codes(&d), ["syntax"], "{d:#?}");
+}
+
+// The documentation table.
+
+#[test]
+fn docs_cover_every_command_and_function() {
+    let commands = [
+        "ENTRY",
+        "INCLUDE",
+        "INPUT",
+        "GROUP",
+        "AS_NEEDED",
+        "OUTPUT",
+        "SEARCH_DIR",
+        "STARTUP",
+        "OUTPUT_FORMAT",
+        "OUTPUT_ARCH",
+        "TARGET",
+        "REGION_ALIAS",
+        "EXTERN",
+        "FORCE_COMMON_ALLOCATION",
+        "INHIBIT_COMMON_ALLOCATION",
+        "FORCE_GROUP_ALLOCATION",
+        "INSERT",
+        "NOCROSSREFS",
+        "NOCROSSREFS_TO",
+        "LD_FEATURE",
+        "MEMORY",
+        "SECTIONS",
+        "PHDRS",
+        "VERSION",
+        "PROVIDE",
+        "PROVIDE_HIDDEN",
+        "HIDDEN",
+    ];
+    for name in commands {
+        let doc = docs::lookup(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(doc.kind, DocKind::Command, "{name}");
+    }
+    let functions = [
+        ("ABSOLUTE", 1, 1),
+        ("ADDR", 1, 1),
+        ("ALIGN", 1, 2),
+        ("ALIGNOF", 1, 1),
+        ("ASSERT", 2, 2),
+        ("BLOCK", 1, 1),
+        ("CONSTANT", 1, 1),
+        ("DATA_SEGMENT_ALIGN", 2, 2),
+        ("DATA_SEGMENT_END", 1, 1),
+        ("DATA_SEGMENT_RELRO_END", 2, 2),
+        ("DEFINED", 1, 1),
+        ("LENGTH", 1, 1),
+        ("LOADADDR", 1, 1),
+        ("LOG2CEIL", 1, 1),
+        ("MAX", 2, 2),
+        ("MIN", 2, 2),
+        ("NEXT", 1, 1),
+        ("ORIGIN", 1, 1),
+        ("SEGMENT_START", 2, 2),
+        ("SIZEOF", 1, 1),
+        ("SIZEOF_HEADERS", 0, 0),
+    ];
+    for (name, min, max) in functions {
+        let doc = docs::lookup(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(doc.kind, DocKind::Function, "{name}");
+        assert_eq!((doc.min_args, doc.max_args), (min, max), "{name}");
+    }
+    for name in [
+        "KEEP",
+        "SORT_BY_NAME",
+        "AT",
+        "NOLOAD",
+        "FILL",
+        "LONG",
+        "/DISCARD/",
+    ] {
+        let doc = docs::lookup(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(doc.kind, DocKind::SectionKeyword, "{name}");
+    }
+    for name in ["r", "w", "x", "a", "i", "l", "!"] {
+        let doc = docs::lookup(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(doc.kind, DocKind::MemoryAttr, "{name}");
+    }
+    assert!(docs::lookup("NOT_A_KEYWORD").is_none());
+}
+
+#[test]
+fn docs_are_well_formed() {
+    let all = docs::all();
+    for (i, doc) in all.iter().enumerate() {
+        assert!(
+            all[..i].iter().all(|other| other.name != doc.name),
+            "{} is listed twice",
+            doc.name
+        );
+        assert!(doc.min_args <= doc.max_args, "{}", doc.name);
+        assert!(doc.signature.contains(doc.name), "{}", doc.name);
+        let sentences = doc.doc.matches(". ").count() + 1;
+        assert!(
+            doc.doc.ends_with('.') && (1..=3).contains(&sentences),
+            "{}: {:?}",
+            doc.name,
+            doc.doc
+        );
+    }
+    // A function with forms of different arity has one line per form.
+    assert_eq!(
+        docs::lookup("ALIGN").unwrap().signature,
+        "ALIGN(align)\nALIGN(exp, align)"
+    );
+}

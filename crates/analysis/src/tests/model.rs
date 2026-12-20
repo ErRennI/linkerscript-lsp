@@ -648,10 +648,65 @@ fn output_section_fragment_defines_symbols() {
 
 #[test]
 fn file_without_includer_is_a_script() {
+    for text in ["", "x = 1;\n", "MEMORY { R : o = 0, l = 1 }\n"] {
+        let (an, file, _) = fixture(text);
+        assert_parsed_in(&an, file, FragmentKind::Script);
+    }
+    // A broken script stays one when no fragment kind parses it either.
+    for text in [
+        "SECTIONS { .text : { *(.text) }\n",
+        "ENTRY(main\nMEMORY { R : o = 0, l = 1 }\n",
+        "SECTOINS { .text : { *(.text) } }\n",
+        "x = 1\n",
+    ] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(an.fragment_kind(file), FragmentKind::Script, "{text:?}");
+        assert!(!an.parse(file).errors().is_empty(), "{text:?}");
+    }
+}
+
+/// A file opened on its own that only parses as the inside of a block is
+/// most likely included in one, so it is parsed as that block's inside.
+#[test]
+fn standalone_fragment_is_parsed_as_one() {
     let (an, regions, _) = fixture(REGIONS);
-    assert_eq!(an.fragment_kind(regions), FragmentKind::Script);
-    assert!(!an.parse(regions).errors().is_empty());
-    assert_eq!(defs(&an, regions), named(&[]));
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
+    assert_eq!(
+        defs(&an, regions),
+        named(&[(Region, "FLASH"), (Region, "RAM")])
+    );
+
+    let (an, sections, _) = fixture(".text : { *(.text*) } > FLASH\n_etext = .;\n");
+    assert_parsed_in(&an, sections, FragmentKind::SectionsBody);
+    assert_eq!(
+        defs(&an, sections),
+        named(&[(Section, ".text"), (Symbol, "_etext")])
+    );
+
+    let (an, body, _) = fixture("*(.text .text.*)\nKEEP(*(.init))\n");
+    assert_parsed_in(&an, body, FragmentKind::OutputSectionBody);
+}
+
+#[test]
+fn standalone_fragment_includes_in_its_kind() {
+    let (an, frag) =
+        multi_fixture("//- /sections.ld\n.text : { INCLUDE text.ld }\n//- /text.ld\n*(.text*)\n");
+    assert_parsed_in(&an, frag, FragmentKind::SectionsBody);
+    assert_parsed_in(
+        &an,
+        file(&an, "/fixture/text.ld"),
+        FragmentKind::OutputSectionBody,
+    );
+}
+
+#[test]
+fn standalone_fragment_becomes_a_script_when_edited() {
+    let (mut an, file, _) = fixture(REGIONS);
+    assert_parsed_in(&an, file, FragmentKind::MemoryBody);
+    an.set_file(PathBuf::from("/fixture/main.ld"), "x = 1;\n".into());
+    assert_parsed_in(&an, file, FragmentKind::Script);
+    an.set_file(PathBuf::from("/fixture/main.ld"), REGIONS.into());
+    assert_parsed_in(&an, file, FragmentKind::MemoryBody);
 }
 
 #[test]
@@ -681,8 +736,10 @@ fn fragment_follows_its_includer() {
         named(&[(Region, "FLASH"), (Region, "RAM")])
     );
 
+    // Without its includer, the file is on its own, and only parses as
+    // the inside of a `MEMORY` block.
     an.remove_file(main);
-    assert_eq!(an.fragment_kind(regions), FragmentKind::Script);
+    assert_parsed_in(&an, regions, FragmentKind::MemoryBody);
 }
 
 #[test]

@@ -209,15 +209,11 @@ fn at_expr_start(p: &Parser) -> bool {
     p.at_any(&[IDENT, NUMBER, L_PAREN, MINUS, BANG, TILDE])
 }
 
-/// The address before the `:` as a `SECTION_ADDR`.
+/// The address before the `:` as a `SECTION_ADDR`. In `.data addr
+/// (NOLOAD) :`, `addr (NOLOAD)` is no call; see [`section_type_follows`].
 fn address(p: &mut Parser) {
     let m = p.start();
-    if p.at(IDENT) && at_section_type(p, 1) {
-        // `.data addr (NOLOAD) :` places `.data` at `addr`; it is no call.
-        expr::target(p);
-    } else {
-        expr::expr(p);
-    }
+    expr::expr(p);
     m.complete(p, SECTION_ADDR);
 }
 
@@ -239,6 +235,22 @@ fn at_section_type(p: &Parser, n: usize) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// Whether the `(` after the current name starts the section type of an
+/// output section whose address expression ends in this name, as in
+/// `.data base + off (NOLOAD) :`, rather than the arguments of a call. A
+/// type of a single keyword, or `()`, must be followed by the `:`.
+pub(super) fn section_type_follows(p: &Parser) -> bool {
+    if !at_section_type(p, 1) {
+        return false;
+    }
+    match p.nth(2) {
+        R_PAREN => p.nth(3) == COLON,
+        IDENT if p.nth(3) == R_PAREN => p.nth(4) == COLON,
+        // `(TYPE = expr)` or `(READONLY (...))`, never arguments.
+        _ => true,
     }
 }
 

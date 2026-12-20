@@ -18,18 +18,39 @@ pub(super) fn block(p: &mut Parser) {
 }
 
 /// The regions and `INCLUDE`s inside `MEMORY { }`, up to `}`, the end of
-/// the input or a command that cannot appear there.
+/// the input or a command that cannot appear there. As in GNU ld, one comma
+/// may follow each of them.
 pub(super) fn items(p: &mut Parser) {
+    let mut after_item = false;
     loop {
-        match p.current() {
+        after_item = match p.current() {
             R_CURLY | EOF => break,
-            IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => include_cmd(p),
-            IDENT if p.nth(1) == COLON || !at_command_start(p) => region(p),
-            STRING => region(p),
+            COMMA if after_item => {
+                p.bump(COMMA);
+                false
+            }
+            IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => {
+                include_cmd(p);
+                true
+            }
+            IDENT if p.nth(1) == COLON || !at_command_start(p) => {
+                region(p);
+                true
+            }
+            STRING => {
+                region(p);
+                true
+            }
             IDENT => break,
-            ERROR => p.err_and_bump("unexpected character"),
-            _ => p.err_and_bump("expected a memory region"),
-        }
+            ERROR => {
+                p.err_and_bump("unexpected character");
+                false
+            }
+            _ => {
+                p.err_and_bump("expected a memory region");
+                false
+            }
+        };
     }
 }
 

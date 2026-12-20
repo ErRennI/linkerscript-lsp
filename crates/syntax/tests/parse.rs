@@ -527,6 +527,43 @@ fn memory_attrs_and_include() {
 }
 
 #[test]
+fn memory_regions_separated_by_commas() {
+    // ld reads one optional comma between two memory specs.
+    let text = "MEMORY { A : ORIGIN = 0, LENGTH = 1M, B : ORIGIN = 1, LENGTH = 2 }";
+    assert_no_errors(text);
+    let regions: Vec<_> = Script::cast(parse(text).syntax_node())
+        .unwrap()
+        .memory_regions()
+        .map(|r| r.name().unwrap().text())
+        .collect();
+    assert_eq!(regions, ["A", "B"]);
+    assert_no_errors("MEMORY { INCLUDE a.ld, B : o = 1, l = 2, INCLUDE b.ld }");
+
+    let fragment = "A : ORIGIN = 0, LENGTH = 1M,\nB : ORIGIN = 1, LENGTH = 2\n";
+    assert_eq!(
+        fragment_children(fragment, FragmentKind::MemoryBody),
+        [SyntaxKind::MEMORY_REGION, SyntaxKind::MEMORY_REGION]
+    );
+
+    // Only between specs: not before the first one, and only one.
+    for text in [
+        "MEMORY { , A : o = 0, l = 1 }",
+        "MEMORY { A : o = 0, l = 1,, B : o = 1, l = 1 }",
+    ] {
+        let errors: Vec<_> = parse(text)
+            .errors()
+            .iter()
+            .map(|e| (e.message.clone(), text[e.range].to_string()))
+            .collect();
+        assert_eq!(
+            errors,
+            [("expected a memory region".to_string(), ",".to_string())],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn phdr_nodes() {
     assert_no_errors("PHDRS { t PT_LOAD FILEHDR PHDRS AT(0x1000) FLAGS(5); n 4; }");
     assert!(!parse("PHDRS { t ; }").errors().is_empty());
@@ -733,6 +770,21 @@ fn output_section_parts() {
 }
 
 #[test]
+fn call_with_type_keyword_argument_is_a_call() {
+    // Without a `:` after it, `(NOLOAD)` is the argument list of a call.
+    let s = "x = f(NOLOAD);\nSECTIONS { .a g(INFO) + 1 : {} }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::CALL_EXPR),
+        ["f(NOLOAD)", "g(INFO)"]
+    );
+    assert_eq!(
+        node_texts(s, SyntaxKind::SECTION_TYPE),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn section_type_or_address() {
     for (s, ty, addr) in [
         ("SECTIONS { .a (NOLOAD) : {} }", Some("(NOLOAD)"), None),
@@ -744,6 +796,32 @@ fn section_type_or_address() {
             "SECTIONS { .a sym (COPY) : {} }",
             Some("(COPY)"),
             Some("sym"),
+        ),
+        // The type follows an address expression ending in a name.
+        (
+            "SECTIONS { .a base + off (NOLOAD) : {} }",
+            Some("(NOLOAD)"),
+            Some("base + off"),
+        ),
+        (
+            "SECTIONS { .a . + off (TYPE = SHT_NOBITS) : {} }",
+            Some("(TYPE = SHT_NOBITS)"),
+            Some(". + off"),
+        ),
+        (
+            "SECTIONS { .a base + off (READONLY (TYPE = 1)) : {} }",
+            Some("(READONLY (TYPE = 1))"),
+            Some("base + off"),
+        ),
+        (
+            "SECTIONS { .a base + off () : {} }",
+            Some("()"),
+            Some("base + off"),
+        ),
+        (
+            "SECTIONS { .a ALIGN(base, 4) (NOLOAD) : {} }",
+            Some("(NOLOAD)"),
+            Some("ALIGN(base, 4)"),
         ),
     ] {
         assert_no_errors(s);
@@ -1270,6 +1348,10 @@ fn misplaced_command_in_fragment_is_one_error() {
     assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
     assert_eq!(&text[p.errors()[0].range], "SECTIONS");
     assert_eq!(
+        p.errors()[0].message,
+        "`SECTIONS` is not allowed inside an INCLUDEd MEMORY fragment"
+    );
+    assert_eq!(
         fragment_node_texts(text, MemoryBody, OUTPUT_SECTION),
         [".t : {}"]
     );
@@ -1282,6 +1364,10 @@ fn misplaced_command_in_fragment_is_one_error() {
     let p = parse_fragment(text, SectionsBody);
     assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
     assert_eq!(&text[p.errors()[0].range], "MEMORY");
+    assert_eq!(
+        p.errors()[0].message,
+        "`MEMORY` is not allowed inside an INCLUDEd SECTIONS fragment"
+    );
     assert_eq!(
         fragment_node_texts(text, SectionsBody, MEMORY_REGION).len(),
         1
@@ -1297,6 +1383,10 @@ fn misplaced_command_in_fragment_is_one_error() {
     assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
     assert_eq!(&text[p.errors()[0].range], ".t");
     assert_eq!(
+        p.errors()[0].message,
+        "`.t` is not allowed inside an INCLUDEd output section body fragment"
+    );
+    assert_eq!(
         fragment_node_texts(text, OutputSectionBody, OUTPUT_SECTION),
         [".t : { *(.b) }"]
     );
@@ -1308,6 +1398,10 @@ fn misplaced_command_in_fragment_is_one_error() {
     let text = "*(.a)\nMEMORY { R : o = 0, l = 1 }\n*(.b)\n";
     let p = parse_fragment(text, OutputSectionBody);
     assert_eq!(p.errors().len(), 1, "{:#?}", p.syntax_node());
+    assert_eq!(
+        p.errors()[0].message,
+        "`MEMORY` is not allowed inside an INCLUDEd output section body fragment"
+    );
     assert_eq!(
         fragment_node_texts(text, OutputSectionBody, MEMORY_REGION).len(),
         1
