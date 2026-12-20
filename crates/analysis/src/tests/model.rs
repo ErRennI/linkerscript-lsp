@@ -236,6 +236,34 @@ fn compound_assignment_target_is_a_def_not_a_ref() {
     assert_eq!(refs(&an, file), named(&[(Symbol, "y")]));
 }
 
+/// `defs_named` gives what filtering `defs` gives, in the same order, for
+/// names defined several times, as several kinds and in several files.
+#[test]
+fn defs_named_is_a_filter_of_defs() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE b.ld\nb = 1;\nMEMORY { b : o = 0, l = 1 a : o = 1, l = 1 }\n\
+         SECTIONS { b : { a = 1; } b : { } }\na = b;\n\
+         //- /b.ld\na = 2;\nb = 3;\nPROVIDE(a = 4);\n",
+    );
+    let model = an.model(main);
+    let mut names: Vec<(DefKind, &str)> = model
+        .defs
+        .iter()
+        .map(|d| (d.kind, d.name.as_str()))
+        .collect();
+    names.extend([(Symbol, "missing"), (Phdr, "a")]);
+    for (kind, name) in names {
+        let filtered: Vec<_> = model
+            .defs
+            .iter()
+            .filter(|d| d.kind == kind && d.name == name)
+            .collect();
+        let named: Vec<_> = model.defs_named(kind, name).collect();
+        assert_eq!(named, filtered, "{kind:?} {name}");
+    }
+    assert_eq!(model.defs_named(Symbol, "a").count(), 4);
+}
+
 #[test]
 fn def_at_and_ref_at() {
     let (an, file, offset) =

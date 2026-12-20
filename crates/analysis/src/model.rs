@@ -1,6 +1,9 @@
 //! The semantic model: where symbols, memory regions, output sections,
 //! segments and version nodes are defined and used.
 
+use std::fmt;
+use std::sync::OnceLock;
+
 use syntax::ast::{
     Assignment, AstNode, CallExpr, Expr, Literal, MemoryRegion, Name, NameRef, OutputSection,
     OverlaySection, Phdr, RegionAlias, VersionNode,
@@ -50,10 +53,22 @@ pub struct Ref {
 
 /// The definitions and uses of names in a set of files, each in document
 /// order, file after file.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Model {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    /// The indices of `defs`, sorted by kind and name, and those of one
+    /// name in the order of `defs`; made when first needed.
+    by_name: OnceLock<Vec<usize>>,
+}
+
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("defs", &self.defs)
+            .field("refs", &self.refs)
+            .finish()
+    }
 }
 
 impl Model {
@@ -69,14 +84,25 @@ impl Model {
         model
     }
 
+    /// The definitions of `name` as a `kind`, in the order of `defs`.
     pub fn defs_named<'a>(
         &'a self,
         kind: DefKind,
         name: &'a str,
     ) -> impl Iterator<Item = &'a Def> + 'a {
-        self.defs
+        let key = |i: usize| (self.defs[i].kind as u8, self.defs[i].name.as_str());
+        let by_name = self.by_name.get_or_init(|| {
+            let mut by_name: Vec<usize> = (0..self.defs.len()).collect();
+            // Stable, so that the indices of one name stay in order.
+            by_name.sort_by(|&a, &b| key(a).cmp(&key(b)));
+            by_name
+        });
+        let wanted = (kind as u8, name);
+        let start = by_name.partition_point(|&i| key(i) < wanted);
+        let len = by_name[start..].partition_point(|&i| key(i) == wanted);
+        by_name[start..start + len]
             .iter()
-            .filter(move |d| d.kind == kind && d.name == name)
+            .map(move |&i| &self.defs[i])
     }
 
     /// The definition whose name is at `offset` in `file`, the end of the
