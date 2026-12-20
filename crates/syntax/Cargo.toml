@@ -8,4 +8,9 @@ license.workspace = true
 rowan = "0.16"
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 expect-test = "1.5.1"
+
+[[bench]]
+name = "parse"
+harness = false

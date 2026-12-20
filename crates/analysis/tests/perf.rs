@@ -1,0 +1,109 @@
+//! The inputs of the benchmarks, and the latency budget of an edit.
+
+mod perf_inputs;
+
+use std::hint::black_box;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use analysis::{completions, diagnostics, Analysis, FileId, Severity, TextSize};
+use perf_inputs::{
+    cortex_m_rt_edit, generate_include_chain, generate_large_script, stm32f4_edit, TypingEdit,
+    CORTEX_M_MEMORY,
+};
+
+/// An analysis of `generate_large_script(lines)` as `/bench/main.ld` and an
+/// include chain of `chain` files next to it. Returns the files, `main.ld`
+/// first.
+fn load(lines: usize, chain: usize) -> (Analysis, Vec<FileId>) {
+    let mut an = Analysis::default();
+    let mut files = vec![an.set_file("/bench/main.ld".into(), generate_large_script(lines))];
+    for (name, text) in generate_include_chain(chain) {
+        files.push(an.set_file(PathBuf::from("/bench").join(name), text));
+    }
+    (an, files)
+}
+
+#[test]
+fn large_script_has_about_the_lines_asked_for() {
+    for lines in [40, 1_000, 50_000] {
+        let count = generate_large_script(lines).lines().count();
+        assert!(
+            count <= lines && lines < count + 12,
+            "{count} lines for {lines}"
+        );
+    }
+}
+
+#[test]
+fn large_script_and_its_chain_have_no_diagnostics() {
+    let (an, files) = load(2_000, 20);
+    for file in files {
+        let path = an.file_path(file).display().to_string();
+        assert_eq!(diagnostics(&an, file), vec![], "{path}");
+        assert_eq!(an.include_closure(file).len(), 21, "{path}");
+    }
+}
+
+#[test]
+fn large_script_alone_has_no_errors() {
+    let mut an = Analysis::default();
+    let main = an.set_file("/bench/main.ld".into(), generate_large_script(5_000));
+    let diags = diagnostics(&an, main);
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors, Vec::<&analysis::Diagnostic>::new());
+    // Only the `INCLUDE` of the chain, which is not loaded.
+    let codes: Vec<_> = diags.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["include-not-found"]);
+}
+
+/// A character typed in a typical script, then the diagnostics and the
+/// completions at the cursor, as an editor asks for them after a
+/// keystroke, takes less than 10 ms (the median of many runs, so that a
+/// busy machine does not fail it).
+///
+/// Timing means something in an optimized build only, so the test checks
+/// nothing in a debug build; run it with `cargo test --release`.
+#[test]
+fn edit_latency_budget() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    const RUNS: usize = 51;
+    let budget = Duration::from_millis(10);
+    let scenarios: [(TypingEdit, &[(&str, &str)]); 2] = [
+        (stm32f4_edit(), &[]),
+        (cortex_m_rt_edit(), &[("/bench/memory.x", CORTEX_M_MEMORY)]),
+    ];
+    for (edit, others) in scenarios {
+        let mut an = Analysis::default();
+        for &(path, text) in others {
+            an.set_file(path.into(), text.to_string());
+        }
+        let mut times: Vec<Duration> = (0..=RUNS)
+            .map(|i| {
+                let (text, cursor) = &edit.texts[i % 2];
+                let cursor = TextSize::try_from(*cursor).expect("offset fits");
+                let start = Instant::now();
+                let file = an.set_file(edit.path.into(), text.clone());
+                black_box(diagnostics(&an, file));
+                let completions = completions(&an, file, cursor);
+                let time = start.elapsed();
+                assert!(!completions.is_empty(), "{}: no completions", edit.path);
+                time
+            })
+            // The first run loads the file.
+            .skip(1)
+            .collect();
+        times.sort();
+        let median = times[RUNS / 2];
+        assert!(
+            median < budget,
+            "{}: median {median:?} over {RUNS} runs",
+            edit.path
+        );
+    }
+}
