@@ -1,5 +1,7 @@
 //! Goto definition, references and rename.
 
+use std::collections::HashSet;
+
 use syntax::{lex, SyntaxKind, TextRange, TextSize};
 
 use crate::docs::{self, DocKind};
@@ -85,42 +87,45 @@ pub fn references(
     }
 }
 
-/// The definitions of `at` seen from `file`, and its occurrences sorted
-/// (the definitions only if `include_declaration`).
+/// The definitions and uses of the name `at` (seen from `file`), sorted
+/// by file path and position; the definitions are included only if
+/// `include_declaration`. The scope is closed: every file that holds a
+/// definition or use found is searched through its own model too, because
+/// that model also covers the other scripts that include the file.
 fn occurrences(
     an: &Analysis,
     file: FileId,
     at: &NameAt,
     include_declaration: bool,
 ) -> (Vec<Def>, Vec<FileRange>) {
-    let defs: Vec<Def> = an
-        .model(file)
-        .defs_named(at.kind, &at.name)
-        .cloned()
-        .collect();
-    // The model of a definition's file also covers the other scripts that
-    // include it; without a definition, only this file's closure is known.
-    let mut model_files: Vec<FileId> = defs.iter().map(|d| d.file).collect();
-    if model_files.is_empty() {
-        model_files.push(file);
+    let mut defs: Vec<Def> = Vec::new();
+    let mut uses: Vec<FileRange> = Vec::new();
+    let mut visited: HashSet<FileId> = HashSet::new();
+    let mut pending = vec![file];
+    while let Some(next) = pending.pop() {
+        if !visited.insert(next) {
+            continue;
+        }
+        let model = an.model(next);
+        for def in model.defs_named(at.kind, &at.name) {
+            if !defs.contains(def) {
+                defs.push(def.clone());
+            }
+            pending.push(def.file);
+        }
+        for r in model
+            .refs
+            .iter()
+            .filter(|r| r.kind == at.kind && r.name == at.name)
+        {
+            uses.push(FileRange {
+                file: r.file,
+                range: r.range,
+            });
+            pending.push(r.file);
+        }
     }
-    model_files.sort_by_key(|f| an.file_path(*f).to_path_buf());
-    model_files.dedup();
-
-    let mut found: Vec<FileRange> = Vec::new();
-    for model_file in model_files {
-        let model = an.model(model_file);
-        found.extend(
-            model
-                .refs
-                .iter()
-                .filter(|r| r.kind == at.kind && r.name == at.name)
-                .map(|r| FileRange {
-                    file: r.file,
-                    range: r.range,
-                }),
-        );
-    }
+    let mut found = uses;
     if include_declaration {
         found.extend(defs.iter().map(|d| FileRange {
             file: d.file,
@@ -134,11 +139,14 @@ fn occurrences(
 
 /// Why the name at `offset` cannot be renamed.
 fn renameable(an: &Analysis, file: FileId, offset: TextSize) -> Result<NameAt, String> {
+    let root = an.parse(file).syntax_node();
+    if offset > root.text_range().end() {
+        return Err("nothing to rename here".to_string());
+    }
     let Some(at) = name_at(an, file, offset) else {
-        let root = an.parse(file).syntax_node();
         let keyword = token_at(&root, offset)
             .filter(|t| t.kind() == SyntaxKind::IDENT)
-            .is_some_and(|t| docs::lookup(t.text()).is_some());
+            .is_some_and(|t| docs::lookup(t.text()).is_some_and(|d| d.kind != DocKind::MemoryAttr));
         return Err(if keyword {
             "cannot rename a keyword or builtin function"
         } else {
@@ -194,7 +202,7 @@ pub fn rename(
             return Err("a quoted name cannot be empty or contain quotes or line breaks".into());
         }
     } else {
-        validate_bare_name(new_name)?;
+        validate_bare_name(at.kind, new_name)?;
     }
     Ok(found
         .into_iter()
@@ -208,7 +216,7 @@ pub fn rename(
         .collect())
 }
 
-fn validate_bare_name(name: &str) -> Result<(), String> {
+fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
     let tokens = lex(name);
     let single_ident = matches!(tokens.as_slice(), [t]
         if t.kind == SyntaxKind::IDENT && usize::from(t.len) == name.len());
@@ -219,6 +227,19 @@ fn validate_bare_name(name: &str) -> Result<(), String> {
     // memory attributes are keywords only inside attribute lists).
     if docs::lookup(name).is_some_and(|d| d.kind != DocKind::MemoryAttr) {
         return Err(format!("`{name}` is a keyword"));
+    }
+    // Words the grammar of the context reads as something else, or that
+    // ld rejects as names.
+    let reserved: &[&str] = match kind {
+        DefKind::Region => &["o", "org", "ORIGIN", "l", "len", "LENGTH"],
+        DefKind::Phdr => &["NONE", "FILEHDR", "PHDRS", "AT", "FLAGS"],
+        _ => &[],
+    };
+    const LEGACY: &[&str] = &[
+        "MAP", "HLL", "SYSLIB", "FLOAT", "NOFLOAT", "AFTER", "BEFORE",
+    ];
+    if reserved.contains(&name) || LEGACY.contains(&name) {
+        return Err(format!("`{name}` is reserved here"));
     }
     Ok(())
 }

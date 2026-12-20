@@ -1,8 +1,9 @@
 //! Goto definition, references and rename.
 
-use crate::test_utils::{fixture, multi_fixture_with_cursor};
+use crate::test_utils::{fixture, multi_fixture, multi_fixture_with_cursor};
 use crate::{
     goto_definition, prepare_rename, references, rename, Analysis, FileId, FileRange, TextRange,
+    TextSize,
 };
 
 /// `(file name, text)` of each range.
@@ -284,4 +285,121 @@ fn rename_edits_are_unique_and_do_not_overlap() {
     for pair in edits.windows(2) {
         assert!(pair[0].1.end() <= pair[1].1.start());
     }
+}
+
+/// Renames from the first occurrence of `needle` in each of `files` and
+/// returns the edits, asserting they are all the same.
+fn rename_from_everywhere(
+    an: &Analysis,
+    starts: &[(&str, &str)],
+    new_name: &str,
+) -> Vec<(FileId, TextRange, String)> {
+    let mut all = Vec::new();
+    for (path, needle) in starts {
+        let file = an
+            .file_for_path(format!("/fixture/{path}").as_ref())
+            .unwrap();
+        let at = an.file_text(file).find(needle).expect("needle") as u32;
+        all.push(rename(an, file, at.into(), new_name).unwrap());
+    }
+    for edits in &all[1..] {
+        assert_eq!(edits, &all[0]);
+    }
+    all.remove(0)
+}
+
+fn edited_files(an: &Analysis, edits: &[(FileId, TextRange, String)]) -> Vec<String> {
+    let mut files: Vec<String> = edits
+        .iter()
+        .map(|(f, _, _)| {
+            an.file_path(*f)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into()
+        })
+        .collect();
+    files.dedup();
+    files
+}
+
+#[test]
+fn rename_covers_regions_defined_in_every_root() {
+    let (an, _) = multi_fixture(
+        "//- /common.ld\nSECTIONS { .text : { } > RAM }\n\
+         //- /a.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1 }\nINCLUDE common.ld\n\
+         //- /b.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1 }\nINCLUDE common.ld\n",
+    );
+    let edits = rename_from_everywhere(
+        &an,
+        &[("a.ld", "RAM"), ("b.ld", "RAM"), ("common.ld", "RAM")],
+        "SRAM",
+    );
+    assert_eq!(edits.len(), 3);
+    assert_eq!(edited_files(&an, &edits), ["a.ld", "b.ld", "common.ld"]);
+}
+
+#[test]
+fn rename_symbol_keeps_every_root_consistent() {
+    let (an, _) = multi_fixture(
+        "//- /common.ld\nx = 1;\n\
+         //- /a.ld\nINCLUDE common.ld\nx = 2;\ny = x;\n\
+         //- /b.ld\nINCLUDE common.ld\nz = x;\n",
+    );
+    let edits = rename_from_everywhere(
+        &an,
+        &[("b.ld", "x"), ("a.ld", "x = 2"), ("common.ld", "x")],
+        "w",
+    );
+    assert_eq!(edits.len(), 4);
+    assert_eq!(edited_files(&an, &edits), ["a.ld", "b.ld", "common.ld"]);
+    let a = an.file_for_path("/fixture/a.ld".as_ref()).unwrap();
+    assert_eq!(apply(&an, &edits, a), "INCLUDE common.ld\nw = 2;\ny = w;\n");
+}
+
+#[test]
+fn every_entry_point_survives_offsets_past_the_end() {
+    let (an, file, _) = fixture("x = 1;\ny = x;\n");
+    let at = TextSize::of(an.file_text(file)) + TextSize::from(3);
+    assert!(goto_definition(&an, file, at).is_empty());
+    assert!(references(&an, file, at, true).is_empty());
+    assert_eq!(prepare_rename(&an, file, at), None);
+    assert!(rename(&an, file, at, "z").is_err());
+}
+
+#[test]
+fn rename_rejects_names_the_context_reserves() {
+    let (an, file, at) = fixture("MEMORY { $0RAM : ORIGIN = 0, LENGTH = 1 }\n");
+    for name in ["o", "org", "ORIGIN", "l", "len", "LENGTH"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    let (an, file, at) = fixture("PHDRS { $0text PT_LOAD; }\n");
+    for name in ["NONE", "FILEHDR", "PHDRS", "AT", "FLAGS"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    let (an, file, at) = fixture("SECTIONS { $0.a : { } }\nx = 1;\n");
+    for name in [
+        "MAP", "HLL", "SYSLIB", "FLOAT", "NOFLOAT", "AFTER", "BEFORE",
+    ] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    let (an, file, at) = fixture("$0x = 1;\n");
+    for name in ["FLOAT", "AFTER"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    assert!(rename(&an, file, at, "NONE").is_ok());
+}
+
+#[test]
+fn memory_attribute_letters_are_not_keywords_when_renaming() {
+    let (an, file, at) = fixture("a$0 /*c*/ = 1;\n");
+    assert_eq!(rename(&an, file, at, "b").map(|e| e.len()), Ok(1));
+    let (an, file, at) = fixture("r$0 = 1;\n");
+    assert_eq!(rename(&an, file, at, "q").map(|e| e.len()), Ok(1));
+    // Not a name, and a memory attribute letter is no keyword to report.
+    let (an, file, at) = fixture("x = CONSTANT(r$0);\n");
+    assert_eq!(
+        rename(&an, file, at, "q").unwrap_err(),
+        "nothing to rename here"
+    );
 }
