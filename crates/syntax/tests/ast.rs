@@ -64,29 +64,31 @@ fn dot_target_does_not_expose_rhs_as_target() {
 
 #[test]
 fn missing_lhs_does_not_shift_operands() {
-    // Broken code: parse errors are expected here.
-    let p = parse("SECTIONS { .a : { = 5; } }");
-    let root = p.syntax_node();
-    if let Some(a) = root.descendants().find_map(syntax::ast::Assignment::cast) {
-        assert!(a.target().is_none());
-        assert!(!matches!(a.value(), Some(Expr::NameRef(_))));
-    }
+    // Broken code (parse errors expected): the assignment has no target.
+    let p = parse("PROVIDE(= 5);");
+    let assigns: Vec<_> = p
+        .syntax_node()
+        .descendants()
+        .filter_map(syntax::ast::Assignment::cast)
+        .collect();
+    assert_eq!(assigns.len(), 1);
+    assert!(assigns[0].target().is_none());
+    assert!(!assigns[0].target_is_dot());
+    let Some(Expr::Literal(v)) = assigns[0].value() else {
+        panic!("value shifted or missing")
+    };
+    assert_eq!(v.text(), "5");
+
+    // A missing right operand stays missing. (No input produces a BIN_EXPR
+    // with a missing left operand: the parser wraps such text in ERROR_NODE.)
     let p = parse("x = a + ;");
     let bin = p
         .syntax_node()
         .descendants()
         .find_map(syntax::ast::BinExpr::cast)
         .unwrap();
-    assert!(bin.lhs().is_some());
+    assert!(matches!(bin.lhs(), Some(Expr::NameRef(_))));
     assert!(bin.rhs().is_none());
-    let p = parse("x = * 3;");
-    for b in p
-        .syntax_node()
-        .descendants()
-        .filter_map(syntax::ast::BinExpr::cast)
-    {
-        assert!(b.lhs().is_none() || b.rhs().is_none() || b.op().is_some());
-    }
 }
 
 #[test]
