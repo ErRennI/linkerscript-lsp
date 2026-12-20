@@ -1,0 +1,509 @@
+//! The workspace, the INCLUDE graph and the semantic model.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::test_utils::{fixture, multi_fixture, multi_fixture_with_cursor};
+use crate::{Analysis, DefKind, FileId, TextRange, TextSize};
+
+use DefKind::*;
+
+fn defs(an: &Analysis, file: FileId) -> Vec<(DefKind, String)> {
+    an.model(file)
+        .defs
+        .iter()
+        .map(|d| (d.kind, d.name.clone()))
+        .collect()
+}
+
+fn refs(an: &Analysis, file: FileId) -> Vec<(DefKind, String)> {
+    an.model(file)
+        .refs
+        .iter()
+        .map(|r| (r.kind, r.name.clone()))
+        .collect()
+}
+
+fn named(items: &[(DefKind, &str)]) -> Vec<(DefKind, String)> {
+    items.iter().map(|&(k, n)| (k, n.to_string())).collect()
+}
+
+/// The range of the only occurrence of `needle` in `text`.
+fn range_of(text: &str, needle: &str) -> TextRange {
+    let start = text.find(needle).expect("needle in text");
+    assert_eq!(text.matches(needle).count(), 1, "{needle:?} is ambiguous");
+    TextRange::at(TextSize::try_from(start).unwrap(), TextSize::of(needle))
+}
+
+/// A directory under the system temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!(
+            "linkerscript-analysis-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn write(&self, rel: &str, text: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn defs_collected() {
+    let (an, file, _) = fixture(
+        "MEMORY { RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K }\n\
+         SECTIONS {\n    .data : { _sdata = .; *(.data) } > RAM\n}\n\
+         PROVIDE(end = .);\n",
+    );
+    assert_eq!(
+        defs(&an, file),
+        named(&[
+            (Region, "RAM"),
+            (Section, ".data"),
+            (Symbol, "_sdata"),
+            (Symbol, "end")
+        ])
+    );
+}
+
+#[test]
+fn def_ranges() {
+    let text = "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n\
+                SECTIONS { .data : { *(.data) } > RAM }\n\
+                PROVIDE(end = .);\n_stack = 4;\n";
+    let (an, file, _) = fixture(text);
+    let model = an.model(file);
+    let def = |kind, name| model.defs_named(kind, name).next().unwrap();
+
+    let ram = def(Region, "RAM");
+    assert_eq!(ram.file, file);
+    assert_eq!(&text[ram.name_range], "RAM");
+    assert_eq!(ram.name_range.start(), range_of(text, "RAM :").start());
+    assert_eq!(&text[ram.full_range], "RAM : ORIGIN = 0, LENGTH = 1K");
+
+    let data = def(Section, ".data");
+    assert_eq!(&text[data.name_range], ".data");
+    assert_eq!(&text[data.full_range], ".data : { *(.data) } > RAM");
+
+    let end = def(Symbol, "end");
+    assert_eq!(&text[end.name_range], "end");
+    assert_eq!(&text[end.full_range], "PROVIDE(end = .);");
+
+    let stack = def(Symbol, "_stack");
+    assert_eq!(&text[stack.full_range], "_stack = 4;");
+}
+
+#[test]
+fn defs_of_every_kind() {
+    let (an, file, _) = fixture(
+        "MEMORY { \"CC RAM\" : ORIGIN = 0, LENGTH = 1K }\n\
+         REGION_ALIAS(\"ALIAS\", \"CC RAM\");\n\
+         PHDRS { text PT_LOAD FILEHDR PHDRS; }\n\
+         SECTIONS {\n\
+             OVERLAY : { .ov1 { *(.ov1) } .ov2 { *(.ov2) } }\n\
+             HIDDEN(h = 1);\n\
+             PROVIDE_HIDDEN(ph = 2);\n\
+             . = 0x100;\n\
+         }\n\
+         VERSION { V1 { global: foo; local: *; }; { bar; }; }\n",
+    );
+    assert_eq!(
+        defs(&an, file),
+        named(&[
+            (Region, "CC RAM"),
+            (Region, "ALIAS"),
+            (Phdr, "text"),
+            (Section, ".ov1"),
+            (Section, ".ov2"),
+            (Symbol, "h"),
+            (Symbol, "ph"),
+            (VersionNode, "V1"),
+        ])
+    );
+}
+
+#[test]
+fn refs_classified() {
+    let (an, file, _) = fixture("x = ORIGIN(RAM) + SIZEOF(.data);");
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Region, "RAM"), (Section, ".data")])
+    );
+}
+
+#[test]
+fn refs_of_every_kind() {
+    let (an, file, _) = fixture(
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K  ROM : ORIGIN = ORIGIN(RAM) + base, LENGTH = 1K }\n\
+         REGION_ALIAS(\"R\", ROM);\n\
+         PHDRS { text PT_LOAD; }\n\
+         ENTRY(start)\n\
+         SECTIONS {\n\
+             .text : { *(.text) } > RAM AT> R :text\n\
+             a = ADDR(.text) + LOADADDR(.text) + ALIGNOF(.text) + LENGTH(RAM);\n\
+             b = DEFINED(c) ? c : ABSOLUTE(d) + MAX(e, 1);\n\
+             OVERLAY : { .ov { *(.ov) } :text } > RAM\n\
+         }\n\
+         VERSION { V1 { global: *; }; V2 { } V1; }\n",
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Region, "RAM"),
+            (Symbol, "base"),
+            (Region, "ROM"),
+            (Symbol, "start"),
+            (Region, "RAM"),
+            (Region, "R"),
+            (Phdr, "text"),
+            (Section, ".text"),
+            (Section, ".text"),
+            (Section, ".text"),
+            (Region, "RAM"),
+            (Symbol, "c"),
+            (Symbol, "c"),
+            (Symbol, "d"),
+            (Symbol, "e"),
+            (Phdr, "text"),
+            (Region, "RAM"),
+            (VersionNode, "V1"),
+        ])
+    );
+}
+
+#[test]
+fn ref_ranges() {
+    let text = "REGION_ALIAS(\"R\", ROM);\nENTRY(start)\nx = y;\n";
+    let (an, file, _) = fixture(text);
+    let model = an.model(file);
+    let ranges: Vec<_> = model.refs.iter().map(|r| (r.file, r.range)).collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (file, range_of(text, "ROM")),
+            (file, range_of(text, "start")),
+            (file, range_of(text, "y")),
+        ]
+    );
+}
+
+#[test]
+fn builtins_and_keywords_are_not_refs() {
+    let (an, file, _) = fixture(
+        "SECTIONS {\n\
+             . = SEGMENT_START(\"text-segment\", base) + SIZEOF_HEADERS;\n\
+             . = SEGMENT_START(ldata, .) + sizeof_headers;\n\
+             . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));\n\
+             .note (TYPE = SHT_NOTE) : { *(.note) }\n\
+             .ro (READONLY (TYPE = SHT_PROGBITS)) : { *(.ro) }\n\
+             x = ALIGN(8) + ALIGN(., 4) + NEXT(0x10);\n\
+         }\n",
+    );
+    assert_eq!(refs(&an, file), named(&[(Symbol, "base")]));
+    assert_eq!(
+        defs(&an, file),
+        named(&[(Section, ".note"), (Section, ".ro"), (Symbol, "x")])
+    );
+}
+
+#[test]
+fn compound_assignment_target_is_a_def_not_a_ref() {
+    let (an, file, _) = fixture("x = 1; x += y;");
+    assert_eq!(defs(&an, file), named(&[(Symbol, "x"), (Symbol, "x")]));
+    assert_eq!(refs(&an, file), named(&[(Symbol, "y")]));
+}
+
+#[test]
+fn def_at_and_ref_at() {
+    let (an, file, offset) =
+        fixture("MEMORY { R$0AM : ORIGIN = 0, LENGTH = 1K } SECTIONS { .d : {} > RAM }");
+    let model = an.model(file);
+    assert_eq!(model.def_at(file, offset).unwrap().name, "RAM");
+    assert!(model.ref_at(file, offset).is_none());
+
+    let (an, file, offset) =
+        fixture("MEMORY { RAM : ORIGIN = 0, LENGTH = 1K } SECTIONS { .d : {} > RAM$0 }");
+    let model = an.model(file);
+    let r = model.ref_at(file, offset).unwrap();
+    assert_eq!((r.kind, r.name.as_str()), (Region, "RAM"));
+    assert!(model.def_at(file, offset).is_none());
+
+    let (an, file, offset) = fixture("x = 1;$0  ");
+    assert!(an.model(file).def_at(file, offset).is_none());
+    assert!(an.model(file).ref_at(file, offset).is_none());
+}
+
+#[test]
+fn cursor_at_either_edge_of_a_name() {
+    for text in ["SECTIONS { .t : {} >$0RAM }", "SECTIONS { .t : {} >RAM$0 }"] {
+        let (an, file, offset) = fixture(text);
+        let r = an.model(file).ref_at(file, offset).cloned().unwrap();
+        assert_eq!((r.kind, r.name.as_str()), (Region, "RAM"));
+    }
+}
+
+#[test]
+fn def_at_is_per_file() {
+    let (an, b, offset) =
+        multi_fixture_with_cursor("//- /a.ld\nINCLUDE b.ld\n//- /b.ld\nx$0 = 1;\n");
+    assert_eq!(an.file_path(b), Path::new("/fixture/b.ld"));
+    assert_eq!(offset, TextSize::from(1));
+    let a = an.file_for_path(Path::new("/fixture/a.ld")).unwrap();
+    let model = an.model(a);
+    assert_eq!(model.def_at(b, offset).unwrap().name, "x");
+    assert!(model.def_at(a, offset).is_none());
+}
+
+#[test]
+fn include_resolved_relative() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nINCLUDE b.ld\n\
+         //- /b.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    let model = an.model(a);
+    let ram = model.defs_named(Region, "RAM").next().unwrap();
+    assert_eq!(an.file_path(ram.file), Path::new("/fixture/b.ld"));
+    assert!(an.unresolved_includes(a).is_empty());
+}
+
+#[test]
+fn include_relative_to_the_including_file() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nINCLUDE sub/b.ld\n\
+         //- /sub/b.ld\nINCLUDE \"c.ld\"\n\
+         //- /sub/c.ld\ny = 1;\n\
+         //- /c.ld\nwrong = 1;\n",
+    );
+    assert_eq!(defs(&an, a), named(&[(Symbol, "y")]));
+}
+
+#[test]
+fn include_cycle_terminates() {
+    let (an, a) = multi_fixture("//- /a.ld\nINCLUDE b.ld\nx = 1;\n//- /b.ld\nINCLUDE a.ld\n");
+    assert_eq!(an.model(a).defs_named(DefKind::Symbol, "x").count(), 1);
+    let b = an.file_for_path(Path::new("/fixture/b.ld")).unwrap();
+    assert_eq!(an.model(b).defs_named(DefKind::Symbol, "x").count(), 1);
+}
+
+#[test]
+fn include_self_terminates() {
+    let (an, a) = multi_fixture("//- /a.ld\nINCLUDE a.ld\nx = 1;\n");
+    assert_eq!(an.include_closure(a), vec![a]);
+    assert_eq!(defs(&an, a), named(&[(Symbol, "x")]));
+}
+
+#[test]
+fn include_closure_is_bidirectional() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nINCLUDE b.ld\nx = 1;\n\
+         //- /b.ld\nINCLUDE c.ld\n\
+         //- /c.ld\ny = 2;\n\
+         //- /d.ld\nz = 3;\n",
+    );
+    let id = |p: &str| an.file_for_path(Path::new(p)).unwrap();
+    let (b, c, d) = (
+        id("/fixture/b.ld"),
+        id("/fixture/c.ld"),
+        id("/fixture/d.ld"),
+    );
+
+    let closure = an.include_closure(c);
+    assert_eq!(closure[0], c);
+    let mut sorted = closure.clone();
+    sorted.sort_by_key(|f| an.file_path(*f).to_path_buf());
+    assert_eq!(sorted, vec![a, b, c]);
+    assert_eq!(an.include_closure(d), vec![d]);
+
+    // Every file of the closure sees the definitions of all of them.
+    assert_eq!(defs(&an, c), named(&[(Symbol, "x"), (Symbol, "y")]));
+    assert_eq!(defs(&an, d), named(&[(Symbol, "z")]));
+}
+
+#[test]
+fn include_uses_search_dir_of_the_file() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nSEARCH_DIR(lib)\nINCLUDE mem.ld\n\
+         //- /lib/mem.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    assert_eq!(defs(&an, a), named(&[(Region, "RAM")]));
+}
+
+#[test]
+fn include_uses_search_dir_of_the_root() {
+    // `c.ld` is neither next to `sub/b.ld` nor in a SEARCH_DIR of it, but
+    // in one of the root `main.ld`.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSEARCH_DIR(\"inc\")\nINCLUDE sub/b.ld\n\
+         //- /sub/b.ld\nINCLUDE c.ld\n\
+         //- /inc/c.ld\nfound = 1;\n",
+    );
+    assert_eq!(defs(&an, main), named(&[(Symbol, "found")]));
+    let b = an.file_for_path(Path::new("/fixture/sub/b.ld")).unwrap();
+    assert!(an.unresolved_includes(b).is_empty());
+}
+
+#[test]
+fn include_prefers_the_directory_of_the_including_file() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nSEARCH_DIR(other)\nINCLUDE x.ld\n\
+         //- /other/x.ld\nthere = 1;\n\
+         //- /x.ld\nhere = 1;\n",
+    );
+    assert_eq!(defs(&an, a), named(&[(Symbol, "here")]));
+}
+
+#[test]
+fn unresolved_includes_are_listed() {
+    let text = "INCLUDE missing.ld\nINCLUDE \"b.ld\"\nINCLUDE \"gone.ld\"\n";
+    let (an, a) = multi_fixture(&format!("//- /a.ld\n{text}//- /b.ld\n"));
+    assert_eq!(
+        an.unresolved_includes(a),
+        vec![
+            (range_of(text, "missing.ld"), "missing.ld".to_string()),
+            (range_of(text, "\"gone.ld\""), "gone.ld".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn same_path_same_id() {
+    let mut an = Analysis::default();
+    let a = an.set_file(PathBuf::from("/w/a.ld"), "x = 1;".into());
+    let again = an.set_file(PathBuf::from("/w/sub/../a.ld"), "y = 1;".into());
+    let b = an.set_file(PathBuf::from("/w/b.ld"), String::new());
+    assert_eq!(a, again);
+    assert_ne!(a, b);
+    assert_eq!(an.file_for_path(Path::new("/w/./a.ld")), Some(a));
+    assert_eq!(an.file_for_path(Path::new("/w/c.ld")), None);
+    assert_eq!(an.file_path(a), Path::new("/w/a.ld"));
+    assert_eq!(an.file_text(a), "y = 1;");
+    assert_eq!(an.parse(a).syntax_node().to_string(), "y = 1;");
+}
+
+#[test]
+fn set_file_invalidates_models() {
+    let (mut an, a) = multi_fixture("//- /a.ld\nINCLUDE b.ld\nx = 1;\n//- /b.ld\ny = 1;\n");
+    assert_eq!(defs(&an, a), named(&[(Symbol, "x"), (Symbol, "y")]));
+    let b = an.set_file(PathBuf::from("/fixture/b.ld"), "z = 1;".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "x"), (Symbol, "z")]));
+    assert_eq!(defs(&an, b), named(&[(Symbol, "x"), (Symbol, "z")]));
+    an.set_file(PathBuf::from("/fixture/a.ld"), "w = 1;".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "w")]));
+    assert_eq!(defs(&an, b), named(&[(Symbol, "z")]));
+}
+
+#[test]
+fn remove_file() {
+    let (mut an, a) = multi_fixture("//- /a.ld\nINCLUDE b.ld\nx = 1;\n//- /b.ld\ny = 1;\n");
+    let b = an.file_for_path(Path::new("/fixture/b.ld")).unwrap();
+    an.remove_file(b);
+    assert_eq!(an.file_for_path(Path::new("/fixture/b.ld")), None);
+    assert_eq!(an.file_text(b), "");
+    assert_eq!(defs(&an, a), named(&[(Symbol, "x")]));
+    assert_eq!(an.unresolved_includes(a).len(), 1);
+    assert_eq!(an.include_closure(a), vec![a]);
+
+    let again = an.set_file(PathBuf::from("/fixture/b.ld"), "y = 2;".into());
+    assert_eq!(again, b);
+    assert_eq!(defs(&an, a), named(&[(Symbol, "x"), (Symbol, "y")]));
+}
+
+#[test]
+fn include_read_from_disk() {
+    let dir = TempDir::new("include_read_from_disk");
+    let memory = dir.write(
+        "memory.x",
+        "MEMORY { FLASH : ORIGIN = 0, LENGTH = 64K }\nINCLUDE extra.x\n",
+    );
+    dir.write("extra.x", "_extra = 1;\n");
+    let mut an = Analysis::default();
+    let link = an.set_file(
+        dir.0.join("link.x"),
+        "INCLUDE memory.x\nINCLUDE device.x\nSECTIONS { .text : {} > FLASH }\n".into(),
+    );
+    let mem = an.file_for_path(&memory).expect("memory.x read from disk");
+    assert_eq!(an.file_text(mem), fs::read_to_string(&memory).unwrap());
+    assert_eq!(
+        defs(&an, link),
+        // In FileId order: link.x, then the files read for it.
+        named(&[(Section, ".text"), (Region, "FLASH"), (Symbol, "_extra")])
+    );
+    let unresolved: Vec<_> = an
+        .unresolved_includes(link)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(unresolved, vec!["device.x".to_string()]);
+}
+
+#[test]
+fn include_from_disk_via_relative_search_dir() {
+    let dir = TempDir::new("include_from_disk_via_relative_search_dir");
+    dir.write(
+        "ld/regions.ld",
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    let mut an = Analysis::default();
+    let main = an.set_file(
+        dir.0.join("main.ld"),
+        "SEARCH_DIR(ld)\nINCLUDE regions.ld\n".into(),
+    );
+    assert_eq!(defs(&an, main), named(&[(Region, "RAM")]));
+}
+
+#[test]
+fn file_in_memory_wins_over_disk_until_removed() {
+    let dir = TempDir::new("file_in_memory_wins_over_disk_until_removed");
+    let b_path = dir.write("b.ld", "on_disk = 1;\n");
+    let mut an = Analysis::default();
+    let a = an.set_file(dir.0.join("a.ld"), "INCLUDE b.ld\n".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "on_disk")]));
+
+    let b = an.set_file(b_path.clone(), "in_memory = 1;\n".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "in_memory")]));
+
+    an.remove_file(b);
+    assert_eq!(an.file_for_path(&b_path), Some(b));
+    assert_eq!(defs(&an, a), named(&[(Symbol, "on_disk")]));
+}
+
+#[test]
+fn files_read_from_disk_are_dropped_when_no_longer_included() {
+    let dir = TempDir::new("files_read_from_disk_are_dropped");
+    let b_path = dir.write("b.ld", "x = 1;\n");
+    let mut an = Analysis::default();
+    let a = an.set_file(dir.0.join("a.ld"), "INCLUDE b.ld\n".into());
+    assert!(an.file_for_path(&b_path).is_some());
+    an.set_file(dir.0.join("a.ld"), String::new());
+    assert_eq!(an.file_for_path(&b_path), None);
+    assert_eq!(an.include_closure(a), vec![a]);
+}
+
+#[test]
+fn fixture_without_cursor_starts_at_zero() {
+    let (an, file, offset) = fixture("x = 1;");
+    assert_eq!(offset, TextSize::from(0));
+    assert_eq!(an.file_path(file), Path::new("/fixture/main.ld"));
+    assert_eq!(an.file_text(file), "x = 1;");
+}
+
+#[test]
+fn analysis_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Analysis>();
+}

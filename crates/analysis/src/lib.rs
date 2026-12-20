@@ -1,0 +1,114 @@
+//! Semantic analysis of GNU ld linker scripts, independent of LSP types.
+//!
+//! Positions are byte offsets ([`TextSize`]) into the text of a file.
+
+mod model;
+mod workspace;
+
+#[cfg(test)]
+mod test_utils;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub use model::{Def, DefKind, Model, Ref};
+pub use syntax::{TextRange, TextSize};
+
+use syntax::Parse;
+use workspace::Workspace;
+
+/// A file of an [`Analysis`]. A path keeps its id for the lifetime of the
+/// analysis, also after the file is removed.
+#[derive(Copy, Clone, Eq, Hash, PartialEq, Debug)]
+pub struct FileId(u32);
+
+/// A range in a file.
+#[derive(Copy, Clone, Eq, Hash, PartialEq, Debug)]
+pub struct FileRange {
+    pub file: FileId,
+    pub range: TextRange,
+}
+
+/// The files of a workspace and what is known about them.
+#[derive(Default)]
+pub struct Analysis {
+    workspace: Workspace,
+    /// The model of each file whose model has been asked for since the
+    /// last change; the files of one include closure share one.
+    models: Mutex<HashMap<FileId, Arc<Model>>>,
+}
+
+impl Analysis {
+    /// Sets the text of the file at `path`, adding it if it is new. The
+    /// same path (after lexical normalization) always gets the same id.
+    pub fn set_file(&mut self, path: PathBuf, text: String) -> FileId {
+        let id = self.workspace.set_file(path, text);
+        self.invalidate();
+        id
+    }
+
+    /// Forgets the text given for `file`. If another file still includes
+    /// it, it is read from disk again.
+    pub fn remove_file(&mut self, file: FileId) {
+        self.workspace.remove_file(file);
+        self.invalidate();
+    }
+
+    pub fn file_path(&self, file: FileId) -> &Path {
+        self.workspace.path(file)
+    }
+
+    /// The text of `file`; empty if it was removed.
+    pub fn file_text(&self, file: FileId) -> &str {
+        self.workspace.text(file)
+    }
+
+    /// The syntax tree of `file`; that of an empty file if it was removed.
+    pub fn parse(&self, file: FileId) -> &Parse {
+        self.workspace.parse(file)
+    }
+
+    /// The file at `path`, if it is loaded: given by `set_file` or read
+    /// from disk for an `INCLUDE`.
+    pub fn file_for_path(&self, path: &Path) -> Option<FileId> {
+        self.workspace.file_for_path(path)
+    }
+
+    /// `file` first, then every file that includes it or that it includes,
+    /// directly or not, in id order.
+    pub fn include_closure(&self, file: FileId) -> Vec<FileId> {
+        self.workspace.include_closure(file)
+    }
+
+    /// The `INCLUDE`s of `file` whose file was not found: the range of
+    /// each path as written, and the path without quotes.
+    pub fn unresolved_includes(&self, file: FileId) -> Vec<(TextRange, String)> {
+        self.workspace.unresolved_includes(file)
+    }
+
+    /// The definitions and uses of names in the include closure of `file`.
+    pub fn model(&self, file: FileId) -> Arc<Model> {
+        let mut models = self.models.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(model) = models.get(&file) {
+            return Arc::clone(model);
+        }
+        // In id order, so that every file of the closure gets the same model.
+        let mut closure = self.include_closure(file);
+        closure.sort_by_key(|f| f.0);
+        let model = Arc::new(Model::build(closure.iter().map(|&f| (f, self.parse(f)))));
+        for f in closure {
+            models.insert(f, Arc::clone(&model));
+        }
+        model
+    }
+
+    fn invalidate(&mut self) {
+        self.models
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
