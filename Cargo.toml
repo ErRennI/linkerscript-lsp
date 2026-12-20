@@ -6,3 +6,8 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
