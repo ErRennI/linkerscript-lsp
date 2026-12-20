@@ -1,0 +1,201 @@
+use syntax::ast::{AstNode, Expr, Item, Script};
+use syntax::{parse, SyntaxKind};
+
+fn script(text: &str) -> Script {
+    let parse = parse(text);
+    assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+    Script::cast(parse.syntax_node()).unwrap()
+}
+
+#[test]
+fn ast_memory_region() {
+    let s = script("MEMORY { RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K }");
+    let r = s.memory_regions().next().unwrap();
+    assert_eq!(r.name().unwrap().text(), "RAM");
+    assert_eq!(r.attrs().as_deref(), Some("xrw"));
+    assert!(matches!(r.origin(), Some(Expr::Literal(_))));
+    assert!(matches!(r.length(), Some(Expr::Literal(_))));
+}
+
+#[test]
+fn ast_memory_region_without_attrs() {
+    let s = script("MEMORY { ROM : o = 0, l = 1K }");
+    let r = s.memory_regions().next().unwrap();
+    assert_eq!(r.name().unwrap().text(), "ROM");
+    assert_eq!(r.attrs(), None);
+}
+
+#[test]
+fn ast_output_section_regions() {
+    let s = script("SECTIONS { .data : {} >RAM AT> FLASH :text :data }");
+    let sec = s.output_sections().next().unwrap();
+    assert_eq!(sec.name().unwrap().text(), ".data");
+    assert_eq!(sec.region().unwrap().text(), "RAM");
+    assert_eq!(sec.lma_region().unwrap().text(), "FLASH");
+    let phdrs: Vec<_> = sec.phdrs().map(|p| p.text()).collect();
+    assert_eq!(phdrs, ["text", "data"]);
+    assert!(sec.body().is_some());
+}
+
+#[test]
+fn ast_overlay_sections_are_not_output_sections() {
+    let s = script("SECTIONS { .a : {} OVERLAY 0x1000 : { .o1 { *(.x) } .o2 { *(.y) } } }");
+    let names: Vec<_> = s
+        .output_sections()
+        .map(|o| o.name().unwrap().text())
+        .collect();
+    assert_eq!(names, [".a"]);
+    let overlay = s
+        .syntax()
+        .descendants()
+        .find_map(syntax::ast::Overlay::cast)
+        .unwrap();
+    let o: Vec<_> = overlay
+        .sections()
+        .map(|o| o.name().unwrap().text())
+        .collect();
+    assert_eq!(o, [".o1", ".o2"]);
+}
+
+#[test]
+fn ast_assignments() {
+    let s = script("a = 1; PROVIDE(b = a + 2); HIDDEN(c = b); d += 1; . = 4;");
+    let items: Vec<_> = s.items().collect();
+    assert_eq!(items.len(), 5);
+    let Item::Assignment(a) = &items[0] else {
+        panic!()
+    };
+    assert_eq!(a.target().unwrap().text(), "a");
+    assert_eq!(a.op().unwrap().kind(), SyntaxKind::EQ);
+    assert!(matches!(a.value(), Some(Expr::Literal(_))));
+    assert!(!a.is_provide() && !a.is_hidden());
+    let Item::Provide(p) = &items[1] else {
+        panic!()
+    };
+    let b = p.assignment().unwrap();
+    assert!(b.is_provide() && !b.is_hidden());
+    assert!(matches!(b.value(), Some(Expr::Bin(_))));
+    let Item::Provide(p) = &items[2] else {
+        panic!()
+    };
+    assert!(p.assignment().unwrap().is_hidden());
+    let Item::Assignment(d) = &items[3] else {
+        panic!()
+    };
+    assert_eq!(d.op().unwrap().kind(), SyntaxKind::PLUS_EQ);
+    let Item::Assignment(dot) = &items[4] else {
+        panic!()
+    };
+    assert!(dot.target().is_none());
+    assert!(dot.target_is_dot());
+}
+
+#[test]
+fn ast_exprs() {
+    let s = script("x = a ? f(1, b) : -(2 * 3);");
+    let Item::Assignment(a) = s.items().next().unwrap() else {
+        panic!()
+    };
+    let Some(Expr::Ternary(t)) = a.value() else {
+        panic!()
+    };
+    assert!(matches!(t.condition(), Some(Expr::NameRef(_))));
+    let Some(Expr::Call(c)) = t.then_branch() else {
+        panic!()
+    };
+    assert_eq!(c.func_name(), "f");
+    assert_eq!(c.args().count(), 2);
+    let Some(Expr::Prefix(p)) = t.else_branch() else {
+        panic!()
+    };
+    assert_eq!(p.op().unwrap().kind(), SyntaxKind::MINUS);
+    let Some(Expr::Paren(paren)) = p.operand() else {
+        panic!()
+    };
+    let Some(Expr::Bin(bin)) = paren.inner() else {
+        panic!()
+    };
+    assert_eq!(bin.op().unwrap().kind(), SyntaxKind::STAR);
+    assert!(matches!(bin.lhs(), Some(Expr::Literal(_))));
+    assert!(matches!(bin.rhs(), Some(Expr::Literal(_))));
+}
+
+#[test]
+fn ast_include_and_region_alias() {
+    let s = script("INCLUDE ../x/mem.ld\nINCLUDE \"quoted.ld\"\nREGION_ALIAS(\"TEXT\", ROM)");
+    let items: Vec<_> = s.items().collect();
+    let Item::Include(i) = &items[0] else {
+        panic!()
+    };
+    assert_eq!(i.path().as_deref(), Some("../x/mem.ld"));
+    let Item::Include(i) = &items[1] else {
+        panic!()
+    };
+    assert_eq!(i.path().as_deref(), Some("quoted.ld"));
+    let Item::RegionAlias(r) = &items[2] else {
+        panic!()
+    };
+    assert_eq!(r.alias().unwrap().text(), "TEXT");
+    assert_eq!(r.region().unwrap().text(), "ROM");
+}
+
+#[test]
+fn ast_phdr_and_version() {
+    let s = script("PHDRS { text PT_LOAD ; } VERSION { V2 { global: a; } V1; }");
+    assert_eq!(s.phdrs().next().unwrap().name().unwrap().text(), "text");
+    let v = s.version_nodes().next().unwrap();
+    assert_eq!(v.name().unwrap().text(), "V2");
+    assert_eq!(v.dependency().unwrap().text(), "V1");
+}
+
+#[test]
+fn assert_as_expression() {
+    for text in [
+        "SECTIONS { . = ASSERT(. <= 0x1000, \"too big\"); }",
+        "x = ASSERT(1, \"m\");",
+        "SECTIONS { .a : { x = 1 + ASSERT(1, \"m\"); } }",
+    ] {
+        let s = script(text);
+        let call = s
+            .syntax()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::CALL_EXPR)
+            .unwrap_or_else(|| panic!("no CALL_EXPR in {text}"));
+        let call = syntax::ast::CallExpr::cast(call).unwrap();
+        assert_eq!(call.func_name(), "ASSERT");
+        assert_eq!(call.args().count(), 2);
+    }
+}
+
+#[test]
+fn top_level_assert_is_still_a_command() {
+    let s = script("ASSERT(1, \"m\");");
+    assert!(s
+        .syntax()
+        .descendants()
+        .any(|n| n.kind() == SyntaxKind::ASSERT_CMD));
+}
+
+#[test]
+fn glob_section_patterns() {
+    let s = script(
+        "SECTIONS { .text : { *(.text .text.*) KEEP(*(.init_array.*)) *(.text.[ab]*) } .rodata : { *(.rodata .rodata.*) } }",
+    );
+    let pats: Vec<String> = s
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::SECTION_PATTERN)
+        .map(|n| n.text().to_string())
+        .collect();
+    assert_eq!(
+        pats,
+        [
+            ".text",
+            ".text.*",
+            ".init_array.*",
+            ".text.[ab]*",
+            ".rodata",
+            ".rodata.*"
+        ]
+    );
+}

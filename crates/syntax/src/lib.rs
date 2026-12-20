@@ -1,5 +1,6 @@
 //! Syntax tree, lexer and parser for GNU ld linker scripts.
 
+pub mod ast;
 mod grammar;
 mod kind;
 mod lexer;

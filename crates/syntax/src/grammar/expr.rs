@@ -159,6 +159,9 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
             p.expect(R_PAREN);
             Some(m.complete(p, PAREN_EXPR))
         }
+        // `ASSERT(expr, "msg")` is a function in expression position, as in
+        // `. = ASSERT(...);`; a top-level `ASSERT` is a command instead.
+        IDENT if p.current_text() == "ASSERT" && p.nth(1) == L_PAREN => Some(call_expr(p)),
         // A command keyword here means the expression was left unfinished.
         IDENT if !super::at_command_start(p) => Some(if p.nth(1) == L_PAREN {
             call_expr(p)
