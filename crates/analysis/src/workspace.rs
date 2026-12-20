@@ -99,7 +99,8 @@ impl File {
 
     /// What the file is parsed as when no `INCLUDE` names it: a script,
     /// unless it has syntax errors as one, does not start with the keyword
-    /// of a top-level command, and parses without errors as the inside of
+    /// of a top-level command (statements such as `INCLUDE` and `PROVIDE`
+    /// aside), and parses without errors as the inside of
     /// a `MEMORY` block, a `SECTIONS` block or an output section (tried in
     /// this order) with something in it found only there (see
     /// [`holds_block_content`]). Such a file is most likely included in
@@ -156,13 +157,22 @@ impl File {
     }
 }
 
+/// Statements written the same at the top level and inside blocks, which
+/// a fragment may start with.
+const BLOCK_STATEMENTS: &[&str] = &["INCLUDE", "PROVIDE", "PROVIDE_HIDDEN", "HIDDEN", "ASSERT"];
+
 /// Whether the first token of `root`, comments aside, is the keyword of a
-/// top-level command, such as `SECTIONS` or `ENTRY`.
+/// top-level command, such as `SECTIONS` or `ENTRY`, other than one of
+/// [`BLOCK_STATEMENTS`].
 fn starts_with_command(root: &SyntaxNode) -> bool {
     root.descendants_with_tokens()
         .filter_map(|e| e.into_token())
         .find(|t| !t.kind().is_trivia())
-        .is_some_and(|t| t.kind() == SyntaxKind::IDENT && syntax::is_top_level_keyword(t.text()))
+        .is_some_and(|t| {
+            t.kind() == SyntaxKind::IDENT
+                && syntax::is_top_level_keyword(t.text())
+                && !BLOCK_STATEMENTS.contains(&t.text())
+        })
 }
 
 /// Whether `root`, a file parsed as the inside of a block of `kind`, holds

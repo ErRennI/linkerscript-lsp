@@ -86,7 +86,9 @@ impl Analysis {
     /// as GNU ld reads it. When `INCLUDE`s in different blocks name it, the
     /// first one in the file with the lowest id decides. A file that no
     /// `INCLUDE` names is a script, unless it has syntax errors as one,
-    /// does not start with a top-level command keyword, and parses without
+    /// does not start with the keyword of a top-level command other than
+    /// `INCLUDE`, `PROVIDE`, `PROVIDE_HIDDEN`, `HIDDEN` and `ASSERT`
+    /// (allowed in blocks too), and parses without
     /// errors as the inside of a `MEMORY` block, a `SECTIONS` block or an
     /// output section (tried in this order), holding something found only
     /// there (a memory region; an output section or `OVERLAY`; an input

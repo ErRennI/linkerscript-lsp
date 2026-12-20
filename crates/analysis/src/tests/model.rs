@@ -707,9 +707,39 @@ fn half_typed_command_alone_is_a_script() {
 
 #[test]
 fn file_starting_with_a_top_level_keyword_is_a_script() {
-    // As a section body, `INCLUDE` and the input section parse fine.
-    let (an, file, _) = fixture("/* lead */ INCLUDE other.ld\n*(.text)\n");
-    assert_eq!(an.fragment_kind(file), FragmentKind::Script);
+    // As a section body, the keyword reads as a file name and the input
+    // section parses fine.
+    for text in ["/* lead */ ENTRY\n*(.text)\n", "SECTIONS\n*(.text)\n"] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(an.fragment_kind(file), FragmentKind::Script, "{text:?}");
+    }
+}
+
+/// Statements allowed both at the top level and inside blocks do not mark
+/// a script.
+#[test]
+fn fragment_may_start_with_a_statement() {
+    for (text, kind) in [
+        (
+            "PROVIDE(__start = .);\n.text : { *(.text) }\n",
+            FragmentKind::SectionsBody,
+        ),
+        (
+            "INCLUDE base.ld\nFLASH (rx) : ORIGIN = 0, LENGTH = 1K\n",
+            FragmentKind::MemoryBody,
+        ),
+        (
+            "PROVIDE_HIDDEN(__a = .);\nHIDDEN(__b = .);\n*(.text)\n",
+            FragmentKind::OutputSectionBody,
+        ),
+        (
+            "ASSERT(1, \"m\")\n.text : { *(.text) }\n",
+            FragmentKind::SectionsBody,
+        ),
+    ] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(an.fragment_kind(file), kind, "{text:?}");
+    }
 }
 
 #[test]

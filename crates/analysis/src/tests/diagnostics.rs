@@ -839,6 +839,20 @@ fn half_typed_command_alone_reports_its_syntax_error() {
 }
 
 #[test]
+fn standalone_fragment_starting_with_a_statement() {
+    let (an, file, _) = fixture("PROVIDE(__start = .);\n.text : { *(.text) }\n");
+    assert_eq!(an.fragment_kind(file), FragmentKind::SectionsBody);
+    let d = diagnostics(&an, file);
+    assert!(d.is_empty(), "{d:#?}");
+
+    let (an, file, _) = fixture("INCLUDE base.ld\nFLASH (rx) : ORIGIN = 0, LENGTH = 1K\n");
+    assert_eq!(an.fragment_kind(file), FragmentKind::MemoryBody);
+    let d = diagnostics(&an, file);
+    assert_eq!(codes(&d), ["include-not-found"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+}
+
+#[test]
 fn half_typed_code_reports_once_and_goes_on() {
     let d = diags("MEMORY { RAM : o = 0, l = 1K }\nSECTIONS { .text : { *(.text\n");
     assert_eq!(codes(&d), ["syntax"], "{d:#?}");
