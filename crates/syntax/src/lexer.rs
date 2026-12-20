@@ -104,7 +104,7 @@ fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
             .unwrap_or(rest.len());
         return (IDENT, len);
     }
-    if let Some((op, kind)) = OPERATORS.iter().find(|(op, _)| rest.starts_with(op)) {
+    if let Some((op, kind)) = operator(rest) {
         return (*kind, op.len());
     }
     // Consecutive characters that start no valid token form one ERROR token.
@@ -122,7 +122,17 @@ fn starts_token(rest: &str) -> bool {
         || c == '"'
         || c.is_ascii_digit()
         || is_ident_start(c)
-        || OPERATORS.iter().any(|(op, _)| rest.starts_with(op))
+        || operator(rest).is_some()
+}
+
+/// The operator of [`OPERATORS`] at the start of `rest`, if any: the first
+/// in the table that `rest` starts with. The first byte is compared before
+/// the whole operator, which saves comparing most of the table.
+fn operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
+    let first = *rest.as_bytes().first()?;
+    OPERATORS
+        .iter()
+        .find(|(op, _)| op.as_bytes()[0] == first && rest.starts_with(op))
 }
 
 /// Splits `text` into tokens covering every byte. Never panics.

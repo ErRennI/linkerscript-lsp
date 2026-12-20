@@ -359,6 +359,9 @@ pub(crate) fn build_tree(
     };
     let mut depth = 0usize;
     let mut events = events;
+    // The kinds of the nodes a `Start` opens, innermost first; kept across
+    // events so as not to allocate for each node.
+    let mut kinds: Vec<SyntaxKind> = Vec::new();
     for i in 0..events.len() {
         let event = std::mem::replace(
             &mut events[i],
@@ -373,7 +376,9 @@ pub(crate) fn build_tree(
                 forward_parent,
             } => {
                 // Follow the chain of wrapping nodes; they open outermost first.
-                let mut kinds = vec![kind];
+                // A marker that was never completed (a grammar bug) adds no node.
+                kinds.clear();
+                kinds.extend(kind);
                 let mut next = forward_parent;
                 while let Some(j) = next {
                     let Event::Start {
@@ -389,16 +394,14 @@ pub(crate) fn build_tree(
                     else {
                         unreachable!("forward parent is a Start event");
                     };
-                    kinds.push(kind);
+                    kinds.extend(kind);
                     next = forward_parent;
                 }
-                // A marker that was never completed (a grammar bug) adds no node.
-                let kinds: Vec<_> = kinds.into_iter().rev().flatten().collect();
                 // The root starts before any token, so leading trivia ends up inside it.
                 if depth > 0 && !kinds.is_empty() {
                     sink.eat_trivia();
                 }
-                for kind in kinds {
+                for &kind in kinds.iter().rev() {
                     sink.builder.start_node(kind.into());
                     depth += 1;
                 }
