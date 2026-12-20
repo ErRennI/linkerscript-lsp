@@ -1,0 +1,217 @@
+//! Conversion between byte offsets and LSP positions.
+
+use analysis::{TextRange, TextSize};
+use tower_lsp_server::ls_types::{Position, Range};
+
+/// What the `character` of an LSP position counts, as negotiated with the
+/// client at initialization.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PositionEncoding {
+    /// Bytes of UTF-8.
+    Utf8,
+    /// UTF-16 code units, the LSP default.
+    #[default]
+    Utf16,
+}
+
+impl PositionEncoding {
+    /// How many units `text` takes.
+    pub fn width(self, text: &str) -> u32 {
+        let units = match self {
+            PositionEncoding::Utf8 => text.len(),
+            PositionEncoding::Utf16 => text.encode_utf16().count(),
+        };
+        // A text has at most `u32::MAX` bytes, as offsets are `u32`.
+        units as u32
+    }
+
+    fn char_width(self, c: char) -> u32 {
+        match self {
+            PositionEncoding::Utf8 => c.len_utf8() as u32,
+            PositionEncoding::Utf16 => c.len_utf16() as u32,
+        }
+    }
+}
+
+/// Where the lines of a text start, to convert offsets in it to positions
+/// and back. Lines end with `\n`, `\r\n` or `\r`, as LSP counts them.
+pub struct LineIndex<'a> {
+    text: &'a str,
+    encoding: PositionEncoding,
+    /// The offset of the start of each line; the first is 0.
+    line_starts: Vec<TextSize>,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(text: &'a str, encoding: PositionEncoding) -> LineIndex<'a> {
+        let mut line_starts = vec![TextSize::from(0)];
+        let bytes = text.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            let ends_line = b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+            if ends_line {
+                line_starts.push(TextSize::from(i as u32 + 1));
+            }
+        }
+        LineIndex {
+            text,
+            encoding,
+            line_starts,
+        }
+    }
+
+    pub fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// The position of `offset`. An offset past the end of the text is
+    /// taken as the end, one inside a character as the start of it.
+    pub fn position(&self, offset: TextSize) -> Position {
+        let offset = self.char_start(offset);
+        let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
+        let start = self.line_starts[line];
+        let character = self
+            .encoding
+            .width(&self.text[TextRange::new(start, offset)]);
+        Position::new(line as u32, character)
+    }
+
+    /// The offset of `position`, never failing on positions a stale client
+    /// sends: a character past the end of its line is taken as the end of
+    /// the line (before its line break), a line past the last one as the
+    /// end of the text, and a position inside a character as the start of
+    /// it.
+    pub fn offset(&self, position: Position) -> TextSize {
+        let Some(&start) = self.line_starts.get(position.line as usize) else {
+            return TextSize::of(self.text);
+        };
+        let end = self
+            .line_starts
+            .get(position.line as usize + 1)
+            .copied()
+            .unwrap_or_else(|| TextSize::of(self.text));
+        let line = self.text[TextRange::new(start, end)].trim_end_matches(['\n', '\r']);
+        let mut units = 0;
+        for (i, c) in line.char_indices() {
+            units += self.encoding.char_width(c);
+            if units > position.character {
+                return start + TextSize::from(i as u32);
+            }
+        }
+        start + TextSize::of(line)
+    }
+
+    pub fn range(&self, range: TextRange) -> Range {
+        Range::new(self.position(range.start()), self.position(range.end()))
+    }
+
+    /// How many units of the encoding `range` takes.
+    pub fn width(&self, range: TextRange) -> u32 {
+        let range = TextRange::new(self.char_start(range.start()), self.char_start(range.end()));
+        self.encoding.width(&self.text[range])
+    }
+
+    /// `offset` within the text, moved back to the start of the character
+    /// it is in.
+    fn char_start(&self, offset: TextSize) -> TextSize {
+        let mut offset = usize::from(offset).min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        TextSize::from(offset as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offset_of(text: &str, needle: &str) -> TextSize {
+        TextSize::try_from(text.find(needle).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn utf16_after_non_ascii() {
+        let text = "/* ğ🙂 */\nRAM";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        let r = offset_of(text, "RAM");
+        assert_eq!(index.position(r), Position::new(1, 0));
+        assert_eq!(index.offset(Position::new(1, 0)), r);
+        // `ğ` is one UTF-16 unit, `🙂` two.
+        let after_emoji = offset_of(text, " */");
+        assert_eq!(index.position(after_emoji), Position::new(0, 6));
+        assert_eq!(index.offset(Position::new(0, 6)), after_emoji);
+        assert_eq!(index.position(TextSize::of(text)), Position::new(1, 3));
+    }
+
+    #[test]
+    fn utf8_counts_bytes() {
+        let text = "/* ğ🙂 */\nRAM";
+        let index = LineIndex::new(text, PositionEncoding::Utf8);
+        let after_emoji = offset_of(text, " */");
+        assert_eq!(index.position(after_emoji), Position::new(0, 9));
+        assert_eq!(index.offset(Position::new(0, 9)), after_emoji);
+        assert_eq!(
+            index.offset(Position::new(1, 2)),
+            offset_of(text, "RAM") + TextSize::from(2)
+        );
+    }
+
+    #[test]
+    fn positions_inside_a_character_go_to_its_start() {
+        let text = "a🙂b";
+        let emoji = TextSize::from(1);
+        let utf16 = LineIndex::new(text, PositionEncoding::Utf16);
+        assert_eq!(utf16.offset(Position::new(0, 2)), emoji);
+        let utf8 = LineIndex::new(text, PositionEncoding::Utf8);
+        assert_eq!(utf8.offset(Position::new(0, 3)), emoji);
+        assert_eq!(utf8.position(TextSize::from(3)), Position::new(0, 1));
+    }
+
+    #[test]
+    fn out_of_range_positions_are_clamped() {
+        let text = "ab\r\ncd\n";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        // Past the end of a line: its end, before the line break.
+        assert_eq!(index.offset(Position::new(0, 99)), TextSize::from(2));
+        assert_eq!(index.offset(Position::new(1, 99)), TextSize::from(6));
+        // The empty last line, and lines past it: the end of the text.
+        assert_eq!(index.offset(Position::new(2, 0)), TextSize::from(7));
+        assert_eq!(index.offset(Position::new(2, 5)), TextSize::from(7));
+        assert_eq!(index.offset(Position::new(1000, 1000)), TextSize::from(7));
+        // Offsets past the end of the text: the end.
+        assert_eq!(index.position(TextSize::from(100)), Position::new(2, 0));
+    }
+
+    #[test]
+    fn every_line_break_ends_a_line() {
+        let text = "a\nb\r\nc\rd";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        for (line, needle) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let offset = offset_of(text, needle);
+            assert_eq!(index.position(offset), Position::new(line as u32, 0));
+            assert_eq!(index.offset(Position::new(line as u32, 0)), offset);
+        }
+        // `\r\n` is one line break: its `\n` is still on the line of `b`.
+        assert_eq!(index.position(TextSize::from(4)), Position::new(1, 2));
+    }
+
+    #[test]
+    fn empty_text() {
+        let index = LineIndex::new("", PositionEncoding::Utf16);
+        assert_eq!(index.position(TextSize::from(0)), Position::new(0, 0));
+        assert_eq!(index.offset(Position::new(3, 4)), TextSize::from(0));
+    }
+
+    #[test]
+    fn width_of_ranges() {
+        let text = "x 🙂ğ y";
+        let range = TextRange::new(TextSize::from(2), TextSize::from(8));
+        assert_eq!(
+            LineIndex::new(text, PositionEncoding::Utf16).width(range),
+            3
+        );
+        assert_eq!(LineIndex::new(text, PositionEncoding::Utf8).width(range), 6);
+        assert_eq!(PositionEncoding::Utf16.width("ğ🙂"), 3);
+        assert_eq!(PositionEncoding::Utf8.width("ğ🙂"), 6);
+    }
+}

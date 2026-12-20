@@ -1,0 +1,775 @@
+//! End-to-end tests: the `linkerscript-lsp` binary driven over stdio with
+//! JSON-RPC messages framed by `Content-Length` headers.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_linkerscript-lsp");
+
+/// How long to wait for any message of the server.
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+const URI: &str = "file:///project/main.ld";
+
+/// A client talking to a running server.
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    messages: Receiver<Value>,
+    /// Notifications received while waiting for something else.
+    pending: VecDeque<Value>,
+    /// The requests the server sent; each was answered with `null`.
+    server_requests: Vec<Value>,
+    next_id: i64,
+}
+
+impl Client {
+    fn spawn() -> Client {
+        let mut child = Command::new(BIN)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, messages) = mpsc::channel();
+        thread::spawn(move || read_messages(stdout, tx));
+        Client {
+            child,
+            stdin,
+            messages,
+            pending: VecDeque::new(),
+            server_requests: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// A server initialized with the client `capabilities`, and the result
+    /// of `initialize`.
+    fn start(capabilities: Value) -> (Client, Value) {
+        let mut client = Client::spawn();
+        let result = client.request(
+            "initialize",
+            json!({ "processId": null, "rootUri": null, "capabilities": capabilities }),
+        );
+        client.notify("initialized", json!({}));
+        (client, result)
+    }
+
+    fn send(&mut self, message: Value) {
+        let body = message.to_string();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    /// The response to the request `method`.
+    fn response(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let message = self.receive();
+            if message.get("method").is_none() && message["id"] == id {
+                return message;
+            }
+            self.pending.push_back(message);
+        }
+    }
+
+    /// The result of the request `method`, which must succeed.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let response = self.response(method, params);
+        assert!(
+            response.get("error").is_none(),
+            "`{method}` failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    /// The next message of the server. Requests to the client are recorded
+    /// and answered with `null`.
+    fn next_message(&mut self) -> Value {
+        let message = match self.messages.recv_timeout(TIMEOUT) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => panic!("no message from the server in time"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the server closed its output"),
+        };
+        if is_request(&message) {
+            let id = message["id"].clone();
+            self.server_requests.push(message.clone());
+            self.send(json!({ "jsonrpc": "2.0", "id": id, "result": null }));
+        }
+        message
+    }
+
+    /// The next message of the server that is no request to the client.
+    fn receive(&mut self) -> Value {
+        loop {
+            let message = self.next_message();
+            if !is_request(&message) {
+                return message;
+            }
+        }
+    }
+
+    /// The parameters of the first notification `method` for which `matches`
+    /// holds, among those received so far and then the next ones.
+    fn notification(&mut self, method: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let is_it = |m: &Value| m["method"] == method && matches(&m["params"]);
+        if let Some(i) = self.pending.iter().position(is_it) {
+            return self.pending.remove(i).unwrap()["params"].clone();
+        }
+        loop {
+            let message = self.receive();
+            if is_it(&message) {
+                return message["params"].clone();
+            }
+            self.pending.push_back(message);
+        }
+    }
+
+    /// The first request `method` the server sent.
+    fn server_request(&mut self, method: &str) -> Value {
+        loop {
+            if let Some(request) = self.server_requests.iter().find(|r| r["method"] == method) {
+                return request.clone();
+            }
+            let message = self.next_message();
+            if !is_request(&message) {
+                self.pending.push_back(message);
+            }
+        }
+    }
+
+    /// The diagnostics of the next `publishDiagnostics` for `uri`.
+    fn diagnostics(&mut self, uri: &str) -> Vec<Value> {
+        let params = self.notification("textDocument/publishDiagnostics", |p| p["uri"] == uri);
+        params["diagnostics"].as_array().unwrap().clone()
+    }
+
+    fn open(&mut self, uri: &str, text: &str) {
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": { "uri": uri, "languageId": "linkerscript", "version": 1, "text": text }
+            }),
+        );
+    }
+
+    fn change(&mut self, uri: &str, version: i32, text: &str) {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        );
+    }
+
+    /// Waits for the server to exit, without closing its input.
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the server did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Whether `message` is a request (with an id), not a response or a
+/// notification.
+fn is_request(message: &Value) -> bool {
+    message.get("method").is_some() && message.get("id").is_some()
+}
+
+fn read_messages(stdout: ChildStdout, tx: Sender<Value>) {
+    let mut reader = BufReader::new(stdout);
+    while let Some(message) = read_message(&mut reader) {
+        if tx.send(message).is_err() {
+            break;
+        }
+    }
+}
+
+/// The next message, `None` at the end of the output.
+fn read_message(reader: &mut impl BufRead) -> Option<Value> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            length = Some(value.trim().parse::<usize>().ok()?);
+        }
+    }
+    let mut body = vec![0; length?];
+    reader.read_exact(&mut body).ok()?;
+    Some(serde_json::from_slice(&body).expect("a message is JSON"))
+}
+
+fn position(line: u32, character: u32) -> Value {
+    json!({ "line": line, "character": character })
+}
+
+fn at(uri: &str, line: u32, character: u32) -> Value {
+    json!({ "textDocument": { "uri": uri }, "position": position(line, character) })
+}
+
+fn labels(completion: &Value) -> Vec<String> {
+    let items = completion
+        .get("items")
+        .unwrap_or(completion)
+        .as_array()
+        .expect("completion items");
+    items
+        .iter()
+        .map(|i| i["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A fresh directory for the files of `test`.
+fn test_dir(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn file_uri(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+const UNDEFINED_REGION: &str = "\
+MEMORY
+{
+    FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
+    RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
+}
+SECTIONS
+{
+    .text : { *(.text) } >FLSH
+}
+";
+
+#[test]
+fn version_flag() {
+    let output = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("linkerscript-lsp {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .contains("--version"));
+    let unknown = Command::new(BIN).arg("--bogus").output().unwrap();
+    assert!(!unknown.status.success());
+}
+
+#[test]
+fn initialize_and_diagnostics() {
+    let (mut client, result) = Client::start(json!({}));
+    let capabilities = &result["capabilities"];
+    assert_eq!(capabilities["hoverProvider"], true);
+    assert_eq!(capabilities["positionEncoding"], "utf-16");
+    // Full text synchronization.
+    assert_eq!(capabilities["textDocumentSync"]["change"], 1);
+    assert_eq!(
+        capabilities["completionProvider"]["triggerCharacters"],
+        json!([">", "(", ":", "."])
+    );
+    assert_eq!(
+        capabilities["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+    for provider in [
+        "definitionProvider",
+        "referencesProvider",
+        "renameProvider",
+        "documentSymbolProvider",
+        "workspaceSymbolProvider",
+        "foldingRangeProvider",
+        "documentFormattingProvider",
+        "inlayHintProvider",
+    ] {
+        assert!(
+            capabilities[provider] == true || capabilities[provider].is_object(),
+            "{provider}: {capabilities}"
+        );
+    }
+    assert_eq!(
+        capabilities["semanticTokensProvider"]["full"], true,
+        "{capabilities}"
+    );
+    assert_eq!(result["serverInfo"]["name"], "linkerscript-lsp");
+
+    client.open(URI, UNDEFINED_REGION);
+    let diagnostics = client.diagnostics(URI);
+    let undefined = diagnostics
+        .iter()
+        .find(|d| d["code"] == "undefined-region")
+        .unwrap_or_else(|| panic!("no undefined-region in {diagnostics:?}"));
+    assert_eq!(undefined["source"], "linkerscript");
+    assert_eq!(
+        undefined["range"],
+        json!({ "start": position(7, 26), "end": position(7, 30) })
+    );
+}
+
+#[test]
+fn closing_a_document_clears_its_diagnostics() {
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, UNDEFINED_REGION);
+    assert!(!client.diagnostics(URI).is_empty());
+    client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+}
+
+#[test]
+fn diagnostics_follow_changes() {
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, UNDEFINED_REGION);
+    assert!(client
+        .diagnostics(URI)
+        .iter()
+        .any(|d| d["code"] == "undefined-region"));
+    client.change(URI, 2, &UNDEFINED_REGION.replace("FLSH", "FLASH"));
+    let params = client.notification("textDocument/publishDiagnostics", |p| p["uri"] == URI);
+    assert_eq!(params["version"], 2);
+    assert_eq!(params["diagnostics"], json!([]));
+}
+
+#[test]
+fn changes_to_an_open_included_file_update_its_includers() {
+    let memory_uri = "file:///project/memory.ld";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(
+        memory_uri,
+        "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    client.open(
+        URI,
+        "INCLUDE memory.ld\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    client.change(
+        memory_uri,
+        2,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    let diagnostics = client.diagnostics(URI);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "undefined-region");
+}
+
+#[test]
+fn position_encoding_is_negotiated() {
+    // Comments with `ğ` (2 bytes, 1 UTF-16 unit) and `🙂` (4 bytes, 2 units)
+    // before a region and a diagnostic on the same lines.
+    let text = "\
+MEMORY
+{
+    /* ğ🙂 */ FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
+}
+SECTIONS
+{
+    .text : { *(.text) } /* ğ🙂 */ >FLSH
+}
+";
+    // The width of `/* ğ🙂 */ ` in each encoding.
+    for (encodings, name, comment) in [
+        (json!(null), "utf-16", 10),
+        (json!(["utf-8", "utf-16"]), "utf-8", 13),
+    ] {
+        let (mut client, result) = Client::start(json!({
+            "general": { "positionEncodings": encodings }
+        }));
+        assert_eq!(result["capabilities"]["positionEncoding"], name);
+        client.open(URI, text);
+        let diagnostics = client.diagnostics(URI);
+        let flsh = 25 + comment + 1;
+        assert_eq!(
+            diagnostics[0]["range"],
+            json!({ "start": position(6, flsh), "end": position(6, flsh + 4) }),
+            "{name}"
+        );
+        let flash = 4 + comment;
+        let hover = client.request("textDocument/hover", at(URI, 2, flash + 1));
+        assert_eq!(
+            hover["range"],
+            json!({ "start": position(2, flash), "end": position(2, flash + 5) }),
+            "{name}"
+        );
+    }
+}
+
+const REGIONS: &str = "\
+MEMORY
+{
+    RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
+    \"CC RAM\" (rw) : ORIGIN = 0x10000000, LENGTH = 64K
+}
+SECTIONS
+{
+    .data : { *(.data) } >
+}
+";
+
+#[test]
+fn completion_roundtrip() {
+    let (mut client, _) = Client::start(json!({
+        "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } }
+    }));
+    client.open(URI, REGIONS);
+    let completion = client.request("textDocument/completion", at(URI, 7, 26));
+    let found = labels(&completion);
+    assert!(found.contains(&"RAM".to_string()), "{found:?}");
+    assert!(found.contains(&"CC RAM".to_string()), "{found:?}");
+
+    // A quoted name replaces the word typed so far.
+    client.change(URI, 2, &REGIONS.replace("} >\n", "} >CC\n"));
+    let completion = client.request("textDocument/completion", at(URI, 7, 28));
+    let items = completion.get("items").unwrap_or(&completion);
+    let quoted = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "CC RAM")
+        .unwrap_or_else(|| panic!("no `CC RAM` in {completion}"));
+    assert_eq!(
+        quoted["textEdit"],
+        json!({
+            "range": { "start": position(7, 26), "end": position(7, 28) },
+            "newText": "\"CC RAM\""
+        })
+    );
+    assert_eq!(quoted["filterText"], "\"CC RAM\"");
+    assert_eq!(quoted["kind"], 9, "a region is a module");
+}
+
+#[test]
+fn hover_roundtrip() {
+    let text = "SECTIONS\n{\n    .vectors : { KEEP(*(.vectors)) }\n}\n";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, text);
+    let hover = client.request("textDocument/hover", at(URI, 2, 21));
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let value = hover["contents"]["value"].as_str().unwrap();
+    assert!(value.starts_with("```ld\nKEEP("), "{value}");
+    assert_eq!(
+        hover["range"],
+        json!({ "start": position(2, 17), "end": position(2, 21) })
+    );
+    // Nothing to show on whitespace.
+    let nothing = client.request("textDocument/hover", at(URI, 2, 1));
+    assert_eq!(nothing, Value::Null);
+}
+
+#[test]
+fn formatting_roundtrip() {
+    let text = "SECTIONS{\n.text:{*(.text)}\n}\n";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, text);
+    let options = json!({ "tabSize": 4, "insertSpaces": true });
+    let edits = client.request(
+        "textDocument/formatting",
+        json!({ "textDocument": { "uri": URI }, "options": options }),
+    );
+    assert_eq!(
+        edits,
+        json!([{
+            "range": { "start": position(0, 0), "end": position(3, 0) },
+            "newText": "SECTIONS {\n    .text: {\n        *(.text)\n    }\n}\n"
+        }])
+    );
+    // Formatted text needs no edits.
+    let formatted = edits[0]["newText"].as_str().unwrap().to_string();
+    client.change(URI, 2, &formatted);
+    let edits = client.request(
+        "textDocument/formatting",
+        json!({ "textDocument": { "uri": URI }, "options": options }),
+    );
+    assert_eq!(edits, json!([]));
+}
+
+const FEATURES: &str = "\
+MEMORY
+{
+    FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
+}
+SECTIONS
+{
+    .text :
+    {
+        KEEP(*(.vectors))
+        . = ALIGN(4);
+    } > FLASH
+}
+";
+
+#[test]
+fn every_feature_answers() {
+    let (mut client, _) = Client::start(json!({
+        "textDocument": { "rename": { "prepareSupport": true } }
+    }));
+    client.open(URI, FEATURES);
+    let flash_def = json!({ "start": position(2, 4), "end": position(2, 9) });
+    let flash_use = json!({ "start": position(10, 8), "end": position(10, 13) });
+
+    let definition = client.request("textDocument/definition", at(URI, 10, 9));
+    assert_eq!(definition, json!([{ "uri": URI, "range": flash_def }]));
+
+    let mut params = at(URI, 10, 9);
+    params["context"] = json!({ "includeDeclaration": true });
+    let references = client.request("textDocument/references", params);
+    assert_eq!(
+        references,
+        json!([{ "uri": URI, "range": flash_def }, { "uri": URI, "range": flash_use }])
+    );
+
+    let prepared = client.request("textDocument/prepareRename", at(URI, 10, 9));
+    assert_eq!(prepared, flash_use);
+    let mut params = at(URI, 10, 9);
+    params["newName"] = json!("ROM");
+    let rename = client.request("textDocument/rename", params);
+    assert_eq!(
+        rename,
+        json!({ "changes": { URI: [
+            { "range": flash_def, "newText": "ROM" },
+            { "range": flash_use, "newText": "ROM" },
+        ] } })
+    );
+    let mut params = at(URI, 10, 9);
+    params["newName"] = json!("not a name");
+    let refused = client.response("textDocument/rename", params);
+    assert!(refused["error"]["message"].is_string(), "{refused}");
+
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let names: Vec<_> = symbols
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("MEMORY"), json!("SECTIONS")]);
+    assert_eq!(symbols[0]["children"][0]["name"], "FLASH");
+    assert_eq!(symbols[0]["children"][0]["selectionRange"], flash_def);
+
+    let found = client.request("workspace/symbol", json!({ "query": "fla" }));
+    assert_eq!(
+        found,
+        json!([{ "name": "FLASH", "kind": 2, "location": { "uri": URI, "range": flash_def } }])
+    );
+
+    let folds = client.request(
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let folds: Vec<_> = folds
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["startLine"].as_u64().unwrap(),
+                f["endLine"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(folds, [(1, 3), (5, 11), (7, 9)]);
+
+    let tokens = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let data = tokens["data"].as_array().unwrap();
+    assert_eq!(data.len() % 5, 0);
+    // `MEMORY`: a keyword (the first type of the legend) at the start.
+    assert_eq!(
+        data[..5],
+        [json!(0), json!(0), json!(6), json!(0), json!(0)]
+    );
+
+    let hints = client.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": { "start": position(0, 0), "end": position(12, 0) }
+        }),
+    );
+    assert_eq!(hints[0]["position"], position(2, 51));
+    assert_eq!(hints[0]["label"], "→ end 0x8080000");
+    assert_eq!(hints[0]["paddingLeft"], true);
+    let none = client.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": { "start": position(4, 0), "end": position(12, 0) }
+        }),
+    );
+    assert_eq!(none, json!([]));
+
+    let help = client.request("textDocument/signatureHelp", at(URI, 9, 18));
+    let label = help["signatures"][0]["label"].as_str().unwrap();
+    assert!(label.starts_with("ALIGN("), "{help}");
+    assert_eq!(help["activeParameter"], 0);
+}
+
+#[test]
+fn stale_positions_do_not_crash() {
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, FEATURES);
+    for (line, character) in [(1000, 1000), (0, 1000), (12, 7), (2, u32::MAX)] {
+        for method in [
+            "textDocument/hover",
+            "textDocument/completion",
+            "textDocument/signatureHelp",
+            "textDocument/definition",
+            "textDocument/references",
+            "textDocument/prepareRename",
+        ] {
+            let mut params = at(URI, line, character);
+            params["context"] = json!({ "includeDeclaration": true });
+            client.response(method, params);
+        }
+        let mut params = at(URI, line, character);
+        params["newName"] = json!("X");
+        client.response("textDocument/rename", params);
+        client.response(
+            "textDocument/inlayHint",
+            json!({
+                "textDocument": { "uri": URI },
+                "range": { "start": position(line, character), "end": position(line + 5, 0) }
+            }),
+        );
+    }
+    // A document the client never opened.
+    let unknown = client.request("textDocument/hover", at("file:///project/missing.ld", 0, 0));
+    assert_eq!(unknown, Value::Null);
+    let unknown = client.request(
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": "file:///project/missing.ld" },
+            "options": { "tabSize": 4, "insertSpaces": true }
+        }),
+    );
+    assert_eq!(unknown, Value::Null);
+    // The server still answers.
+    let hover = client.request("textDocument/hover", at(URI, 8, 9));
+    assert!(hover["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("KEEP"));
+    assert!(client.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn shutdown_exit() {
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, FEATURES);
+    let response = client.response("shutdown", Value::Null);
+    assert_eq!(response["result"], Value::Null);
+    assert!(response.get("error").is_none(), "{response}");
+    client.notify("exit", Value::Null);
+    // The server exits without waiting for its input to close.
+    let status = client.wait_for_exit();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn exit_without_shutdown_fails() {
+    let (mut client, _) = Client::start(json!({}));
+    client.notify("exit", Value::Null);
+    assert_eq!(client.wait_for_exit().code(), Some(1));
+}
+
+#[test]
+fn watched_included_files_are_read_again() {
+    let dir = test_dir("watched_included_files_are_read_again");
+    let main = dir.join("main.ld");
+    let memory = dir.join("memory.ld");
+    let extra = dir.join("extra.ld");
+    fs::write(&memory, "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    let (main_uri, memory_uri, extra_uri) = (file_uri(&main), file_uri(&memory), file_uri(&extra));
+
+    let (mut client, _) = Client::start(json!({
+        "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } }
+    }));
+    client.open(
+        &main_uri,
+        "INCLUDE memory.ld\nINCLUDE extra.ld\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    let codes = |diagnostics: Vec<Value>| -> Vec<String> {
+        diagnostics
+            .iter()
+            .map(|d| d["code"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(codes(client.diagnostics(&main_uri)), ["include-not-found"]);
+    let registration = client.server_request("client/registerCapability");
+    let registration = &registration["params"]["registrations"][0];
+    assert_eq!(registration["method"], "workspace/didChangeWatchedFiles");
+    assert_eq!(
+        registration["registerOptions"]["watchers"][0]["globPattern"],
+        "**/*.{ld,lds,x}"
+    );
+
+    // An included file that changed on disk is read again.
+    fs::write(&memory, "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": memory_uri, "type": 2 }] }),
+    );
+    assert_eq!(
+        codes(client.diagnostics(&main_uri)),
+        ["include-not-found", "undefined-region"]
+    );
+
+    // An included file that was missing is read once it is created.
+    fs::write(
+        &extra,
+        "MEMORY { FLASH (rx) : ORIGIN = 0x1000, LENGTH = 1K }\n",
+    )
+    .unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": extra_uri, "type": 1 }] }),
+    );
+    assert_eq!(codes(client.diagnostics(&main_uri)), Vec::<String>::new());
+}
