@@ -8,7 +8,7 @@ mod parser;
 
 pub use kind::{LinkerScriptLang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 pub use lexer::{lex, Token};
-pub use rowan::{TextRange, TextSize};
+pub use rowan::{NodeOrToken, TextRange, TextSize, WalkEvent};
 
 /// A syntax error and the text range it applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,9 +1,12 @@
 mod completion;
 mod diagnostics;
 mod eval;
+mod folding;
+mod format;
 mod hover;
 mod inlay;
 mod model;
 mod navigation;
+mod semantic_tokens;
 mod signature;
 mod symbols;
