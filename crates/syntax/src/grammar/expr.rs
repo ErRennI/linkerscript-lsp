@@ -9,9 +9,31 @@ pub(crate) fn expr(p: &mut Parser) {
 }
 
 /// The target of an assignment: a symbol, which may be quoted, or `.` as
-/// a `DOT_EXPR`.
+/// a `DOT_EXPR`. GNU ld reads it with the characters of file names, so
+/// `a-b` and `y/2` are targets; see [`super::script_name`].
 pub(crate) fn target(p: &mut Parser) {
-    name_ref(p);
+    script_name_ref(p);
+}
+
+/// A quoted name, `.` alone as a `DOT_EXPR`, or a name read on through the
+/// tokens of [`super::SCRIPT_NAME_TOKENS`], as a `NAME_REF`.
+fn script_name_ref(p: &mut Parser) -> CompletedMarker {
+    if p.at(STRING) || super::script_name_len(p, 0) == 1 {
+        return name_ref(p);
+    }
+    let m = p.start();
+    super::script_name(p);
+    m.complete(p, NAME_REF)
+}
+
+/// Functions whose argument GNU ld reads as a name with the characters of
+/// file names, so that `ORIGIN(RAM-2)` names the region `RAM-2`.
+const SCRIPT_NAME_FUNCTIONS: &[&str] =
+    &["ORIGIN", "LENGTH", "ADDR", "SIZEOF", "LOADADDR", "ALIGNOF"];
+
+/// Whether a binary operator is the `n`-th token ahead.
+pub(crate) fn infix_at(p: &Parser, n: usize) -> bool {
+    infix_bp(p.nth(n)).is_some()
 }
 
 /// The message of `ASSERT(exp, message)`: a quoted one is a `LITERAL`,
@@ -188,7 +210,7 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
         // `. = ASSERT(...);`; a top-level `ASSERT` is a command instead.
         IDENT if p.current_text() == "ASSERT" && p.nth(1) == L_PAREN => Some(call_expr(p)),
         // A command keyword here means the expression was left unfinished.
-        IDENT if !super::at_command_start(p) => Some(
+        IDENT if !super::at_command_start_in_expression(p) => Some(
             if p.nth(1) == L_PAREN && !super::sections::section_type_follows(p) {
                 call_expr(p)
             } else {
@@ -220,6 +242,7 @@ fn name_ref(p: &mut Parser) -> CompletedMarker {
 fn call_expr(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     let assert = p.current_text() == "ASSERT";
+    let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text());
     p.bump(IDENT);
     let args = p.start();
     p.bump(L_PAREN);
@@ -228,6 +251,8 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
         loop {
             if assert && index == 1 {
                 assert_message(p);
+            } else if script_name_arg && index == 0 && p.at(IDENT) {
+                script_name_ref(p);
             } else {
                 expr(p);
             }

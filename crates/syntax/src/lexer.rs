@@ -1,5 +1,6 @@
 //! Fine-grained lexer. Every input byte belongs to a token. The only
-//! context it uses is the previous token, to tell `o1/*.o` from a comment.
+//! context it uses is the tokens just before, to tell `o1/*.o` from a
+//! comment.
 //!
 //! As in GNU ld, `#` starts a comment that runs to the end of the line,
 //! and characters that start no token (such as `@` or a byte order mark)
@@ -17,12 +18,15 @@ pub struct Token {
 /// The byte order mark, which some editors write at the start of a file.
 const BOM: char = '\u{feff}';
 
+/// GNU ld reads `\\` as part of a name everywhere, as it does `_`, `.`
+/// and `$`: in symbols, file names and patterns (where it escapes the
+/// next character).
 fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$')
+    c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$' | '\\')
 }
 
 fn is_ident_continue(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\')
 }
 
 /// Operators, longest first so that e.g. `<<=` wins over `<<` and `<`.
@@ -69,19 +73,49 @@ pub(crate) const OPERATORS: &[(&str, SyntaxKind)] = &[
     (">", GT),
 ];
 
-/// Whether `/*` written right after a token of kind `prev` continues a
-/// file name pattern such as `o1/*.o` instead of opening a comment, given
-/// the text `after` it. GNU ld reads such a pattern as one name. A comment
-/// still opens after whitespace, a number or punctuation other than `*`,
-/// `?` and `]`, and whenever a space or `*` follows `/*`.
-fn continues_glob(prev: Option<SyntaxKind>, after: &str) -> bool {
-    matches!(prev, Some(IDENT | STAR | QUESTION | R_BRACK))
+/// What the lexer knows of the tokens before the next one.
+#[derive(Clone, Copy, Default)]
+struct Before {
+    /// The kind of the last token.
+    last: Option<SyntaxKind>,
+    /// Whether `/*` would continue a name after a number here: the number
+    /// comes right after a `/`, in a run of tokens written without spaces
+    /// that has a name or a wildcard, as in `build/2`.
+    path_number: bool,
+    /// Whether the tokens since the last one that cannot be part of a path
+    /// (whitespace, say) include a name or a wildcard, as `build/` does.
+    run_has_word: bool,
+}
+
+/// Tokens that can be part of a path such as `out/1/2` or `*/lib[ab]`.
+const PATH_KINDS: &[SyntaxKind] = &[
+    IDENT, NUMBER, SLASH, STAR, QUESTION, L_BRACK, R_BRACK, MINUS, PLUS, TILDE,
+];
+
+impl Before {
+    fn push(&mut self, kind: SyntaxKind) {
+        self.path_number = kind == NUMBER && self.last == Some(SLASH) && self.run_has_word;
+        self.run_has_word = PATH_KINDS.contains(&kind)
+            && (self.run_has_word || matches!(kind, IDENT | STAR | QUESTION | R_BRACK));
+        self.last = Some(kind);
+    }
+}
+
+/// Whether `/*` written after `before` continues a file name pattern such
+/// as `o1/*.o` or `build/2/*.o` instead of opening a comment, given the
+/// text `after` it. GNU ld reads such a pattern as one name. A comment
+/// still opens after whitespace, a number (other than one in a path after
+/// a `/`) or punctuation other than `*`, `?` and `]`, and whenever a space
+/// or `*` follows `/*`.
+fn continues_glob(before: Before, after: &str) -> bool {
+    (matches!(before.last, Some(IDENT | STAR | QUESTION | R_BRACK)) || before.path_number)
         && after.starts_with(|c: char| !c.is_whitespace() && c != '*')
 }
 
 /// Lexes one token at the start of `rest` (which must be non-empty), right
-/// after a token of kind `prev`, returning its kind and byte length.
-fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
+/// after the tokens `before`, returning its kind and byte length.
+fn next_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
+    let prev = before.last;
     let c = rest.chars().next().expect("non-empty input");
     if c.is_whitespace() {
         let len = rest
@@ -90,7 +124,7 @@ fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
         return (WHITESPACE, len);
     }
     if let Some(body) = rest.strip_prefix("/*") {
-        if !continues_glob(prev, body) {
+        if !continues_glob(before, body) {
             let len = body.find("*/").map_or(rest.len(), |i| 2 + i + 2);
             return (COMMENT, len);
         }
@@ -157,10 +191,11 @@ fn operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
 /// Splits `text` into tokens covering every byte. Never panics.
 pub fn lex(text: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
+    let mut before = Before::default();
     let mut pos = 0;
     while pos < text.len() {
-        let prev = tokens.last().map(|t: &Token| t.kind);
-        let (kind, len) = next_token(&text[pos..], prev);
+        let (kind, len) = next_token(&text[pos..], before);
+        before.push(kind);
         tokens.push(Token {
             kind,
             len: TextSize::try_from(len).expect("token length fits in u32"),
@@ -243,6 +278,30 @@ mod tests {
         assert_eq!(kinds("512K/*c*/"), [NUMBER, COMMENT]);
         assert_eq!(kinds("/*a*//*b*/"), [COMMENT, COMMENT]);
         assert_eq!(kinds("a/*"), [IDENT, COMMENT]);
+        // After a number that follows a `/` in a path, as in `build/2/*.o`.
+        assert_eq!(
+            kinds("build/2/*.o"),
+            [IDENT, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(
+            kinds("*/1/2/*.o"),
+            [STAR, SLASH, NUMBER, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(kinds("4/2/*c*/"), [NUMBER, SLASH, NUMBER, COMMENT]);
+        assert_eq!(kinds("a-2/*c*/"), [IDENT, MINUS, NUMBER, COMMENT]);
+        assert_eq!(
+            kinds("(a)/2/*c*/"),
+            [L_PAREN, IDENT, R_PAREN, SLASH, NUMBER, COMMENT]
+        );
+        assert_eq!(
+            kinds("a /2/*c*/"),
+            [IDENT, WHITESPACE, SLASH, NUMBER, COMMENT]
+        );
+    }
+    #[test]
+    fn lex_backslash_is_part_of_names() {
+        assert_eq!(kinds(".te\\xt"), [IDENT]);
+        assert_eq!(kinds("\\x"), [IDENT]);
     }
     #[test]
     fn lex_hash_comment_runs_to_the_end_of_the_line() {

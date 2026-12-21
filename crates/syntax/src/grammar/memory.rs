@@ -1,6 +1,6 @@
 //! `MEMORY { name (attrs) : ORIGIN = expr, LENGTH = expr ... }`.
 
-use super::{at_command_start, expr, include_cmd};
+use super::{at_command_start, expr, include_cmd, script_name};
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -53,7 +53,9 @@ pub(super) fn items(p: &mut Parser) {
 fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
-    p.bump_any(); // an identifier, or a quoted string
+    if !p.eat(STRING) {
+        script_name(p);
+    }
     name.complete(p, NAME);
     if p.at(L_PAREN) {
         attrs(p);

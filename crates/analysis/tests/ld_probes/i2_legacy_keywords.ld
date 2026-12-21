@@ -1,0 +1,9 @@
+SECTIONS
+{
+    .text : { y = FLOAT; *(.text) }
+}
+"FLOAT" = 1;
+"NOFLOAT" = 4;
+"INSERT" = 2;
+"FORCE_COMMON_ALLOCATION" = 3;
+x = FLOAT + INSERT * FORCE_COMMON_ALLOCATION + NOFLOAT;

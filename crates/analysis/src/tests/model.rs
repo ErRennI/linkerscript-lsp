@@ -260,6 +260,37 @@ fn quoted_symbols_are_defs_and_refs() {
 }
 
 #[test]
+fn glued_names_are_one_name() {
+    // GNU ld 2.42 reads these as one name each: nm lists the symbols
+    // `y/2` and `a-b`, and `ORIGIN(RAM-2)` is the origin of `RAM-2`.
+    let (an, file, _) = fixture(
+        "MEMORY { RAM-2 : ORIGIN = 0x1000, LENGTH = 0x100 }\n\
+         PHDRS { text-1 PT_LOAD; }\n\
+         SECTIONS { .x+y : { *(.text) } >RAM-2 :text-1 }\n\
+         y/2 = 4;\na-b = ORIGIN(RAM-2) + SIZEOF(.x+y);\n",
+    );
+    assert_eq!(
+        defs(&an, file),
+        named(&[
+            (Region, "RAM-2"),
+            (Phdr, "text-1"),
+            (Section, ".x+y"),
+            (Symbol, "y/2"),
+            (Symbol, "a-b"),
+        ])
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Region, "RAM-2"),
+            (Phdr, "text-1"),
+            (Region, "RAM-2"),
+            (Section, ".x+y"),
+        ])
+    );
+}
+
+#[test]
 fn compound_assignment_target_is_a_def_not_a_ref() {
     let (an, file, _) = fixture("x = 1; x += y;");
     assert_eq!(defs(&an, file), named(&[(Symbol, "x"), (Symbol, "x")]));

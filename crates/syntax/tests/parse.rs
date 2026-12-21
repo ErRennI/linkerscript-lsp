@@ -410,6 +410,91 @@ fn quoted_assignment_targets() {
 }
 
 #[test]
+fn glued_names_where_ld_reads_file_names() {
+    // Where GNU ld 2.42 reads names with the characters of file names, they
+    // go on through `-`, `+`, `/`, `~`, `[` and `]`; ld links all of these.
+    for (text, kind, names) in [
+        (
+            "MEMORY { RAM-2 (rwx) : ORIGIN = 0x1000, LENGTH = 0x10000 RAM+1 : o = 0, l = 1 }",
+            SyntaxKind::NAME,
+            &["RAM-2", "RAM+1"][..],
+        ),
+        (
+            "SECTIONS { .text : { } >RAM-2 AT>RAM+1 :text-1 }",
+            SyntaxKind::NAME_REF,
+            &["RAM-2", "RAM+1", "text-1"],
+        ),
+        (
+            "x = ORIGIN(RAM-2) + LENGTH(RAM-2) - SIZEOF(.x+y) + ADDR(.d+e) \
+             + LOADADDR(.a/b) + ALIGNOF(.c~);",
+            SyntaxKind::NAME_REF,
+            &["x", "RAM-2", "RAM-2", ".x+y", ".d+e", ".a/b", ".c~"],
+        ),
+        (
+            "SECTIONS { .x+y : { } .x[1] : { } .y~ : { } OVERLAY : { .o-1 { } .o+2 { } } }",
+            SyntaxKind::NAME,
+            &[".x+y", ".x[1]", ".y~", ".o-1", ".o+2"],
+        ),
+        ("PHDRS { text-1 PT_LOAD; }", SyntaxKind::NAME, &["text-1"]),
+        (
+            "y/2 = 4; a-b = 1; a.b+c += 1; SECTIONS { s-t = 2; .t : { u/v = 3; } }",
+            SyntaxKind::NAME_REF,
+            &["y/2", "a-b", "a.b+c", "s-t", "u/v"],
+        ),
+        (
+            "SECTIONS { .text : { *(.te\\xt) *(.text~) ~*.o(.b) } }",
+            SyntaxKind::SECTION_PATTERN,
+            &[".te\\xt", ".text~", ".b"],
+        ),
+        (
+            "SECTIONS { .text : { build/2/*.o(.text) out/1/2/*(.a) } }",
+            SyntaxKind::FILE_PATTERN,
+            &["build/2/*.o", "out/1/2/*"],
+        ),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(node_texts(text, kind), names, "{text}");
+    }
+    // In expressions, `-` and `+` stay operators.
+    assert_eq!(
+        node_texts("x = a-b + RAM+1;", SyntaxKind::NAME_REF),
+        ["x", "a", "b", "RAM"]
+    );
+    // A comment still starts after a number that follows no `/` of a path.
+    assert_no_errors("x = 4/2/*c*/; y = a-2/*c*/;");
+}
+
+#[test]
+fn segment_type_may_be_an_expression() {
+    // GNU ld reads the type of a segment as an expression.
+    for s in [
+        "PHDRS { text 0x60000000 + 1; data (0x1 + 0) FLAGS(6); note PT_NOTE; }",
+        "PHDRS { text 1 FILEHDR PHDRS AT(0x100) FLAGS(5); }",
+    ] {
+        assert_no_errors(s);
+    }
+    assert_eq!(
+        node_texts("PHDRS { text 0x60000000 + 1; }", SyntaxKind::BIN_EXPR),
+        ["0x60000000 + 1"]
+    );
+}
+
+#[test]
+fn command_keywords_are_names_in_expressions() {
+    // In an expression GNU ld reads these words as symbols (and fails only
+    // if they are not defined); `INCLUDE` stays a keyword there.
+    for s in [
+        "x = FLOAT + NOFLOAT;",
+        "x = INSERT * FORCE_COMMON_ALLOCATION + INHIBIT_COMMON_ALLOCATION;",
+        "x = (FORCE_GROUP_ALLOCATION);",
+        "SECTIONS { .text : { y = FLOAT; } }",
+    ] {
+        assert_no_errors(s);
+    }
+    assert!(!parse("x = INCLUDE;").errors().is_empty());
+}
+
+#[test]
 fn assert_messages_are_literals() {
     // The message of `ASSERT` is text, not a symbol name.
     for s in ["ASSERT(x, \"msg\");", ". = ASSERT(x, \"msg\");"] {

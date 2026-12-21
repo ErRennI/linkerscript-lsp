@@ -73,6 +73,41 @@ const NAME_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, MINUS, PLUS, SLASH, COLON, L_BRACK, R_BRACK, TILDE, EQ,
 ];
 
+/// Tokens that GNU ld reads on into a name where it reads names with the
+/// characters of file names: memory region and segment names, the names
+/// after `>`, `AT>` and `:`, assignment targets and the arguments of
+/// `ORIGIN`, `LENGTH`, `ADDR`, `SIZEOF`, `LOADADDR` and `ALIGNOF`. Written
+/// without spaces between them, they are one name, as in `RAM-2` or `y/2`.
+/// (ld goes on through `:`, `,`, `=` and a few more, which are read alone
+/// here.)
+pub(crate) const SCRIPT_NAME_TOKENS: &[SyntaxKind] =
+    &[IDENT, NUMBER, MINUS, PLUS, SLASH, TILDE, L_BRACK, R_BRACK];
+
+/// The longest name, in tokens, that lookahead for one recognizes.
+pub(crate) const NAME_LOOKAHEAD: usize = 32;
+
+/// Consumes the current token and the tokens of [`SCRIPT_NAME_TOKENS`]
+/// written right after it.
+pub(crate) fn script_name(p: &mut Parser) {
+    p.bump_any();
+    while p.at_any(SCRIPT_NAME_TOKENS) && p.at_joined() {
+        p.bump_any();
+    }
+}
+
+/// How many tokens the name starting at the `n`-th token ahead takes, as
+/// [`script_name`] reads it, up to [`NAME_LOOKAHEAD`].
+pub(crate) fn script_name_len(p: &Parser, n: usize) -> usize {
+    let mut len = 1;
+    while len < NAME_LOOKAHEAD
+        && SCRIPT_NAME_TOKENS.contains(&p.nth(n + len))
+        && p.nth_joined(n + len)
+    {
+        len += 1;
+    }
+    len
+}
+
 /// The whole input, as a script or as the inside of the block it is
 /// included in, in a `SCRIPT` node.
 pub(crate) fn fragment(p: &mut Parser, kind: FragmentKind) {
@@ -155,10 +190,21 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     }
 }
 
-/// Whether an assignment starts here: its target, a name or a quoted
-/// string, and the operator.
+/// Whether an assignment starts here: its target, a quoted string or a
+/// name such as `a-b` (see [`script_name`]), and the operator.
 pub(crate) fn at_assignment(p: &Parser) -> bool {
-    p.at_any(&[IDENT, STRING]) && ASSIGN_OPS.contains(&p.nth(1))
+    let target = match p.current() {
+        STRING => 1,
+        IDENT => script_name_len(p, 0),
+        _ => return false,
+    };
+    ASSIGN_OPS.contains(&p.nth(target))
+}
+
+/// Like [`at_command_start`], in an expression, where GNU ld reads the
+/// keywords of commands without arguments and `INSERT` as symbol names.
+pub(crate) fn at_command_start_in_expression(p: &Parser) -> bool {
+    at_command_start(p) && !matches!(top_level_cmd(p), Some(Cmd::Bare | Cmd::Insert))
 }
 
 fn top_level_item(p: &mut Parser) {

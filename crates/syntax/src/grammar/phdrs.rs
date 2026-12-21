@@ -1,6 +1,6 @@
 //! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`.
 
-use super::{at_command_start, expr};
+use super::{at_command_start, expr, script_name};
 use crate::parser::Parser;
 use crate::SyntaxKind::*;
 
@@ -21,13 +21,9 @@ pub(super) fn block(p: &mut Parser) {
 fn phdr(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
-    p.bump(IDENT);
+    script_name(p);
     name.complete(p, NAME);
-    if p.at_any(&[IDENT, NUMBER]) && !p.at_kw("FILEHDR") {
-        p.bump_any();
-    } else {
-        p.error("expected a segment type");
-    }
+    segment_type(p);
     loop {
         if p.at_kw("FILEHDR") || (p.at_kw("PHDRS") && p.nth(1) != L_CURLY) {
             p.bump(IDENT);
@@ -43,6 +39,19 @@ fn phdr(p: &mut Parser) {
     }
     p.expect(SEMICOLON);
     m.complete(p, PHDR);
+}
+
+/// The type of a segment: a keyword such as `PT_LOAD`, or an expression,
+/// as GNU ld reads it, such as `0x60000000 + 1`.
+fn segment_type(p: &mut Parser) {
+    let starts_expr = p.at_any(&[IDENT, NUMBER, STRING, L_PAREN, MINUS, PLUS, TILDE, BANG]);
+    if !starts_expr || p.at_kw("FILEHDR") {
+        p.error("expected a segment type");
+    } else if p.at(IDENT) && p.nth(1) != L_PAREN && !expr::infix_at(p, 1) {
+        p.bump(IDENT);
+    } else {
+        expr::expr(p);
+    }
 }
 
 /// `AT(expr)` or `FLAGS(expr)`.

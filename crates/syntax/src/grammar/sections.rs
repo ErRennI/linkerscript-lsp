@@ -3,7 +3,7 @@
 
 use super::{
     assert_cmd, assignment_stmt, at_assignment, at_command_start, expr, include_cmd, paren_command,
-    top_level_cmd, Cmd, ASSIGN_OPS,
+    script_name, top_level_cmd, Cmd, ASSIGN_OPS,
 };
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
@@ -29,32 +29,35 @@ const SORT_KWS: &[&str] = &[
 /// spaces, e.g. `foo-bar.o`, `*crt?.o`, `.text.[!a-z]*`, `libc.a:printf.o`,
 /// `o1/*.o`, `libstdc++.a`.
 const PATTERN_TOKENS: &[SyntaxKind] = &[
-    IDENT, NUMBER, STAR, QUESTION, MINUS, PLUS, SLASH, L_BRACK, R_BRACK, BANG, CARET, COLON,
+    IDENT, NUMBER, STAR, QUESTION, MINUS, PLUS, SLASH, L_BRACK, R_BRACK, BANG, CARET, COLON, TILDE,
 ];
 
 /// Tokens that start a pattern. A `:` starts one only when a member name
 /// follows it without spaces, as in `:printf.o`.
-const PATTERN_START: &[SyntaxKind] =
-    &[IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK];
+const PATTERN_START: &[SyntaxKind] = &[
+    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE,
+];
 
 /// Where skipping bad tokens in a pattern list stops. Like every stop set
 /// here, it holds only tokens that its loop consumes or ends at, since
 /// [`Parser::err_recover`] does not move from a stop token.
 const PATTERN_LIST_RECOVERY: &[SyntaxKind] = &[
-    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, R_PAREN, COMMA,
+    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE, R_PAREN, COMMA,
 ];
 
 /// Where skipping bad tokens in `KEEP(...)` stops.
 const KEEP_RECOVERY: &[SyntaxKind] = &[
-    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, R_PAREN,
+    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE, R_PAREN,
 ];
 
 /// Tokens that start an output section name.
 const SECTION_NAME_START: &[SyntaxKind] = &[IDENT, STRING, SLASH];
 
 /// Tokens that continue an output section name written without spaces, as
-/// in `.note.gnu.build-id` and `/DISCARD/`.
-const SECTION_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, MINUS];
+/// in `.note.gnu.build-id`, `/DISCARD/` and `.x+y`, which GNU ld reads as
+/// one name.
+const SECTION_NAME_TOKENS: &[SyntaxKind] =
+    &[IDENT, NUMBER, SLASH, MINUS, PLUS, TILDE, L_BRACK, R_BRACK];
 
 /// The longest name, in tokens, that [`at_output_section_start`] recognizes.
 const NAME_LOOKAHEAD: usize = 16;
@@ -354,7 +357,9 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
     }
     if p.at(STRING) || (p.at(IDENT) && !at_command_start(p)) {
         let name = p.start();
-        p.bump_any();
+        if !p.eat(STRING) {
+            script_name(p);
+        }
         name.complete(p, NAME_REF);
     } else {
         p.error(missing);

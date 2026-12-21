@@ -95,6 +95,17 @@ fn quoted_symbols() {
 }
 
 #[test]
+fn glued_names_and_command_keywords() {
+    // GNU ld 2.42 gives `__r` these values (checked with nm).
+    let ram = "MEMORY { RAM-2 : ORIGIN = 0x1000, LENGTH = 0x100 }";
+    assert_eq!(ev(ram, "ORIGIN(RAM-2) + LENGTH(RAM-2)"), Some(0x1100));
+    assert_eq!(
+        ev("\"FLOAT\" = 1; \"INSERT\" = 2;", "FLOAT + INSERT"),
+        Some(3)
+    );
+}
+
+#[test]
 fn origin_plus_length() {
     assert_eq!(ev(RAM, "ORIGIN(RAM) + LENGTH(RAM)"), Some(0x2002_0000));
 }

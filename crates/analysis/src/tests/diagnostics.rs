@@ -1117,6 +1117,32 @@ fn fill_expression_ends_before_discard() {
 }
 
 #[test]
+fn glued_names_where_ld_reads_file_names_are_fine() {
+    // GNU ld 2.42 links each of these (checked with `ld -T`), reading
+    // `RAM-2`, `.x+y`, `y/2` and the like as one name.
+    for text in [
+        "MEMORY { RAM-2 (rwx) : ORIGIN = 0x1000, LENGTH = 0x10000 }\n\
+         SECTIONS { .text : { *(.text) } >RAM-2 AT>RAM-2 .data : { *(.data) } >RAM-2 }\n\
+         x = ORIGIN(RAM-2);\ny = LENGTH(RAM-2);\n",
+        "SECTIONS { .x+y : { *(.text) } .d+e : { *(.data) } }\n\
+         a = SIZEOF(.x+y);\nb = ADDR(.d+e) + LOADADDR(.d+e) + ALIGNOF(.x+y);\n",
+        "SECTIONS { .text : { *(.te\\xt) *(.text~) ~*.o(.b) *(.text) } }\n",
+        "PHDRS { text 0x60000000 + 1; data (0x1 + 0) FLAGS(6); }\n\
+         SECTIONS { .text : { *(.text) } :text .data : { *(.data) } :data }\n",
+        "PHDRS { text-1 PT_LOAD; }\nSECTIONS { .text : { *(.text) } :text-1 }\n",
+        "SECTIONS { .text : { y = FLOAT; *(.text) } }\n\
+         \"FLOAT\" = 1;\n\"NOFLOAT\" = 4;\n\"INSERT\" = 2;\n\
+         \"FORCE_COMMON_ALLOCATION\" = 3;\n\
+         x = FLOAT + INSERT * FORCE_COMMON_ALLOCATION + NOFLOAT;\n",
+        "SECTIONS { .text : { build/2/*.o(.text) *(.text) } }\nx = 4/2/*a comment*/;\n",
+        "y/2 = 4;\na-b = 1;\na.b+c = 1;\n\
+         SECTIONS { s-t = 2; .text : { *(.text) u/v = 3; } }\n",
+    ] {
+        assert_eq!(diags(text), [], "{text}");
+    }
+}
+
+#[test]
 fn quoted_assignment_targets_are_fine() {
     // From the GNU ld manual; ld 2.42 links this script.
     let text = "\"SECTION\" = 9;\n\
