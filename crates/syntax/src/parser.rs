@@ -172,6 +172,8 @@ pub(crate) struct Parser<'t> {
     eof_error_reported: bool,
     /// The error reported last; see [`Parser::push_error`].
     last_error: Option<SyntaxError>,
+    /// See [`Parser::note_assignment_read_as_files`].
+    assignments_read_as_files: Vec<TextRange>,
 }
 
 impl<'t> Parser<'t> {
@@ -195,6 +197,7 @@ impl<'t> Parser<'t> {
             depth_error_reported: false,
             eof_error_reported: false,
             last_error: None,
+            assignments_read_as_files: Vec::new(),
         }
     }
 
@@ -258,11 +261,30 @@ impl<'t> Parser<'t> {
         self.depth -= 1;
     }
 
-    /// The events of the parse, and every token of the text.
-    pub(crate) fn finish(self) -> (Vec<Event>, Vec<Token>) {
+    /// The events of the parse, every token of the text, and the ranges
+    /// given to [`Parser::note_assignment_read_as_files`].
+    pub(crate) fn finish(self) -> (Vec<Event>, Vec<Token>, Vec<TextRange>) {
         let mut lexer = self.lexer.into_inner();
         while lexer.lex_next() {}
-        (self.events, lexer.all)
+        (self.events, lexer.all, self.assignments_read_as_files)
+    }
+
+    /// The number of tokens consumed so far.
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// The range of the tokens consumed since the parser was at `start`
+    /// (a [`Parser::position`]), if any were.
+    pub(crate) fn range_since(&self, start: usize) -> Option<TextRange> {
+        (start < self.pos)
+            .then(|| TextRange::new(self.range(start).start(), self.range(self.pos - 1).end()))
+    }
+
+    /// Records `range` as a place where a section body holds what reads as
+    /// an assignment in commands, which GNU ld reads as input file names.
+    pub(crate) fn note_assignment_read_as_files(&mut self, range: TextRange) {
+        self.assignments_read_as_files.push(range);
     }
 
     /// The kind and range of the `i`-th non-trivia token.
@@ -330,8 +352,9 @@ impl<'t> Parser<'t> {
         if i == 0 {
             return false;
         }
-        match (self.token(i - 1), self.token(i)) {
-            (Some((_, prev)), Some((_, cur))) => prev.end() == cur.start(),
+        let mut lexer = self.lexer.borrow_mut();
+        match (lexer.get(i), lexer.get(i - 1)) {
+            (Some(cur), Some(prev)) => prev.range.end() == cur.range.start(),
             _ => false,
         }
     }
@@ -390,6 +413,30 @@ impl<'t> Parser<'t> {
             .and_then(|i| self.token(i))
             .map_or(TextSize::from(0), |(_, range)| range.end());
         self.push_error(message, TextRange::empty(offset));
+    }
+
+    /// Reports `message` over the next `n` tokens (at least one), without
+    /// consuming them.
+    pub(crate) fn error_at_next(&mut self, n: usize, message: &str) {
+        let last = self.pos + n.max(1) - 1;
+        match (self.token(self.pos), self.token(last)) {
+            (Some((_, first)), Some((_, last))) => {
+                self.push_error(message, TextRange::new(first.start(), last.end()));
+            }
+            _ => self.error(message),
+        }
+    }
+
+    /// The text of the next `n` tokens (at least one) and what lies
+    /// between them (empty past the end).
+    pub(crate) fn next_text(&self, n: usize) -> &'t str {
+        let last = self.pos + n.max(1) - 1;
+        match (self.token(self.pos), self.token(last)) {
+            (Some((_, first)), Some((_, last))) => {
+                &self.text[TextRange::new(first.start(), last.end())]
+            }
+            _ => "",
+        }
     }
 
     /// Reports `message` at the current token, without consuming it.

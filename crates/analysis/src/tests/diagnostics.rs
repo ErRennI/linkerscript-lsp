@@ -120,7 +120,7 @@ fn syntax_error_is_error() {
 #[test]
 fn undefined_region() {
     // GNU ld only warns, and places the section in its default region.
-    let text = "MEMORY{RAM:o=0,l=1K} SECTIONS{.d:{} >FLSH}";
+    let text = "MEMORY{RAM : o = 0, l = 1K} SECTIONS{.d :{} >FLSH}";
     assert_codes(text, &["undefined-region"]);
     let (d, covered) = only(text, "undefined-region");
     assert_eq!(d.severity, Severity::Warning);
@@ -135,7 +135,7 @@ fn undefined_region() {
 #[test]
 fn region_alias_counts() {
     assert_codes(
-        "MEMORY{RAM:o=0,l=1K} REGION_ALIAS(\"R\", RAM) SECTIONS{.d:{}>R}",
+        "MEMORY{RAM : o = 0, l = 1K} REGION_ALIAS(\"R\", RAM) SECTIONS{.d :{}>R}",
         &[],
     );
 }
@@ -143,9 +143,9 @@ fn region_alias_counts() {
 #[test]
 fn undefined_region_everywhere_a_region_is_named() {
     let d = diags(
-        "MEMORY{RAM:o=0,l=1K}\n\
+        "MEMORY{RAM : o = 0, l = 1K}\n\
          REGION_ALIAS(\"R\", ROM)\n\
-         SECTIONS{.d:{} >RAM AT>FLSH}\n\
+         SECTIONS{.d :{} >RAM AT>FLSH}\n\
          x = ORIGIN(NOPE) + LENGTH(NOPE);\n",
     );
     let found: Vec<_> = d.iter().map(|d| (d.code, d.severity)).collect();
@@ -317,7 +317,7 @@ fn standalone_fragment_downgrades_undefined_region() {
 
 #[test]
 fn overlap() {
-    let text = "MEMORY{A:o=0,l=0x100 B:o=0x80,l=0x100}";
+    let text = "MEMORY{A : o = 0, l = 0x100 B : o = 0x80, l = 0x100}";
     assert_codes(text, &["overlapping-regions"]);
     let (d, covered) = only(text, "overlapping-regions");
     assert_eq!(d.severity, Severity::Warning);
@@ -327,8 +327,8 @@ fn overlap() {
 
 #[test]
 fn touching_not_overlap() {
-    assert_codes("MEMORY{A:o=0,l=0x100 B:o=0x100,l=0x100}", &[]);
-    assert_codes("MEMORY{A:o=0,l=0 B:o=0,l=0x100}", &[]);
+    assert_codes("MEMORY{A : o = 0, l = 0x100 B : o = 0x100, l = 0x100}", &[]);
+    assert_codes("MEMORY{A : o = 0, l = 0 B : o = 0, l = 0x100}", &[]);
 }
 
 #[test]
@@ -340,20 +340,23 @@ fn an_empty_region_overlaps_nothing() {
 
 #[test]
 fn overlap_needs_known_bounds() {
-    assert_codes("MEMORY{A:o=ABSOLUTE(0),l=0x100 B:o=0x80,l=0x100}", &[]);
+    assert_codes(
+        "MEMORY{A : o = ABSOLUTE(0), l = 0x100 B : o = 0x80, l = 0x100}",
+        &[],
+    );
 }
 
 #[test]
 fn overlap_at_the_top_of_the_address_space() {
     assert_codes(
-        "MEMORY{A:o=0xFFFFFFFFFFFFFF00,l=0x100 B:o=0xFFFFFFFFFFFFFFF0,l=0x10}",
+        "MEMORY{A : o = 0xFFFFFFFFFFFFFF00, l = 0x100 B : o = 0xFFFFFFFFFFFFFFF0, l = 0x10}",
         &["overlapping-regions"],
     );
 }
 
 #[test]
 fn alias_does_not_overlap_its_region() {
-    assert_codes("MEMORY{A:o=0,l=0x100} REGION_ALIAS(\"B\", A)", &[]);
+    assert_codes("MEMORY{A : o = 0, l = 0x100} REGION_ALIAS(\"B\", A)", &[]);
 }
 
 #[test]
@@ -388,7 +391,7 @@ fn duplicate_region() {
 fn duplicate_region_alias() {
     // GNU ld rejects an alias whose name is taken.
     let d = diags(
-        "MEMORY{A:o=0,l=1} REGION_ALIAS(\"A\", A) REGION_ALIAS(\"B\", A) REGION_ALIAS(\"B\", A)",
+        "MEMORY{A : o = 0, l = 1} REGION_ALIAS(\"A\", A) REGION_ALIAS(\"B\", A) REGION_ALIAS(\"B\", A)",
     );
     assert_eq!(codes(&d), ["duplicate-region", "duplicate-region"]);
     assert!(d.iter().all(|d| d.severity == Severity::Error), "{d:#?}");
@@ -402,7 +405,7 @@ fn duplicate_region_alias() {
 #[test]
 fn region_after_alias_of_the_same_name_is_warning() {
     // ld warns and redefines the region the alias stands for.
-    let text = "MEMORY{A:o=0,l=1}\nREGION_ALIAS(\"R\", A)\nMEMORY{R:o=0x300,l=1}\n";
+    let text = "MEMORY{A : o = 0, l = 1}\nREGION_ALIAS(\"R\", A)\nMEMORY{R : o = 0x300, l = 1}\n";
     let (d, covered) = only(text, "duplicate-region");
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "R");
@@ -782,7 +785,7 @@ fn binutils_ldscripts() -> Vec<(String, String)> {
 }
 
 /// The codes of the warnings that real scripts must never get.
-const NEW_WARNINGS: &[&str] = &["glued-operator", "glued-comma"];
+const NEW_WARNINGS: &[&str] = &["glued-operator", "glued-comma", "assignment-as-file"];
 
 /// The diagnostics with a code of [`NEW_WARNINGS`] of the script `text`.
 fn new_warnings(name: &str, text: &str) -> Vec<Diagnostic> {
@@ -798,6 +801,8 @@ fn new_warnings(name: &str, text: &str) -> Vec<Diagnostic> {
 fn new_warnings_silent_on_real_scripts() {
     // The check does find them where they apply.
     assert_eq!(new_warnings("glued.ld", "y = 8; x = y/2;").len(), 1);
+    let as_file = "SECTIONS { .t : { _etext=.; } }";
+    assert_eq!(new_warnings("as-file.ld", as_file).len(), 1);
     let mut scripts = crate::test_utils::corpus();
     match ld_default_script() {
         Some(script) => {
@@ -852,6 +857,53 @@ fn glued_comma_spaced_is_silent() {
     assert_codes("SECTIONS { .foo : { *(.text , .data) } }", &[]);
     // `INPUT(a.o, b.o)` is a link error in ld, not a misplacement.
     assert_codes("INPUT(a.o, b.o)", &[]);
+}
+
+// assignment-as-file
+
+#[test]
+fn assignment_read_as_file_name() {
+    let text = "SECTIONS { .t : { _etext=.; } }";
+    assert_codes(text, &["assignment-as-file"]);
+    let (d, covered) = only(text, "assignment-as-file");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "_etext=.");
+    assert!(d.message.contains("`_etext=.`"), "{}", d.message);
+    assert!(d.message.contains("spaces around `=`"), "{}", d.message);
+    // Up to the `;`, over every name ld reads there.
+    for (text, covered, op) in [
+        ("SECTIONS { .t : { x =1; } }", "x =1", "="),
+        ("SECTIONS { .t : { . =ALIGN(4); } }", ". =ALIGN(4)", "="),
+        ("SECTIONS { .t : { *(.a) x+=1; } }", "x+=1", "+="),
+        ("SECTIONS { OVERLAY : { .o { x=1; } } }", "x=1", "="),
+    ] {
+        let (d, got) = only(text, "assignment-as-file");
+        assert_eq!(got, covered, "{text}");
+        assert!(
+            d.message.contains(&format!("spaces around `{op}`")),
+            "{}",
+            d.message
+        );
+    }
+    // The symbol is not defined for ld.
+    assert_codes(
+        "SECTIONS { .t : { _etext=.; } } x = _etext;",
+        &["assignment-as-file", "undefined-symbol"],
+    );
+}
+
+#[test]
+fn assignment_read_as_file_name_spaced_is_silent() {
+    assert_codes("SECTIONS { .t : { _etext = .; } } x = _etext;", &[]);
+    assert_codes("SECTIONS { .t : { . = ALIGN(4); x += 1; } }", &[]);
+    // Outside a section body, ld reads an assignment glued to its `=` as
+    // one name and stops with a syntax error, not as a file name.
+    assert_codes("x=1;", &["syntax"]);
+    assert_codes("SECTIONS { x=1; }", &["syntax"]);
+    // Nor does it make a file that holds nothing else a section body
+    // included by a script that is not open.
+    assert_codes("x=ALIGN(4);", &["syntax"]);
+    assert_codes("x = 1;\ny=SIZEOF(.text);", &["syntax"]);
 }
 
 // unknown-function

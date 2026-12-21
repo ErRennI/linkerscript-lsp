@@ -464,6 +464,261 @@ fn glued_names_where_ld_reads_file_names() {
     assert_no_errors("x = 4/2/*c*/; y = a-2/*c*/;");
 }
 
+/// The texts of the targets of the assignments of `text`.
+fn assignment_targets(text: &str) -> Vec<String> {
+    parse(text)
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::ASSIGNMENT)
+        .filter_map(|n| n.first_child())
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+#[test]
+fn glued_top_level_assignment_is_an_error() {
+    // In commands GNU ld 2.42 reads a name on through the characters of
+    // file names, `=`, `+`, `-`, `/`, `:` and `,` among them, so `x=1` is
+    // one name and each of these is a syntax error for ld (probes
+    // reject_glued_assignment_*). The server reports one error on the name
+    // ld reads, and reads the assignment that was meant.
+    for (text, name) in [
+        ("x=1;", "x=1"),
+        ("x= 1;", "x="),
+        ("x=1 ;", "x=1"),
+        ("x+=1;", "x+=1"),
+        ("x-=1;", "x-=1"),
+        ("x/=1;", "x/=1"),
+        ("x=1+2;", "x=1+2"),
+        ("a-b=1;", "a-b=1"),
+        (".=0x1000;", ".=0x1000"),
+        ("SECTIONS { x=1; }", "x=1"),
+        ("SECTIONS { .=.+1; }", ".=.+1"),
+        ("PROVIDE(x=1);", "x=1"),
+        ("HIDDEN(x=1);", "x=1"),
+        ("PROVIDE_HIDDEN(x= 1);", "x="),
+        ("SECTIONS { PROVIDE(x=1); }", "x=1"),
+    ] {
+        let parse = parse(text);
+        let errors = parse.errors();
+        assert_eq!(errors.len(), 1, "{text:?}: {errors:?}");
+        assert_eq!(&text[errors[0].range], name, "{text:?}");
+        assert!(
+            errors[0].message.contains(&format!("`{name}`")),
+            "{text:?}: {}",
+            errors[0].message
+        );
+        assert!(
+            has_node(&parse.syntax_node(), SyntaxKind::ASSIGNMENT),
+            "{text}"
+        );
+    }
+    assert_eq!(assignment_targets("x=1; a-b=1; .=1;"), ["x", "a-b", "."]);
+    // ld links these (probes accept_spaced_assignments,
+    // accept_glued_assignment_targets): an operator that is no character of
+    // file names, a space before the operator or a quoted target ends the
+    // name.
+    for text in [
+        "x =1;",
+        "x = 1;",
+        "x +=1;",
+        "x*=1;",
+        "x<<=1;",
+        "x&=1;",
+        "x^=1;",
+        "\"x\"=1;",
+        ". =0x1000;",
+        "SECTIONS { x =1; . =0x1000; }",
+        "PROVIDE(x =1);",
+        "x= = 1;",
+        "x:y = 1;",
+        "x,y = 1;",
+        "x: = 1;",
+        "x+ = 1;",
+    ] {
+        assert_no_errors(text);
+    }
+    // Written before a spaced operator, `=`, `:` and `,` are part of the
+    // target, as ld reads it.
+    assert_eq!(
+        assignment_targets("x= = 1; x:y = 2; x,y = 3; SECTIONS { x: = 4; }"),
+        ["x=", "x:y", "x,y", "x:"]
+    );
+}
+
+#[test]
+fn glued_colons_in_section_and_region_names() {
+    // GNU ld 2.42 reads output section, overlay and memory region names,
+    // and `ORIGIN` and `LENGTH`, on through `:` and `=`; these are syntax
+    // errors for ld (probes reject_glued_*). One error each, on the name
+    // ld reads.
+    for (text, name) in [
+        ("SECTIONS { .t: { *(.t) } }", ".t:"),
+        ("SECTIONS { .t:{ *(.t) } }", ".t:"),
+        ("SECTIONS { .t:ALIGN(4) { *(.t) } }", ".t:ALIGN"),
+        ("SECTIONS { .t: AT(0) { *(.t) } }", ".t:"),
+        ("SECTIONS { /DISCARD/: { *(.c) } }", "/DISCARD/:"),
+        ("SECTIONS { .a : { } .t:\n{ } }", ".t:"),
+        ("SECTIONS { OVERLAY: { .o { } } }", "OVERLAY:"),
+        ("MEMORY { R1: ORIGIN = 0, LENGTH = 1K }", "R1:"),
+        (
+            "MEMORY { R1(rx) : ORIGIN = 0, LENGTH = 1K R2: o = 0, l = 1 }",
+            "R2:",
+        ),
+        ("MEMORY { RAM:o=0,l=1K }", "RAM:o=0,l=1K"),
+        ("MEMORY { R1 : ORIGIN=0, LENGTH = 1K }", "ORIGIN=0,"),
+        ("MEMORY { R1 : ORIGIN= 0, LENGTH = 1K }", "ORIGIN="),
+        ("MEMORY { R1 : ORIGIN = 0, LENGTH=1K }", "LENGTH=1K"),
+        ("MEMORY { R1 : o=0, l = 1K }", "o=0,"),
+        ("MEMORY { R1 : org = 0, len=1K }", "len=1K"),
+    ] {
+        let parse = parse(text);
+        let errors = parse.errors();
+        assert_eq!(errors.len(), 1, "{text:?}: {errors:?}");
+        assert_eq!(&text[errors[0].range], name, "{text:?}");
+        assert!(
+            errors[0].message.contains(&format!("`{name}`")),
+            "{text:?}: {}",
+            errors[0].message
+        );
+    }
+    // The section and region are still read as meant.
+    assert_eq!(
+        node_texts(
+            "SECTIONS { .t: { } } MEMORY { R1: o = 0, l = 1 }",
+            SyntaxKind::NAME
+        ),
+        [".t", "R1"]
+    );
+    // ld links these (probe accept_glued_colon_names): a space, a number or
+    // a `)` ends the name, and a name that ends in `:` is followed by the
+    // `:` of the section or region.
+    for (text, kind, names) in [
+        (
+            "SECTIONS { .a :{ } .b (NOLOAD): { } .c 0x1000: { } .d ALIGN(16): { } \"e\": { } }",
+            SyntaxKind::NAME,
+            &[".a", ".b", ".c", ".d", "\"e\""][..],
+        ),
+        (
+            "SECTIONS { .t: : { } .u:v : { } }",
+            SyntaxKind::NAME,
+            &[".t:", ".u:v"],
+        ),
+        (
+            "SECTIONS { OVERLAY : { .o1: { } .o2:{ } .o3 { } } }",
+            SyntaxKind::NAME,
+            &[".o1:", ".o2:", ".o3"],
+        ),
+        (
+            "MEMORY { R1 :ORIGIN =0, LENGTH =1K R2(rx): o = 0, l = 1 R3: : o = 0, l = 1 \
+             R4:x : o = 0, l = 1 }",
+            SyntaxKind::NAME,
+            &["R1", "R2", "R3:", "R4:x"],
+        ),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(node_texts(text, kind), names, "{text}");
+    }
+}
+
+#[test]
+fn assignments_in_section_bodies_follow_the_wild_state_of_ld() {
+    // GNU ld 2.42 reads a section body in its WILD state, where `=` and
+    // the characters of patterns are part of names: an assignment written
+    // without a space on both sides of its operator is read as input file
+    // names (probe linkfail_assignment_as_file). They parse without errors,
+    // as file names, and the parse notes where they read as an assignment
+    // otherwise.
+    for (body, files, noted) in [
+        ("_etext=.;", &["_etext=."][..], "_etext=."),
+        ("_etext=. ;", &["_etext=."], "_etext=."),
+        ("x=1+2;", &["x=1+2"], "x=1+2"),
+        ("x =1;", &["x", "=1"], "x =1"),
+        ("x= 1;", &["x=", "1"], "x= 1"),
+        ("x=\n1;", &["x=", "1"], "x=\n1"),
+        (". =ALIGN(4);", &[".", "=ALIGN"], ". =ALIGN(4)"),
+        (".=ALIGN(4);", &[".=ALIGN"], ".=ALIGN(4)"),
+        ("x=1 + 2;", &["x=1", "+", "2"], "x=1 + 2"),
+        ("x=a ? b : c;", &["x=a", "?", "b", ":", "c"], "x=a ? b : c"),
+        ("x+=1;", &["x+=1"], "x+=1"),
+        ("x +=1;", &["x", "+=1"], "x +=1"),
+        ("x*=1;", &["x*=1"], "x*=1"),
+        ("x*= 1;", &["x*=", "1"], "x*= 1"),
+        ("\"x\"=1;", &["\"x\"", "=1"], "\"x\"=1"),
+        ("*(.a) _etext=.;", &["*", "_etext=."], "_etext=."),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}");
+        let parse = parse(&text);
+        assert_no_errors(&text);
+        assert!(
+            !has_node(&parse.syntax_node(), SyntaxKind::ASSIGNMENT),
+            "{text}"
+        );
+        assert_eq!(node_texts(&text, SyntaxKind::FILE_PATTERN), files, "{text}");
+        let notes: Vec<&str> = parse
+            .assignments_read_as_files()
+            .iter()
+            .map(|&range| &text[range])
+            .collect();
+        assert_eq!(notes, [noted], "{text}");
+    }
+    // A file name not followed by `;` reads as no assignment either.
+    assert_no_errors("SECTIONS { .t : { x=1 } }");
+    assert_no_errors("SECTIONS { .t : { x=; } }");
+    // ld assigns these: the name it reads in its WILD state, followed by
+    // an operator that is no part of a name (probe
+    // accept_body_assignment_targets).
+    for (body, target) in [
+        ("_etext = .;", "_etext"),
+        ("x =(1);", "x"),
+        ("x += 1;", "x"),
+        ("x <<=1;", "x"),
+        ("\"x\" = 1;", "\"x\""),
+        ("a:b = 1;", "a:b"),
+        ("a*b = 1;", "a*b"),
+        ("a,b = 1;", "a,b"),
+        ("a=b = 1;", "a=b"),
+        ("lib-1/*.o = 1; *(.a)", "lib-1/*.o"),
+        ("build/2/*.o(.text)\n lib-1/*.o = 3;", "lib-1/*.o"),
+        ("2/*.o = 1;", "2/*.o"),
+        ("lib-1/*.o\n = 1;", "lib-1/*.o"),
+        ("PROVIDE(lib-1/*.o = 1);", "lib-1/*.o"),
+        ("PROVIDE( x = 1 );", "x"),
+        ("HIDDEN(a:b = 1);", "a:b"),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}");
+        assert_no_errors(&text);
+        assert_eq!(assignment_targets(&text), [target], "{text}");
+        assert!(
+            parse(&text).assignments_read_as_files().is_empty(),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        node_texts("SECTIONS { .t : { . = .; } }", SyntaxKind::DOT_EXPR),
+        [".", "."]
+    );
+    // In `PROVIDE` and `HIDDEN` in a body ld reads the target in its WILD
+    // state too, and then wants `=`: these are syntax errors for ld (probes
+    // reject_glued_provide_in_body, reject_half_glued_provide_in_body).
+    for (body, name) in [
+        ("PROVIDE(x=1);", "x=1"),
+        ("PROVIDE(x= 1);", "x="),
+        ("PROVIDE_HIDDEN(x=1);", "x=1"),
+        ("HIDDEN(x =1);", "=1"),
+        ("PROVIDE(x =1);", "=1"),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}");
+        let parse = parse(&text);
+        let errors = parse.errors();
+        assert_eq!(errors.len(), 1, "{text:?}: {errors:?}");
+        assert_eq!(&text[errors[0].range], name, "{text:?}");
+        assert_eq!(assignment_targets(&text), ["x"], "{text}");
+    }
+    // An `&` after such a name is a syntax error for ld.
+    assert!(!parse("SECTIONS { .t : { x=a & b; } }").errors().is_empty());
+}
+
 /// The texts of the `NAME_REF`s in the values of the assignments of `text`
 /// (not their targets).
 fn value_name_refs(text: &str) -> Vec<String> {
@@ -1059,7 +1314,7 @@ fn sections_forms_parse_without_errors() {
         "SECTIONS { .t : AT(0x100) ALIGN(16) ALIGN_WITH_INPUT SUBALIGN(4) ONLY_IF_RO { } \
          .d : ONLY_IF_RW { } .s : SPECIAL { } }",
         "SECTIONS { .data : { } >RAM AT>FLASH :data :rw =0xff, .bss : { } > RAM AT > FLASH }",
-        "SECTIONS { \"quoted name\" : { } /DISCARD/ : { *(.comment) } .x:{ } }",
+        "SECTIONS { \"quoted name\" : { } /DISCARD/ : { *(.comment) } .x :{ } }",
         "SECTIONS { .t : { KEEP(*(.init)) KEEP (*crtbegin.o(.ctors)) KEEP(*(SORT(.ctors.*))) \
          *(.text .text.*) *(.a, .b) *crt?.o(.ctors) /usr/lib/crt0.o(.text) foo.o; \
          SORT(*)(.text) SORT(CONSTRUCTORS) CONSTRUCTORS CREATE_OBJECT_SYMBOLS } }",
@@ -1267,17 +1522,19 @@ fn pattern_numbers_before_glob_end_no_body() {
             "{s}"
         );
     }
-    // A comment glued to a name still is one where ld reads it as part of
-    // the name, but no pattern goes on after it: `x` is assigned.
+    // In a section body, ld reads `/*` right after a name as part of it:
+    // `x/* c */ = 1;` is the file names `x/*` and `c` and an assignment of
+    // the symbol `*/`, and `x/**/ = 2;` assigns `x/**/` (probe
+    // accept_body_assignment_targets).
     let s = "SECTIONS { .t : { x/* c */ = 1; x/**/ = 2; } }";
     assert_no_errors(s);
-    assert_eq!(count_nodes(s, SyntaxKind::ASSIGNMENT), 2);
+    assert_eq!(assignment_targets(s), ["*/", "x/**/"]);
+    assert_eq!(node_texts(s, SyntaxKind::FILE_PATTERN), ["x/*", "c"]);
     // Followed by an assignment operator, a pattern cut by a comment is the
-    // target of an assignment for ld (of the symbol `x-1/*c*/`); the
-    // server reads it as before, an assignment to `x-1`.
+    // target of an assignment for ld, of the symbol `x-1/*c*/`.
     let s = "SECTIONS { .t : { x-1/*c*/ = 1; y-2/*c*/ += 2; } }";
     assert_no_errors(s);
-    assert_eq!(count_nodes(s, SyntaxKind::ASSIGNMENT), 2);
+    assert_eq!(assignment_targets(s), ["x-1/*c*/", "y-2/*c*/"]);
 }
 
 #[test]
@@ -1565,7 +1822,8 @@ fn keywords_valid_in_sections_do_not_end_it() {
 #[test]
 fn section_garbage_recovers() {
     for (s, errors, sections) in [
-        ("SECTIONS { .t : { >> <> *(.a) } }", 1, 1),
+        // In a section body GNU ld ignores `>` and `<` too, with a warning.
+        ("SECTIONS { .t : { >> <> *(.a) } }", 0, 1),
         ("SECTIONS { .a { *(.a) } .b : { } }", 1, 2),
         ("SECTIONS { .a : .b : { } }", 1, 2),
         ("SECTIONS { 123 .a : { } }", 1, 1),

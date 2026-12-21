@@ -1,6 +1,9 @@
 //! `MEMORY { name (attrs) : ORIGIN = expr, LENGTH = expr ... }`.
 
-use super::{at_command_start, expr, include_cmd, script_name};
+use super::{
+    at_command_start, expr, glued_name_error, include_cmd, ld_script_name_len, script_name,
+    script_name_len,
+};
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -50,20 +53,37 @@ pub(super) fn items(p: &mut Parser) {
     }
 }
 
+/// `name [(attrs)] : ORIGIN = expr [,] LENGTH = expr`. GNU ld reads the
+/// name on through `:` and `=` (see [`super::LD_SCRIPT_NAME_TOKENS`]), so
+/// that `R1: : ...` is the region `R1:`; where no `:` or attributes follow
+/// that name, as in `R1: ORIGIN = 0`, it stops with a syntax error, which
+/// is reported, and the region is read as meant.
 fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
+    let mut glued = false;
     if !p.eat(STRING) {
-        script_name(p);
+        let ld = ld_script_name_len(p, 0);
+        let short = script_name_len(p, 0);
+        if ld > short && !matches!(p.nth(ld), COLON | L_PAREN) {
+            glued_name_error(p, ld, short, "a memory region");
+            glued = true;
+            script_name(p);
+        } else {
+            for _ in 0..ld {
+                p.bump_any();
+            }
+        }
     }
     name.complete(p, NAME);
     if p.at(L_PAREN) {
         attrs(p);
     }
     p.expect(COLON);
-    spec(p, ORIGIN_KW, LENGTH_KW, ORIGIN_SPEC, "`ORIGIN`");
+    // The specs are part of the name ld read in `R1:o=0,l=1`: one error.
+    spec(p, ORIGIN_KW, LENGTH_KW, ORIGIN_SPEC, "`ORIGIN`", !glued);
     p.eat(COMMA);
-    spec(p, LENGTH_KW, ORIGIN_KW, LENGTH_SPEC, "`LENGTH`");
+    spec(p, LENGTH_KW, ORIGIN_KW, LENGTH_SPEC, "`LENGTH`", !glued);
     m.complete(p, MEMORY_REGION);
 }
 
@@ -92,12 +112,32 @@ fn attrs(p: &mut Parser) {
 
 /// `keyword = expr`, where the keyword is one of `names`. A missing keyword
 /// is reported; a wrong one (not in `other`) is consumed with an error when
-/// an `=` follows.
-fn spec(p: &mut Parser, names: &[&str], other: &[&str], kind: SyntaxKind, what: &str) {
+/// an `=` follows. GNU ld reads `ORIGIN=0` as one name and stops with a
+/// syntax error; that is reported if `glued_errors`.
+fn spec(
+    p: &mut Parser,
+    names: &[&str],
+    other: &[&str],
+    kind: SyntaxKind,
+    what: &str,
+    glued_errors: bool,
+) {
     let is_kw = |p: &Parser, names: &[&str]| p.at(IDENT) && names.contains(&p.current_text());
     if !is_kw(p, names) && (is_kw(p, other) || p.nth(1) != EQ || !p.at(IDENT)) {
         p.error(&format!("expected {what}"));
         return;
+    }
+    if glued_errors && p.nth(1) == EQ && p.nth_joined(1) {
+        let len = ld_script_name_len(p, 0);
+        let name = p.next_text(len);
+        let keyword = p.current_text();
+        p.error_at_next(
+            len,
+            &format!(
+                "ld reads `{name}` as one name, not as `{keyword} =`, and stops with a syntax \
+                 error; write spaces around `=`"
+            ),
+        );
     }
     let m = p.start();
     if is_kw(p, names) {

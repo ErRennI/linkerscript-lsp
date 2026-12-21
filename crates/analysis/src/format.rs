@@ -45,7 +45,10 @@ pub fn format(an: &Analysis, file: FileId) -> Option<String> {
         [range] if range.start() == 0.into() && &text[*range] == "\u{feff}" => &text[*range],
         _ => return None,
     };
-    let mut collector = Collector::default();
+    let mut collector = Collector {
+        one_line: parse.assignments_read_as_files().to_vec(),
+        ..Collector::default()
+    };
     collector.root(&parse.syntax_node());
     let crlf = text.contains('\n') && text.matches('\n').count() == text.matches("\r\n").count();
     let newline = if crlf { "\r\n" } else { "\n" };
@@ -243,6 +246,9 @@ struct Collector {
     newlines: usize,
     /// The indentation of the line that the next code piece starts.
     line: Option<usize>,
+    /// Runs of items that stay on one line: the file names that GNU ld
+    /// reads where an assignment such as `x =1;` was meant.
+    one_line: Vec<TextRange>,
 }
 
 impl Collector {
@@ -355,7 +361,14 @@ impl Collector {
                     self.element(element, depth)
                 }
                 element => {
-                    self.line = Some(depth);
+                    let start = element.text_range().start();
+                    let continues_run = self
+                        .one_line
+                        .iter()
+                        .any(|run| run.start() < start && start < run.end());
+                    if !continues_run {
+                        self.line = Some(depth);
+                    }
                     after_item = true;
                     self.element(element, depth);
                 }

@@ -438,7 +438,7 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
         "MEMORY { R1 : ORIGIN = 0, LENGTH = 4K }\n\
          PHDRS { text PT_LOAD ; }\n\
          SECTIONS {\n\
-         \x20 .a: { *(.a) }\n\
+         \x20 .a: : { *(.a) }\n\
          \x20 .b :{ *(.b) } >R1:text\n\
          \x20 .c : { *(.c) } > R1 AT > R1 : text = 0x90\n\
          \x20 .d : { *(.d) } >R1 :text=0x90\n\
@@ -452,7 +452,7 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
                 text PT_LOAD;
             }
             SECTIONS {
-                .a: {
+                .a: : {
                     *(.a)
                 }
                 .b : {
@@ -474,17 +474,18 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
 
 #[test]
 fn format_keeps_spacing_ld_reads_in_memory() {
-    // `=` before a value and `,` after one read the same either way.
+    // `=` before a value and `,` after one read the same either way; the
+    // `:` of `R1:` is part of the name.
     check(
         "MEMORY {\n\
-         \x20 R1: ORIGIN = 0, LENGTH = 1K\n\
-         \x20 R2 : ORIGIN= 0, LENGTH= 1K\n\
+         \x20 R1: : ORIGIN = 0, LENGTH = 1K\n\
+         \x20 R2 : ORIGIN =0, LENGTH =1K\n\
          \x20 R3 (rw !x) : ORIGIN =0x1000,LENGTH =1K,R4 (rw!x) : ORIGIN = 0, LENGTH = 1K\n\
          }\n",
         expect![[r#"
             MEMORY {
-                R1: ORIGIN = 0, LENGTH = 1K
-                R2 : ORIGIN= 0, LENGTH= 1K
+                R1: : ORIGIN = 0, LENGTH = 1K
+                R2 : ORIGIN = 0, LENGTH = 1K
                 R3 (rw !x) : ORIGIN = 0x1000, LENGTH = 1K,
                 R4 (rw!x) : ORIGIN = 0, LENGTH = 1K
             }
@@ -494,18 +495,20 @@ fn format_keeps_spacing_ld_reads_in_memory() {
 
 #[test]
 fn format_keeps_spacing_ld_reads_in_assignments() {
-    // An assignment's target and operator are read as names; its value is
-    // an expression, where `x-1` and `8/2` are operations but `x/y` and
-    // `./2` are symbols, and `x/-y` is the symbol `x/` minus `y`.
+    // An assignment's target and operator are read as names, so that
+    // `x= = 1` assigns `x=`, and in a section body `z=.` and `z =.` are
+    // file names for ld; its value is an expression, where `x-1` and `8/2`
+    // are operations but `x/y` and `./2` are symbols, and `x/-y` is the
+    // symbol `x/` minus `y`.
     check(
-        "x=1;\n\
-         x =1;\n\
-         x= 1;\n\
-         x+= 1;\n\
-         PROVIDE(y=2);\n\
+        "x =1;\n\
+         x= = 1;\n\
+         x+ = 1;\n\
+         y:z = 2;\n\
+         PROVIDE(y =2);\n\
          SECTIONS {\n\
-         \x20 .=0x1000;\n\
-         \x20 .text : { z=.; *(.text) }\n\
+         \x20 . =0x1000;\n\
+         \x20 .text : { z=.; z =.; *(.text) }\n\
          }\n\
          a = 1 ;\n\
          b = x/y;\n\
@@ -516,15 +519,16 @@ fn format_keeps_spacing_ld_reads_in_assignments() {
          g = MAX(x , y);\n\
          h = ./2;\n",
         expect![[r#"
-            x=1;
             x =1;
-            x= 1;
-            x+= 1;
-            PROVIDE(y=2);
+            x= = 1;
+            x+ = 1;
+            y:z = 2;
+            PROVIDE(y =2);
             SECTIONS {
-                .=0x1000;
+                . =0x1000;
                 .text : {
                     z=.;
+                    z =.;
                     *(.text)
                 }
             }

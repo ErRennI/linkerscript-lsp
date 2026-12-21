@@ -632,7 +632,7 @@ fn hover_roundtrip() {
 
 #[test]
 fn formatting_roundtrip() {
-    let text = "SECTIONS{\n.text:{*(.text)}\n}\n";
+    let text = "SECTIONS{\n.text :{*(.text)}\n}\n";
     let (mut client, _) = Client::start(json!({}));
     client.open(URI, text);
     let options = json!({ "tabSize": 4, "insertSpaces": true });
@@ -644,7 +644,7 @@ fn formatting_roundtrip() {
         edits,
         json!([{
             "range": { "start": position(0, 0), "end": position(3, 0) },
-            "newText": "SECTIONS {\n    .text: {\n        *(.text)\n    }\n}\n"
+            "newText": "SECTIONS {\n    .text : {\n        *(.text)\n    }\n}\n"
         }])
     );
     // Formatted text needs no edits.

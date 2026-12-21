@@ -66,7 +66,7 @@ fn is_symbol_char(c: char) -> bool {
 }
 
 /// The characters of a pattern in ld's WILD state.
-fn is_wild_char(c: char) -> bool {
+pub(crate) fn is_wild_char(c: char) -> bool {
     is_ident_continue(c)
         || matches!(
             c,

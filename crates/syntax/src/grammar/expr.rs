@@ -24,11 +24,17 @@ pub(crate) fn expr(p: &mut Parser) {
 /// symbols for GNU ld, and `y/` is the symbol of `y/*2`.
 const EXPRESSION_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE];
 
-/// The target of an assignment: a symbol, which may be quoted, or `.` as
-/// a `DOT_EXPR`. GNU ld reads it with the characters of file names, so
-/// `a-b` and `y/2` are targets; see [`super::script_name`].
-pub(crate) fn target(p: &mut Parser) {
-    script_name_ref(p);
+/// The target of an assignment, the next `len` tokens (a quoted name, or
+/// a name written without spaces), as a `NAME_REF`, or `.` alone as a
+/// `DOT_EXPR`. GNU ld reads it with the characters of file names, so `a-b`
+/// and `y/2` are targets, and in section bodies with those of patterns.
+pub(crate) fn target(p: &mut Parser, len: usize) {
+    let m = p.start();
+    let dot = len <= 1 && p.at(IDENT) && p.current_text() == ".";
+    for _ in 0..len.max(1) {
+        p.bump_any();
+    }
+    m.complete(p, if dot { DOT_EXPR } else { NAME_REF });
 }
 
 /// A quoted name, `.` alone as a `DOT_EXPR`, or a name read on through the
@@ -295,7 +301,7 @@ mod tests {
         let mut p = Parser::new(text);
         expr(&mut p);
         assert_eq!(p.lex_mode(), LexMode::Script, "{text:?}");
-        let (_, tokens) = p.finish();
+        let (_, tokens, _) = p.finish();
         tokens.iter().map(|t| t.kind).collect()
     }
 

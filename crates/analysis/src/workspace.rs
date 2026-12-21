@@ -120,7 +120,7 @@ impl File {
             .into_iter()
             .find(|&kind| {
                 let parse = self.parse_as(kind);
-                parse.errors().is_empty() && holds_block_content(&parse.syntax_node(), kind)
+                parse.errors().is_empty() && holds_block_content(parse, kind)
             })
             .unwrap_or(Script)
     }
@@ -179,19 +179,28 @@ fn starts_with_command(root: &SyntaxNode) -> bool {
         })
 }
 
-/// Whether `root`, a file parsed as the inside of a block of `kind`, holds
+/// Whether `parse`, a file parsed as the inside of a block of `kind`, holds
 /// something found only there: a memory region; an output section or an
 /// `OVERLAY`; an input section description with its sections, `KEEP`, a
 /// data or `FILL` command, or a sorting keyword. A file name alone does
-/// not count, as any half-typed word reads as one.
-fn holds_block_content(root: &SyntaxNode, kind: FragmentKind) -> bool {
+/// not count, as any half-typed word reads as one, nor do the file names
+/// that GNU ld reads where an assignment such as `x=ALIGN(4);` was meant.
+fn holds_block_content(parse: &Parse, kind: FragmentKind) -> bool {
     use SyntaxKind::*;
-    root.descendants().any(|node| match kind {
+    let misread = |node: &SyntaxNode| {
+        parse
+            .assignments_read_as_files()
+            .iter()
+            .any(|run| run.contains_range(node.text_range()))
+    };
+    parse.syntax_node().descendants().any(|node| match kind {
         FragmentKind::Script => true,
         FragmentKind::MemoryBody => node.kind() == MEMORY_REGION,
         FragmentKind::SectionsBody => matches!(node.kind(), OUTPUT_SECTION | OVERLAY_CMD),
         FragmentKind::OutputSectionBody => match node.kind() {
-            INPUT_SECTION => node.children().any(|c| c.kind() == SECTION_PATTERN_LIST),
+            INPUT_SECTION => {
+                node.children().any(|c| c.kind() == SECTION_PATTERN_LIST) && !misread(&node)
+            }
             KEEP | DATA_CMD | FILL_CMD | SORT_SPEC => true,
             _ => false,
         },

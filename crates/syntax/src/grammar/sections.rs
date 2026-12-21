@@ -2,10 +2,11 @@
 //! descriptions, `OVERLAY`, and the statements allowed among them.
 
 use super::{
-    assert_cmd, assignment_stmt, at_assignment, at_command_start, expr, include_cmd, paren_command,
-    script_name, top_level_cmd, Cmd, ASSIGN_OPS,
+    assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
+    include_cmd, ld_script_name_len, paren_command, script_name, top_level_cmd, Assignment, Cmd,
+    ASSIGN_OPS,
 };
-use crate::lexer::{wild_name_len, LexMode};
+use crate::lexer::{is_wild_char, wild_name_len, LexMode};
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -66,6 +67,9 @@ const SECTION_NAME_TOKENS: &[SyntaxKind] =
 /// The longest name, in tokens, that [`at_output_section_start`] recognizes.
 const NAME_LOOKAHEAD: usize = 16;
 
+/// How many tokens [`section_header_follows`] looks at.
+const HEADER_LOOKAHEAD: usize = 64;
+
 /// The current token must be `{`.
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
@@ -100,15 +104,23 @@ fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
 /// unclosed.
 pub(super) fn item(p: &mut Parser) -> bool {
     if p.at_kw("OVERLAY") && !ASSIGN_OPS.contains(&p.nth(1)) {
-        overlay(p);
-        return true;
+        // `OVERLAY-1 : { }` is an output section for GNU ld, and so is
+        // `OVERLAY: : { }`; `OVERLAY: {` is a syntax error.
+        let len = ld_script_name_len(p, 0);
+        if len == 1 || !section_header_follows(p, len) {
+            if len > 1 {
+                glued_name_error(p, len, 1, "an output section");
+            }
+            overlay(p);
+            return true;
+        }
     }
     // Before commands, so that `INPUT (NOLOAD) : {}` is a section.
     if at_output_section_start(p) {
         output_section(p);
         return true;
     }
-    if statement(p) {
+    if statement(p, LexMode::Script) {
         return true;
     }
     if p.at_kw("ENTRY") && at_command_start(p) {
@@ -131,17 +143,29 @@ pub(super) fn item(p: &mut Parser) -> bool {
 
 /// Assignments, `PROVIDE`, `PROVIDE_HIDDEN`, `HIDDEN`, `ASSERT` and
 /// `INCLUDE`, parsed as at the top level. They may appear both directly in
-/// `SECTIONS` and in section bodies. Returns `false` if none starts here.
-fn statement(p: &mut Parser) -> bool {
-    if at_assignment(p) {
-        assignment_stmt(p);
-        return true;
+/// `SECTIONS`, where GNU ld reads names in its SCRIPT state (`state` is
+/// [`LexMode::Script`]), and in section bodies, where it reads them in its
+/// WILD state ([`LexMode::Wild`]) and [`body_item`] reads assignments.
+/// Returns `false` if none starts here.
+fn statement(p: &mut Parser, state: LexMode) -> bool {
+    if state == LexMode::Script {
+        // `x=1;` is one name for ld, unless it names a section, as in
+        // `x=1 : { }`.
+        let assignment = match assignment_at(p) {
+            Some(Assignment::Read(_)) => true,
+            Some(Assignment::Glued { name, .. }) => !section_header_follows(p, name),
+            None => false,
+        };
+        if assignment {
+            assignment_stmt(p, state);
+            return true;
+        }
     }
     if !at_command_start(p) {
         return false;
     }
     match top_level_cmd(p) {
-        Some(Cmd::Provide) => assignment_stmt(p),
+        Some(Cmd::Provide) => assignment_stmt(p, state),
         Some(Cmd::Assert) => assert_cmd(p),
         Some(Cmd::Include) => include_cmd(p),
         _ => return false,
@@ -176,11 +200,29 @@ fn at_output_section_start(p: &Parser) -> bool {
     }
 }
 
+/// Whether what follows a name of `n` tokens makes it the name of an
+/// output section for GNU ld: an address and a type, if any, and `:`, before
+/// a `{`. Past [`HEADER_LOOKAHEAD`] tokens, it is taken to.
+fn section_header_follows(p: &Parser, n: usize) -> bool {
+    let mut depth = 0u32;
+    for i in n..n + HEADER_LOOKAHEAD {
+        match p.nth(i) {
+            EOF => return false,
+            COLON if depth == 0 => return true,
+            L_CURLY | R_CURLY | SEMICOLON if depth == 0 => return false,
+            L_PAREN => depth += 1,
+            R_PAREN => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
 /// `name [addr] [(type)] : [attributes] { body } [>region] [AT>region]
 /// [:phdr...] [=fill] [,]`.
 fn output_section(p: &mut Parser) {
     let m = p.start();
-    section_name(p);
+    section_name(p, false);
     if !at_section_type(p, 0) && !p.at(COLON) && at_expr_start(p) {
         address(p);
     }
@@ -198,13 +240,27 @@ fn output_section(p: &mut Parser) {
     m.complete(p, OUTPUT_SECTION);
 }
 
-/// An output section name as a `NAME`: a quoted string, or a name such as
-/// `.text` or `/DISCARD/` written without spaces.
-fn section_name(p: &mut Parser) {
+/// An output or `overlay` section name as a `NAME`: a quoted string, or a
+/// name such as `.text` or `/DISCARD/` written without spaces. GNU ld reads
+/// it on through `:` and `=` (see [`super::LD_SCRIPT_NAME_TOKENS`]), so
+/// that `.t: : { }` is the section `.t:`; where that is no section, as in
+/// `.text: {`, it stops with a syntax error, which is reported, and the
+/// name is read as meant.
+fn section_name(p: &mut Parser, overlay: bool) {
     let m = p.start();
     if !p.eat(STRING) {
-        p.bump_any();
-        while p.at_any(SECTION_NAME_TOKENS) && p.at_joined() {
+        let mut short = 1;
+        while SECTION_NAME_TOKENS.contains(&p.nth(short)) && p.nth_joined(short) {
+            short += 1;
+        }
+        let ld = ld_script_name_len(p, 0).max(short);
+        let len = if ld > short && !overlay && !section_header_follows(p, ld) {
+            glued_name_error(p, ld, short, "the output section");
+            short
+        } else {
+            ld
+        };
+        for _ in 0..len {
             p.bump_any();
         }
     }
@@ -391,44 +447,187 @@ pub(super) fn body_items(p: &mut Parser) {
 /// `false`, consuming nothing, where the body seems to have been left
 /// unclosed: at a command that cannot appear in it or at the next section.
 fn body_item(p: &mut Parser) -> bool {
-    // What the item is, is decided on the tokens of commands and
-    // expressions, unless they cut a pattern with a comment: then the
-    // tokens after that comment tell nothing, and the pattern does, as GNU
-    // ld reads it (in its WILD state).
-    let whole_pattern = at_pattern_cut_by_comment(p) && {
-        p.relex(LexMode::Wild);
-        // Assigned, it is the name of a symbol for ld. The server reads
-        // the assignment as it does without the comment.
-        let assigned = ASSIGN_OPS.contains(&p.nth(pattern_len(p)));
-        if assigned {
-            p.relex(LexMode::Script);
+    // GNU ld reads section bodies in its WILD state, where a name goes on
+    // through `=` and the characters of patterns. What the item is, is
+    // decided on the tokens of commands and expressions, as they read the
+    // same, except for assignments: an assignment is one where ld's name
+    // is followed by its operator, and what reads as an assignment
+    // otherwise is input file names for ld. A pattern cut by a comment,
+    // where the tokens after that comment tell nothing, is read whole, as
+    // ld reads it.
+    if !at_pattern_cut_by_comment(p) {
+        if let Some(assignment) = assignment_at(p) {
+            if matches!(assignment, Assignment::Read(target)
+                if target_reads_the_same_in_wild(p, target))
+            {
+                assignment_stmt(p, LexMode::Script);
+                return true;
+            }
+            p.relex(LexMode::Wild);
+            if at_wild_assignment(p) {
+                assignment_stmt(p, LexMode::Wild);
+            } else {
+                assignment_read_as_files(p);
+            }
+            return true;
         }
-        !assigned
-    };
-    if !whole_pattern {
         if let Some(item) = statement_item(p) {
             return item;
         }
-        // GNU ld reads input section descriptions in its WILD state.
-        p.relex(LexMode::Wild);
     }
-    if at_pattern_start(p) {
+    p.relex(LexMode::Wild);
+    if at_wild_assignment(p) {
+        assignment_stmt(p, LexMode::Wild);
+        return true;
+    }
+    if at_wild_name(p) {
         input_section(p);
         p.relex(LexMode::Script);
-    } else {
+        return true;
+    }
+    p.relex(LexMode::Script);
+    let message = "expected an input section description or statement";
+    if at_pattern_start(p) {
         // Lexed anew, the text no longer starts a pattern (as when what
         // looked like a pattern opens a comment). It is skipped as it was
         // lexed before, which consumes it.
-        p.relex(LexMode::Script);
-        p.err_and_bump("expected an input section description or statement");
+        p.err_and_bump(message);
+    } else {
+        p.err_recover(message, PATTERN_START);
+    }
+    true
+}
+
+/// Whether the assignment that starts here, lexed as commands are, reads
+/// the same in GNU ld's WILD state, as most do, such as `. = ALIGN(4);`;
+/// then the text need not be lexed again. See
+/// [`target_reads_the_same_in_wild`].
+pub(super) fn reads_the_same_in_wild(p: &Parser) -> bool {
+    matches!(assignment_at(p), Some(Assignment::Read(target))
+        if target_reads_the_same_in_wild(p, target))
+}
+
+/// Whether the target of `target` tokens of an assignment that starts here,
+/// lexed as commands are, and its operator read the same in GNU ld's WILD
+/// state, where a name goes on through the characters of patterns: no name
+/// goes on past the target, as one does with the `*` of `x*= 1` or the `/*`
+/// of a comment right after it, nor through the operator, as in `x =1`.
+fn target_reads_the_same_in_wild(p: &Parser, target: usize) -> bool {
+    // `+=` is two tokens of names in the WILD state.
+    let compound = (1..target).any(|n| matches!(p.nth(n), PLUS_EQ | MINUS_EQ | SLASH_EQ | EQ2));
+    // Whether a name of the WILD state that takes in the `n`-th token ahead
+    // ends with it: the tokens of a target are made of characters of
+    // patterns, unless quoted, and so is an operator that ends with one
+    // (or is taken to be, as `<<=`, which then is lexed again).
+    let name_ends = |n: usize| {
+        let len = p.nth_text(n).len();
+        let text = p.nth_rest(n).as_bytes();
+        let wild = |i: usize| text.get(i).is_some_and(|&b| is_wild_char(char::from(b)));
+        !(len > 0 && wild(len - 1) && wild(len))
+    };
+    !compound && name_ends(target - 1) && name_ends(target)
+}
+
+/// What reads as an assignment in commands but not in GNU ld's WILD state,
+/// as `_etext=.;`, `x =1;` or `x*=1;` in a section body: ld reads input file
+/// names (`_etext=.`; `x` and `=1`; the pattern `x*=1`). They are read as
+/// such, and the place is noted when a `;` ends them. The text must be
+/// lexed in [`LexMode::Wild`]; it is lexed in [`LexMode::Script`] after.
+fn assignment_read_as_files(p: &mut Parser) {
+    let start = p.position();
+    // The first name is the target of the assignment as it reads, also
+    // where it reads as a keyword, as `INCLUDE~=` does; a name or a quoted
+    // string there starts a name of the WILD state too. ld goes on reading
+    // file names (even `b`, `:` and `c` in `x=a ? b : c;`) up to a command
+    // or a name it assigns, as `*/` in `x/* c */ = 1;`.
+    while at_wild_name(p) {
+        input_section(p);
+        if at_command_start(p) || at_wild_assignment(p) {
+            break;
+        }
+    }
+    let names = p.range_since(start);
+    p.relex(LexMode::Script);
+    if let Some(range) = names.filter(|_| p.at(SEMICOLON)) {
+        p.note_assignment_read_as_files(range);
+    }
+}
+
+/// Whether an assignment starts here, as GNU ld reads it in a section body
+/// (lexed in [`LexMode::Wild`]): a quoted name or a name of its WILD state,
+/// such as `x`, `a:b` or `lib-1/*.o`, and an operator.
+fn at_wild_assignment(p: &Parser) -> bool {
+    let len = match p.current() {
+        STRING => 1,
+        _ if at_wild_name(p) => pattern_len(p),
+        _ => return false,
+    };
+    wild_assign_op_at(p, len)
+}
+
+/// Whether the `n`-th token ahead, lexed in [`LexMode::Wild`] right after a
+/// name, is an assignment operator for GNU ld, and does not start a name,
+/// as the `=` of `=1` does.
+fn wild_assign_op_at(p: &Parser, n: usize) -> bool {
+    match p.nth(n) {
+        EQ => !(p.nth_joined(n + 1) && PATTERN_TOKENS.contains(&p.nth(n + 1))),
+        kind => ASSIGN_OPS.contains(&kind),
+    }
+}
+
+/// The target of an assignment in a section body, as GNU ld reads it in
+/// its WILD state, if one is here (lexed in [`LexMode::Wild`]): a quoted
+/// name or a name of patterns, such as `lib-1/*.o`. In `PROVIDE(...)` and
+/// the like, ld then wants `=`, and stops with a syntax error where the
+/// name takes it in, as in `x=1`, or where a name follows, as `=1` in
+/// `x =1`; that is reported, and the target is read as meant.
+pub(super) fn wild_target(p: &mut Parser) -> bool {
+    let len = match p.current() {
+        STRING => 1,
+        _ if at_wild_name(p) => pattern_len(p),
+        _ => return false,
+    };
+    if wild_assign_op_at(p, len) {
+        expr::target(p, len);
+        return true;
+    }
+    if let Some(eq) = (1..len).find(|&n| p.nth(n) == EQ) {
+        let op = match p.nth(eq - 1) {
+            PLUS | MINUS | STAR | SLASH | CARET if eq > 1 => eq - 1,
+            _ => eq,
+        };
+        let name = p.next_text(len);
+        let op_text = format!("{}=", if op < eq { p.nth_text(op) } else { "" });
+        p.error_at_next(
+            len,
+            &format!(
+                "ld reads `{name}` in a section body as one name, not as an assignment, and \
+                 stops with a syntax error; write spaces around `{op_text}`"
+            ),
+        );
+        expr::target(p, op);
+        return true;
+    }
+    expr::target(p, len);
+    if p.at(EQ) && at_wild_name(p) {
+        let len = pattern_len(p);
+        let name = p.next_text(len);
+        p.error_at_next(
+            len,
+            &format!(
+                "ld reads `{name}` in a section body as one name, not as `=` and a value, and \
+                 stops with a syntax error; write a space after `=`"
+            ),
+        );
     }
     true
 }
 
 /// A body item other than an input section description, as for
-/// [`body_item`], or `None` where an input section description starts.
+/// [`body_item`], or `None` where none starts: the item is then read in GNU
+/// ld's WILD state.
 fn statement_item(p: &mut Parser) -> Option<bool> {
-    if statement(p) {
+    if statement(p, LexMode::Wild) {
         return Some(true);
     }
     if p.at(IDENT) && p.nth(1) == L_PAREN {
@@ -456,13 +655,6 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
     }
     if at_command_start(p) || at_output_section_start(p) {
         return Some(false);
-    }
-    if !at_pattern_start(p) {
-        p.err_recover(
-            "expected an input section description or statement",
-            PATTERN_START,
-        );
-        return Some(true);
     }
     None
 }
@@ -526,6 +718,18 @@ fn at_pattern_start(p: &Parser) -> bool {
         || (p.at(COLON) && p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)))
 }
 
+/// Whether a name of GNU ld's WILD state starts here, in text lexed in
+/// [`LexMode::Wild`]: a pattern (see [`at_pattern_start`]), or a name that
+/// starts with another character of patterns, as `+`, `,`, `:` or `=1` do.
+/// `=` and `]` alone are tokens of their own for ld, no names.
+fn at_wild_name(p: &Parser) -> bool {
+    at_pattern_start(p)
+        || match p.current() {
+            EQ | R_BRACK => p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)),
+            kind => PATTERN_TOKENS.contains(&kind),
+        }
+}
+
 fn at_sort(p: &Parser) -> bool {
     p.at(IDENT) && SORT_KWS.contains(&p.current_text()) && p.nth(1) == L_PAREN
 }
@@ -543,7 +747,7 @@ fn input_section(p: &mut Parser) {
     }
     if at_sort(p) {
         sort_spec(p, FILE_PATTERN);
-    } else if at_pattern_start(p) {
+    } else if at_wild_name(p) {
         pattern(p, FILE_PATTERN);
     } else {
         p.error("expected a file name pattern");
@@ -703,7 +907,7 @@ fn overlay_sections(p: &mut Parser) {
 
 fn overlay_section(p: &mut Parser) {
     let m = p.start();
-    section_name(p);
+    section_name(p, true);
     if p.at(L_CURLY) {
         body(p);
     } else {

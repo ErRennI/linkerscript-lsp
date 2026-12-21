@@ -86,10 +86,28 @@ const FILE_NAME_TOKENS: &[SyntaxKind] = &[
 /// after `>`, `AT>` and `:`, assignment targets and the arguments of
 /// `ORIGIN`, `LENGTH`, `ADDR`, `SIZEOF`, `LOADADDR` and `ALIGNOF`. Written
 /// without spaces between them, they are one name, as in `RAM-2` or `y/2`.
-/// (ld goes on through `:`, `,`, `=` and a few more, which are read alone
-/// here.)
+/// (ld goes on through `:`, `,` and `=` too; see [`LD_SCRIPT_NAME_TOKENS`].)
 pub(crate) const SCRIPT_NAME_TOKENS: &[SyntaxKind] =
     &[IDENT, NUMBER, MINUS, PLUS, SLASH, TILDE, L_BRACK, R_BRACK];
+
+/// The tokens of a name of GNU ld's SCRIPT state (`FILENAMECHAR` in its
+/// `ldlex.l`): those of [`SCRIPT_NAME_TOKENS`], `:`, `,` and `=`, and the
+/// operators made of them. Written without spaces between them, they are
+/// one name for ld, so that `x=1`, `.text:` and `R1:` are names where it
+/// reads names in commands: assignment targets directly in a script or in
+/// `SECTIONS`, output section, overlay section and memory region names, and
+/// `ORIGIN` and `LENGTH`. Where the names after them are read with
+/// [`SCRIPT_NAME_TOKENS`] only, the parser reports the error that ld
+/// stops with, and reads the rest as meant.
+pub(crate) const LD_SCRIPT_NAME_TOKENS: &[SyntaxKind] = &[
+    IDENT, NUMBER, MINUS, PLUS, SLASH, TILDE, L_BRACK, R_BRACK, COLON, COMMA, EQ, EQ2, PLUS_EQ,
+    MINUS_EQ, SLASH_EQ,
+];
+
+/// The assignment operators made of the characters of names of GNU ld's
+/// SCRIPT state, which it reads as part of a name written right before
+/// them: `x=1` and `x+=1` are names there.
+const GLUED_ASSIGN_OPS: &[SyntaxKind] = &[EQ, PLUS_EQ, MINUS_EQ, SLASH_EQ];
 
 /// The longest name, in tokens, that lookahead for one recognizes.
 pub(crate) const NAME_LOOKAHEAD: usize = 32;
@@ -106,14 +124,42 @@ pub(crate) fn script_name(p: &mut Parser) {
 /// How many tokens the name starting at the `n`-th token ahead takes, as
 /// [`script_name`] reads it, up to [`NAME_LOOKAHEAD`].
 pub(crate) fn script_name_len(p: &Parser, n: usize) -> usize {
+    name_len(p, n, SCRIPT_NAME_TOKENS)
+}
+
+/// How many tokens the name of GNU ld's SCRIPT state starting at the `n`-th
+/// token ahead takes (see [`LD_SCRIPT_NAME_TOKENS`]), up to
+/// [`NAME_LOOKAHEAD`].
+pub(crate) fn ld_script_name_len(p: &Parser, n: usize) -> usize {
+    name_len(p, n, LD_SCRIPT_NAME_TOKENS)
+}
+
+/// How many tokens the name starting at the `n`-th token ahead takes: that
+/// token and the tokens of `names` written right after it, up to
+/// [`NAME_LOOKAHEAD`].
+fn name_len(p: &Parser, n: usize, names: &[SyntaxKind]) -> usize {
     let mut len = 1;
-    while len < NAME_LOOKAHEAD
-        && SCRIPT_NAME_TOKENS.contains(&p.nth(n + len))
-        && p.nth_joined(n + len)
-    {
+    while len < NAME_LOOKAHEAD && names.contains(&p.nth(n + len)) && p.nth_joined(n + len) {
         len += 1;
     }
     len
+}
+
+/// The error for a name of the next `len` tokens that GNU ld reads on
+/// through the characters of names right after its first `short` tokens,
+/// as the name of `what`, which makes ld stop with a syntax error.
+pub(crate) fn glued_name_error(p: &mut Parser, len: usize, short: usize, what: &str) {
+    let name = p.next_text(len);
+    let glued = p.nth_text(short).chars().next().unwrap_or(':');
+    let advice = if glued == '=' {
+        "write spaces around `=`".to_string()
+    } else {
+        format!("write a space before `{glued}`")
+    };
+    p.error_at_next(
+        len,
+        &format!("ld reads `{name}` as the name of {what} and stops with a syntax error; {advice}"),
+    );
 }
 
 /// The whole input, as a script or as the inside of the block it is
@@ -198,15 +244,34 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     }
 }
 
-/// Whether an assignment starts here: its target, a quoted string or a
-/// name such as `a-b` (see [`script_name`]), and the operator.
-pub(crate) fn at_assignment(p: &Parser) -> bool {
-    let target = match p.current() {
+/// An assignment that starts here, as GNU ld reads names in commands; see
+/// [`assignment_at`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Assignment {
+    /// Its target, of this many tokens, and the operator: a quoted string
+    /// or a name of ld's SCRIPT state such as `a-b` or `x:y` (see
+    /// [`LD_SCRIPT_NAME_TOKENS`]).
+    Read(usize),
+    /// Written with its operator right after its target, as in `x=1` or
+    /// `x+= 1`, which ld reads as one name (and then stops with a syntax
+    /// error): the number of tokens of the target, before the first
+    /// operator in the name ld reads, and of that name.
+    Glued { target: usize, name: usize },
+}
+
+/// The assignment that starts here, if any, as GNU ld reads it in
+/// commands.
+pub(crate) fn assignment_at(p: &Parser) -> Option<Assignment> {
+    let name = match p.current() {
         STRING => 1,
-        IDENT => script_name_len(p, 0),
-        _ => return false,
+        IDENT => ld_script_name_len(p, 0),
+        _ => return None,
     };
-    ASSIGN_OPS.contains(&p.nth(target))
+    if ASSIGN_OPS.contains(&p.nth(name)) {
+        return Some(Assignment::Read(name));
+    }
+    let target = (1..name).find(|&n| GLUED_ASSIGN_OPS.contains(&p.nth(n)))?;
+    Some(Assignment::Glued { target, name })
 }
 
 /// Like [`at_command_start`], in an expression, where GNU ld reads the
@@ -219,7 +284,7 @@ fn top_level_item(p: &mut Parser) {
     match p.current() {
         SEMICOLON => p.bump(SEMICOLON),
         R_CURLY => p.err_and_bump("unmatched `}`"),
-        _ if at_assignment(p) => assignment_stmt(p),
+        _ if assignment_at(p).is_some() => assignment_stmt(p, LexMode::Script),
         _ => match top_level_cmd(p) {
             Some(Cmd::Block(kind)) => block_command(p, kind),
             Some(Cmd::Paren) => paren_command(p, COMMAND),
@@ -228,7 +293,7 @@ fn top_level_item(p: &mut Parser) {
             Some(Cmd::Insert) => insert_cmd(p),
             Some(Cmd::RegionAlias) => paren_command(p, REGION_ALIAS_CMD),
             Some(Cmd::Assert) => assert_cmd(p),
-            Some(Cmd::Provide) => assignment_stmt(p),
+            Some(Cmd::Provide) => assignment_stmt(p, LexMode::Script),
             None => p.err_recover("expected a command or assignment", &[]),
         },
     }
@@ -367,20 +432,23 @@ fn assert_cmd(p: &mut Parser) {
 
 /// `sym op expr` as an `ASSIGNMENT`, or `PROVIDE(sym = expr)` (likewise
 /// `PROVIDE_HIDDEN`, `HIDDEN`) as a `PROVIDE` around one; ended by `;` or `,`.
-fn assignment_stmt(p: &mut Parser) {
+/// GNU ld reads the target in its state `target`: [`LexMode::Script`] in
+/// commands and directly in `SECTIONS`, [`LexMode::Wild`] in section
+/// bodies. The text is lexed in [`LexMode::Script`] before and after.
+fn assignment_stmt(p: &mut Parser, target: LexMode) {
     let m = p.start();
     let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) && !ASSIGN_OPS.contains(&p.nth(1))
     {
         p.bump(IDENT);
         if p.expect(L_PAREN) {
             let inner = p.start();
-            assignment(p, true);
+            assignment(p, true, target);
             inner.complete(p, ASSIGNMENT);
             p.expect(R_PAREN);
         }
         PROVIDE
     } else {
-        assignment(p, false);
+        assignment(p, false, target);
         ASSIGNMENT
     };
     if !p.eat(SEMICOLON) && !p.eat(COMMA) {
@@ -389,12 +457,25 @@ fn assignment_stmt(p: &mut Parser) {
     m.complete(p, kind);
 }
 
-/// `sym op expr`; with `only_eq` (inside `PROVIDE`), the operator must be `=`.
-fn assignment(p: &mut Parser, only_eq: bool) {
-    let has_target = p.at_any(&[IDENT, STRING]);
-    if has_target {
-        expr::target(p);
-    }
+/// `sym op expr`; with `only_eq` (inside `PROVIDE`), the operator must be
+/// `=`. The target is read in GNU ld's state `target`; see
+/// [`assignment_stmt`].
+fn assignment(p: &mut Parser, only_eq: bool, target: LexMode) {
+    // Most targets read the same in both states, and are read without
+    // lexing the text again.
+    let lexed = p.lex_mode();
+    let has_target = if target == LexMode::Wild
+        && (lexed == LexMode::Wild || !sections::reads_the_same_in_wild(p))
+    {
+        if lexed != LexMode::Wild {
+            p.relex(LexMode::Wild);
+        }
+        let has_target = sections::wild_target(p);
+        p.relex(LexMode::Script);
+        has_target
+    } else {
+        script_target(p)
+    };
     if !p.at_any(ASSIGN_OPS) {
         p.error(if has_target {
             "expected `=`"
@@ -412,6 +493,39 @@ fn assignment(p: &mut Parser, only_eq: bool) {
         p.bump_any();
     }
     expr::expr(p);
+}
+
+/// The target of an assignment as GNU ld reads it in commands, if one is
+/// here: a quoted name, or a name of its SCRIPT state (see
+/// [`LD_SCRIPT_NAME_TOKENS`]). Where that name takes in the operator, as in
+/// `x=1`, ld stops with a syntax error; that is reported, and the target
+/// is what comes before the operator.
+fn script_target(p: &mut Parser) -> bool {
+    match assignment_at(p) {
+        Some(Assignment::Read(len)) => expr::target(p, len),
+        Some(Assignment::Glued { target, name: len }) => {
+            let name = p.next_text(len);
+            let op = p.nth_text(target);
+            p.error_at_next(
+                len,
+                &format!(
+                    "ld reads `{name}` as one name, not as an assignment, and stops with a \
+                     syntax error; write spaces around `{op}`"
+                ),
+            );
+            expr::target(p, target);
+        }
+        None if p.at_any(&[IDENT, STRING]) => {
+            let len = if p.at(STRING) {
+                1
+            } else {
+                ld_script_name_len(p, 0)
+            };
+            expr::target(p, len);
+        }
+        None => return false,
+    }
+    true
 }
 
 /// `MEMORY`, `SECTIONS`, `PHDRS` or `VERSION` and its block.

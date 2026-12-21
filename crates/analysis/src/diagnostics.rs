@@ -56,6 +56,9 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             in_file_list(&root, range),
         ));
     }
+    for &range in parse.assignments_read_as_files() {
+        out.push(assignment_as_file(&root, &text[range], range));
+    }
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
             range,
@@ -181,6 +184,58 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
         ),
     })
 }
+
+/// The warning for `written`, at `range` in an output section body, which
+/// reads as an assignment but which GNU ld (2.42), reading section bodies
+/// in its WILD state, reads as input file names: `_etext=.;` names the
+/// file `_etext=.`, and `x =1;` the files `x` and `=1`. The symbol is not
+/// assigned, and the link fails unless the names match no file or only
+/// patterns that match none, as `x*=1` does.
+fn assignment_as_file(root: &SyntaxNode, written: &str, range: TextRange) -> Diagnostic {
+    let op = syntax::lex(written)
+        .into_iter()
+        .scan(0usize, |start, token| {
+            let at = *start;
+            *start += usize::from(token.len);
+            Some((token.kind, at..*start))
+        })
+        .find(|(kind, _)| ASSIGN_OPS.contains(kind))
+        .map_or("=", |(_, at)| &written[at]);
+    let names = node_covering(root, range).map_or(0, |node| {
+        node.descendants()
+            .filter(|n| n.kind() == SyntaxKind::INPUT_SECTION)
+            .filter(|n| range.contains_range(n.text_range()))
+            .count()
+    });
+    let what = if names > 1 {
+        "input file names"
+    } else {
+        "an input file name"
+    };
+    Diagnostic {
+        range,
+        severity: Severity::Warning,
+        code: "assignment-as-file",
+        message: format!(
+            "ld reads `{written}` in a section body as {what}, not as an assignment; with \
+             spaces around `{op}`, ld reads an assignment"
+        ),
+    }
+}
+
+/// The assignment operators.
+const ASSIGN_OPS: &[SyntaxKind] = &[
+    SyntaxKind::EQ,
+    SyntaxKind::PLUS_EQ,
+    SyntaxKind::MINUS_EQ,
+    SyntaxKind::STAR_EQ,
+    SyntaxKind::SLASH_EQ,
+    SyntaxKind::SHL_EQ,
+    SyntaxKind::SHR_EQ,
+    SyntaxKind::AMP_EQ,
+    SyntaxKind::PIPE_EQ,
+    SyntaxKind::CARET_EQ,
+];
 
 /// Sorts `diags` by start and drops repeats of a code on a range.
 fn finish(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {

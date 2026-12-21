@@ -23,6 +23,7 @@ pub struct Parse {
     green: rowan::GreenNode,
     errors: Vec<SyntaxError>,
     invalid_chars: Vec<TextRange>,
+    assignments_read_as_files: Vec<TextRange>,
 }
 
 impl Parse {
@@ -40,6 +41,13 @@ impl Parse {
     /// invalid character"), and so does the parser: they are no errors.
     pub fn invalid_chars(&self) -> &[TextRange] {
         &self.invalid_chars
+    }
+
+    /// Where an output section body holds what reads as an assignment in
+    /// commands, such as `_etext=.;`, but GNU ld reads input file names, in
+    /// order: each range runs from the first name to the `;` (excluded).
+    pub fn assignments_read_as_files(&self) -> &[TextRange] {
+        &self.assignments_read_as_files
     }
 }
 
@@ -75,11 +83,12 @@ pub fn parse(text: &str) -> Parse {
 pub fn parse_fragment(text: &str, kind: FragmentKind) -> Parse {
     let mut p = parser::Parser::new(text);
     grammar::fragment(&mut p, kind);
-    let (events, tokens) = p.finish();
+    let (events, tokens, assignments_read_as_files) = p.finish();
     let built = parser::build_tree(text, &tokens, events);
     Parse {
         green: built.green,
         errors: built.errors,
         invalid_chars: built.invalid_chars,
+        assignments_read_as_files,
     }
 }
