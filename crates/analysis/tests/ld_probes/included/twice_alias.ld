@@ -1,0 +1,2 @@
+MEMORY { R : ORIGIN = 0, LENGTH = 1M }
+REGION_ALIAS("A", R)

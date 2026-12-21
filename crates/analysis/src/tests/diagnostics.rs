@@ -531,18 +531,64 @@ fn duplicates_do_not_depend_on_the_order_files_are_opened() {
 }
 
 /// GNU ld reads such a file twice and warns about the regions it declares
-/// again; here a file counts where it is first read, so that a file
-/// included from many places costs one walk (a known gap, only ever a
-/// missed warning).
+/// again; the definitions count where the file is first read, and the
+/// second `INCLUDE` is what is reported.
 #[test]
-fn file_included_twice_counts_once() {
+fn included_twice_duplicate_region() {
+    let main_text = "INCLUDE m.ld\nINCLUDE m.ld\n";
+    let (an, main) = multi_fixture(&format!(
+        "//- /a.ld\n{main_text}//- /m.ld\nMEMORY {{ R : o = 0, l = 1 }}\n"
+    ));
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["included-twice"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert_eq!(
+        usize::from(d[0].range.start()),
+        main_text.rfind("m.ld").unwrap()
+    );
+    assert!(
+        d[0].message.contains("`m.ld`") && d[0].message.contains("`R`"),
+        "{}",
+        d[0].message
+    );
+    // Not repeated at the definitions.
+    let m = file(&an, "/fixture/m.ld");
+    assert!(diagnostics(&an, m).is_empty());
+}
+
+#[test]
+fn included_twice_alias_is_error() {
     let (an, main) = multi_fixture(
-        "//- /main.ld\nINCLUDE mem.ld\nINCLUDE mem.ld\n\
-         //- /mem.ld\nMEMORY { RAM : o = 0, l = 1 }\n",
+        "//- /a.ld\nINCLUDE m.ld\nINCLUDE m.ld\n\
+         //- /m.ld\nMEMORY { R : o = 0, l = 1 }\nREGION_ALIAS(\"A\", R)\n",
+    );
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["included-twice"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Error);
+    let m = file(&an, "/fixture/m.ld");
+    assert!(diagnostics(&an, m).is_empty());
+}
+
+#[test]
+fn included_twice_without_regions_is_silent() {
+    // ld reads the same output section statements twice without complaint.
+    let (an, main) = multi_fixture(
+        "//- /a.ld\nINCLUDE m.ld\nINCLUDE m.ld\n\
+         //- /m.ld\nSECTIONS { .t : { *(.text) } }\nx = 1;\n",
     );
     assert!(diagnostics(&an, main).is_empty());
-    let mem = file(&an, "/fixture/mem.ld");
-    assert!(diagnostics(&an, mem).is_empty());
+}
+
+#[test]
+fn included_twice_through_another_file_is_reported_where_it_happens() {
+    let (an, main) = multi_fixture(
+        "//- /a.ld\nINCLUDE m.ld\nINCLUDE b.ld\n\
+         //- /b.ld\nINCLUDE m.ld\n\
+         //- /m.ld\nMEMORY { R : o = 0, l = 1 }\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+    let b = file(&an, "/fixture/b.ld");
+    assert_eq!(codes(&diagnostics(&an, b)), ["included-twice"]);
 }
 
 #[test]
@@ -662,6 +708,48 @@ fn exempt_names_are_not_warned() {
 fn defined_guard_exempts_the_guarded_use() {
     assert_codes("x = DEFINED(foo) ? foo : 0;\n", &[]);
     assert_codes("x = DEFINED(foo) ? bar : 0;\n", &["undefined-symbol"]);
+}
+
+#[test]
+fn defined_negated_guard_still_warns() {
+    let (d, covered) = only("x = !DEFINED(foo) ? foo : 0;\n", "undefined-symbol");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "foo");
+}
+
+#[test]
+fn defined_else_branch_still_warns() {
+    let (d, covered) = only("x = DEFINED(foo) ? 0 : foo;\n", "undefined-symbol");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "foo");
+}
+
+#[test]
+fn defined_guard_silences() {
+    assert_codes("x = DEFINED(foo) ? foo : 0;\n", &[]);
+    assert_codes("x = !DEFINED(foo) ? 0 : foo;\n", &[]);
+    assert_codes("x = (DEFINED(foo)) ? foo : 0;\n", &[]);
+    assert_codes("x = DEFINED(foo) && DEFINED(bar) ? foo + bar : 0;\n", &[]);
+    assert_codes(
+        "x = !(DEFINED(foo) || DEFINED(bar)) ? 0 : foo;\n",
+        &["undefined-symbol"],
+    );
+}
+
+#[test]
+fn defined_guard_through_or_and_and_follows_polarity() {
+    // `a || b` is true when only `bar` is defined, so `foo` may be undefined.
+    assert_codes(
+        "x = DEFINED(foo) || DEFINED(bar) ? foo : 0;\n",
+        &["undefined-symbol"],
+    );
+    // The `else` branch of `a || b` is taken when neither is defined.
+    assert_codes(
+        "x = DEFINED(foo) || DEFINED(bar) ? 0 : foo;\n",
+        &["undefined-symbol"],
+    );
+    // `!(a && b)` is false only when both are defined.
+    assert_codes("x = !(DEFINED(foo) && DEFINED(bar)) ? 0 : foo;\n", &[]);
 }
 
 #[test]

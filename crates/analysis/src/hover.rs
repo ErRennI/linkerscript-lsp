@@ -87,7 +87,7 @@ fn include_hover(an: &Analysis, file: FileId, token: &SyntaxToken) -> Option<Hov
     let markdown = match an
         .resolved_includes(file)
         .into_iter()
-        .find(|&(start, _)| start == range.start())
+        .find(|&(at, _)| at.start() == range.start())
     {
         Some((_, target)) => format!("Included file: `{}`", an.file_path(target).display()),
         None => "Included file: not found".to_string(),

@@ -47,7 +47,7 @@ fn include_target(an: &Analysis, file: FileId, offset: TextSize) -> Option<FileI
     })?;
     an.resolved_includes(file)
         .into_iter()
-        .find(|&(start, _)| start == name.text_range().start())
+        .find(|&(at, _)| at.start() == name.text_range().start())
         .map(|(_, target)| target)
 }
 

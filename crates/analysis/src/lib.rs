@@ -161,7 +161,7 @@ impl Analysis {
 
     /// The `INCLUDE`s of `file` that name a file found, in document order:
     /// where the path of each starts, and the file it names.
-    pub(crate) fn resolved_includes(&self, file: FileId) -> Vec<(TextSize, FileId)> {
+    pub(crate) fn resolved_includes(&self, file: FileId) -> Vec<(TextRange, FileId)> {
         self.workspace.resolved_includes(file)
     }
 

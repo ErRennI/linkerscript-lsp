@@ -10,6 +10,7 @@
 //! region) is only a warning when a file that might define it was not seen.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, TernaryExpr};
 use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
@@ -457,23 +458,63 @@ fn is_exempt_symbol(root: &SyntaxNode, r: &Ref) -> bool {
     })
 }
 
-/// Whether `r` is in the `then` branch of `t` and the condition of `t`
-/// tests `DEFINED` of the same name.
+/// Whether `r` is in the branch of `t` that is taken only when `name` is
+/// defined: the `then` branch where the condition tests `DEFINED(name)`,
+/// the `else` branch where it tests `!DEFINED(name)`.
 fn is_guarded_by_defined(t: &TernaryExpr, r: &Ref) -> bool {
-    let in_then = t
-        .then_branch()
-        .is_some_and(|e| e.syntax().text_range().contains_range(r.range));
+    let within = |branch: Option<Expr>| {
+        branch.is_some_and(|e| e.syntax().text_range().contains_range(r.range))
+    };
     let Some(condition) = t.condition() else {
         return false;
     };
-    in_then
-        && condition
-            .syntax()
-            .descendants()
-            .filter_map(CallExpr::cast)
-            .filter(|c| c.func_name() == "DEFINED")
-            .flat_map(|c| c.args().collect::<Vec<_>>())
-            .any(|arg| matches!(arg, Expr::NameRef(n) if n.text() == r.name))
+    (within(t.then_branch()) && implies_defined(&condition, &r.name, true))
+        || (within(t.else_branch()) && implies_defined(&condition, &r.name, false))
+}
+
+/// Whether `condition` having the truth value `truth` means that `name` is
+/// defined: `DEFINED(name)` when true, `!DEFINED(name)` when false, and so
+/// on through `!`, parentheses, `&&` and `||`. Any other shape that has a
+/// `DEFINED(name)` in it counts when true, which may miss a warning.
+fn implies_defined(condition: &Expr, name: &str, truth: bool) -> bool {
+    match condition {
+        Expr::Call(c) if c.func_name() == "DEFINED" => {
+            truth
+                && c.args()
+                    .any(|arg| matches!(arg, Expr::NameRef(n) if n.text() == name))
+        }
+        Expr::Paren(p) => p.inner().is_some_and(|e| implies_defined(&e, name, truth)),
+        Expr::Prefix(p) if p.op().is_some_and(|op| op.text() == "!") => p
+            .operand()
+            .is_some_and(|e| implies_defined(&e, name, !truth)),
+        Expr::Bin(b) => {
+            let ops = b.ops();
+            let all = |text: &str| ops.iter().all(|(op, _)| op.text() == text);
+            let operands: Vec<Expr> = b
+                .lhs()
+                .into_iter()
+                .chain(ops.iter().filter_map(|(_, e)| e.clone()))
+                .collect();
+            let some = |truth| operands.iter().any(|e| implies_defined(e, name, truth));
+            // `a && b` is true only if both are, `a || b` is false only if
+            // both are; the other way round, one operand is enough.
+            if all("&&") && !ops.is_empty() {
+                truth && some(true)
+            } else if all("||") && !ops.is_empty() {
+                !truth && some(false)
+            } else {
+                truth
+                    && condition
+                        .syntax()
+                        .descendants()
+                        .filter_map(CallExpr::cast)
+                        .filter(|c| c.func_name() == "DEFINED")
+                        .flat_map(|c| c.args().collect::<Vec<_>>())
+                        .any(|arg| matches!(arg, Expr::NameRef(n) if n.text() == name))
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The scripts that `file` is part of: the files in its include closure
@@ -505,7 +546,9 @@ fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnosti
     let model = an.model(root);
     let mut regions = HashSet::new();
     let mut sections = HashSet::new();
-    for def in read_order(an, root, &model) {
+    let order = read_order(an, root, &model);
+    for def in &order.defs {
+        let def = *def;
         match def.kind {
             DefKind::Region => {
                 let first = regions.insert(def.name.as_str());
@@ -527,6 +570,49 @@ fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnosti
             _ => {}
         }
     }
+    for repeat in order.repeats.iter().filter(|r| r.includer == file) {
+        out.extend(included_twice(an, &order.defs[repeat.span.clone()], repeat));
+    }
+}
+
+/// The diagnostic of an `INCLUDE` that reads a file again, if reading
+/// `defs` again makes GNU ld warn or stop: it warns about a region declared
+/// again, and stops at a `REGION_ALIAS` of a name it has read before. The
+/// definitions are not reported again where they are, and neither are
+/// other things the file defines.
+fn included_twice(an: &Analysis, defs: &[&Def], repeat: &Repeat) -> Option<Diagnostic> {
+    let regions: Vec<&Def> = defs
+        .iter()
+        .copied()
+        .filter(|d| d.kind == DefKind::Region)
+        .collect();
+    let is_alias =
+        |d: &Def| defining_node(an, d).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD);
+    regions.first()?;
+    let (severity, outcome) = if regions.iter().any(|d| is_alias(d)) {
+        (
+            Severity::Error,
+            "ld stops with an error at the `REGION_ALIAS`",
+        )
+    } else {
+        (
+            Severity::Warning,
+            "ld will warn and use the later ORIGIN and LENGTH",
+        )
+    };
+    let names: Vec<String> = regions.iter().map(|d| format!("`{}`", d.name)).collect();
+    let more = if regions.len() > 1 { "s" } else { "" };
+    Some(Diagnostic {
+        range: repeat.range,
+        severity,
+        code: "included-twice",
+        message: format!(
+            "`{}` is already included, and reading it again defines memory region{more} \
+             {} again ({outcome})",
+            file_name(an, repeat.target),
+            names.join(", ")
+        ),
+    })
 }
 
 /// The diagnostic of the region or alias `def`, whose name GNU ld has read
@@ -565,7 +651,7 @@ fn duplicate_region(an: &Analysis, def: &Def) -> Diagnostic {
 /// is first read, and an include cycle is not followed around. Files that
 /// `root` does not reach (only in an include cycle with no root, see
 /// [`roots`]) follow, read the same way.
-fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> Vec<&'m Def> {
+fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> ReadOrder<'m> {
     let mut by_file: HashMap<FileId, Vec<&Def>> = HashMap::new();
     // The model holds the files in id order.
     let mut files = vec![root];
@@ -576,14 +662,40 @@ fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> Vec<&'m Def>
         }
         defs.push(def);
     }
-    let mut read = HashSet::new();
-    let mut out = Vec::with_capacity(model.defs().len());
+    let mut read = HashMap::new();
+    let mut order = ReadOrder {
+        defs: Vec::with_capacity(model.defs().len()),
+        repeats: Vec::new(),
+    };
     for file in files {
-        if read.insert(file) {
-            read_file(an, file, &by_file, &mut read, &mut out);
+        if !read.contains_key(&file) {
+            read_file(an, file, &by_file, &mut read, &mut Vec::new(), &mut order);
         }
     }
-    out
+    order
+}
+
+/// What [`read_order`] finds.
+struct ReadOrder<'m> {
+    /// The definitions, in the order GNU ld reads them.
+    defs: Vec<&'m Def>,
+    /// The `INCLUDE`s that read a file again, in the order GNU ld reads
+    /// them.
+    repeats: Vec<Repeat>,
+}
+
+/// An `INCLUDE` of a file that GNU ld has read before. The definitions of
+/// the file are read again, and are not in [`ReadOrder::defs`] a second
+/// time.
+struct Repeat {
+    /// The file with the `INCLUDE`.
+    includer: FileId,
+    /// The path in the `INCLUDE`.
+    range: TextRange,
+    target: FileId,
+    /// The definitions of the file and of what it includes, as a range of
+    /// [`ReadOrder::defs`].
+    span: Range<usize>,
 }
 
 /// Appends the definitions of `file` to `out` in the order GNU ld reads
@@ -593,19 +705,35 @@ fn read_file<'m>(
     an: &Analysis,
     file: FileId,
     by_file: &HashMap<FileId, Vec<&'m Def>>,
-    read: &mut HashSet<FileId>,
-    out: &mut Vec<&'m Def>,
+    read: &mut HashMap<FileId, Range<usize>>,
+    stack: &mut Vec<FileId>,
+    order: &mut ReadOrder<'m>,
 ) {
+    let start = order.defs.len();
+    stack.push(file);
+    read.insert(file, start..start);
     let mut defs = by_file.get(&file).into_iter().flatten().copied().peekable();
     for (at, target) in an.resolved_includes(file) {
-        while let Some(def) = defs.next_if(|d| d.name_range.start() < at) {
-            out.push(def);
+        while let Some(def) = defs.next_if(|d| d.name_range.start() < at.start()) {
+            order.defs.push(def);
         }
-        if read.insert(target) {
-            read_file(an, target, by_file, read, out);
+        if let Some(span) = read.get(&target) {
+            // An include cycle is no file read twice.
+            if !stack.contains(&target) {
+                order.repeats.push(Repeat {
+                    includer: file,
+                    range: at,
+                    target,
+                    span: span.clone(),
+                });
+            }
+        } else {
+            read_file(an, target, by_file, read, stack, order);
         }
     }
-    out.extend(defs);
+    order.defs.extend(defs);
+    stack.pop();
+    read.insert(file, start..order.defs.len());
 }
 
 /// Whether the output section of `def` has a constraint (`ONLY_IF_RO`,
