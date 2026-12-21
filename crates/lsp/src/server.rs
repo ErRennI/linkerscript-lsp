@@ -6,7 +6,7 @@
 //! the server.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,21 +143,29 @@ impl State {
         }
     }
 
-    /// The diagnostics of every open document, with its version.
-    fn diagnostics(&self, encoding: PositionEncoding) -> Vec<Published> {
-        self.diagnostics_with(encoding, analysis::diagnostics)
+    /// The diagnostics of the open documents of `files`, or of every open
+    /// document with `None`, with their versions.
+    fn diagnostics(
+        &self,
+        encoding: PositionEncoding,
+        files: Option<&HashSet<FileId>>,
+    ) -> Vec<Published> {
+        self.diagnostics_with(encoding, files, analysis::diagnostics)
     }
 
-    /// The diagnostics of every open document as `compute` finds them,
-    /// with its version. Each document's are computed apart, so that a
-    /// panic for one of them is the error of that document only.
+    /// The diagnostics of the open documents of `files` (all with `None`)
+    /// as `compute` finds them, with their versions. Each document's are
+    /// computed apart, so that a panic for one of them is the error of
+    /// that document only.
     fn diagnostics_with(
         &self,
         encoding: PositionEncoding,
+        files: Option<&HashSet<FileId>>,
         compute: impl Fn(&Analysis, FileId) -> Vec<analysis::Diagnostic>,
     ) -> Vec<Published> {
         self.docs
             .iter()
+            .filter(|(_, doc)| files.is_none_or(|files| files.contains(&doc.file)))
             .map(|(uri, doc)| Published {
                 uri: uri.clone(),
                 version: doc.version,
@@ -236,11 +244,11 @@ impl FileQuery<'_> {
     }
 }
 
-/// The range a quoted name completed at `offset` replaces: all of the
+/// The range a name completed at `offset` replaces: all of the
 /// identifier or quoted name that holds the character before `offset`, so
 /// that no part of it or of its quotes is left over, within the line of
 /// `offset` (as LSP asks of a completion edit); empty at `offset` without
-/// one.
+/// one. See also [`item_range`].
 fn word_range(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
     let root = an.parse(file).syntax_node();
     let Some(word) = root
@@ -265,6 +273,40 @@ fn word_range(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
         word.start().max(line_start),
         word.end().min(line_end).max(offset),
     )
+}
+
+/// The range that `item`, completed at `offset`, replaces: the `word` of
+/// [`word_range`], and for an unquoted item also the characters written
+/// right before it that start its label, such as the `/` of `/DISCARD/`
+/// or the `RAM-` of `RAM-2`, which are no part of an identifier.
+fn item_range(
+    text: &str,
+    word: TextRange,
+    offset: TextSize,
+    item: &analysis::CompletionItem,
+) -> TextRange {
+    if item
+        .insert_snippet
+        .as_deref()
+        .is_some_and(|s| s.starts_with('"'))
+    {
+        return word;
+    }
+    let end = usize::from(offset);
+    let mut start = usize::from(word.start());
+    let mut at = start;
+    // The longest run of such characters, at most as long as the label.
+    while let Some(c) = text[..at].chars().next_back() {
+        at -= c.len_utf8();
+        if c.is_whitespace() || end - at > item.label.len() {
+            break;
+        }
+        if item.label.starts_with(&text[at..end]) {
+            start = at;
+        }
+    }
+    // Offsets of the text fit in `u32`, as those of `word` do.
+    TextRange::new(TextSize::from(start as u32), word.end())
 }
 
 /// Turns ranges in any file into LSP locations, with one line index for
@@ -376,17 +418,19 @@ impl Backend {
         .await
     }
 
-    /// Changes the state with `f`, then publishes the diagnostics of every
-    /// open document, as a change of one file can change those of the
-    /// files that include it or that it includes, and clears those of the
-    /// document `cleared`. A panic in `f`, or in the diagnostics of one
-    /// document, is logged; the diagnostics of the other documents are
-    /// still published.
+    /// Changes the state with `f`, then publishes the diagnostics of the
+    /// open documents whose diagnostics may have changed (a change of one
+    /// file can change those of the files that include it or that it
+    /// includes), and clears those of the document `cleared`. A panic in
+    /// `f`, or in the diagnostics of one document, is logged; after a panic
+    /// in `f` the diagnostics of every open document are published, and
+    /// after one in the diagnostics of a document, those of the others.
     async fn update(&self, method: &str, cleared: Option<lsp::Uri>, f: impl FnOnce(&mut State)) {
         let mut state = self.state.write().await;
         let encoding = self.config().encoding;
         let changed = catch(|| f(&mut state));
-        let published = state.diagnostics(encoding);
+        let files = state.analysis.take_changed();
+        let published = state.diagnostics(encoding, changed.is_ok().then_some(&files));
         // Published before a later change can publish newer diagnostics.
         let state = state.downgrade();
         if let Err(message) = changed {
@@ -534,7 +578,8 @@ impl LanguageServer for Backend {
             return;
         };
         self.update("textDocument/didChange", None, |state| {
-            if let Some(doc) = state.docs.get_mut(&uri) {
+            // A change older than the text we have is out of date.
+            if let Some(doc) = state.docs.get_mut(&uri).filter(|d| version > d.version) {
                 doc.version = version;
                 state.analysis.set_file(uri_to_path(&uri), change.text);
             }
@@ -573,10 +618,14 @@ impl LanguageServer for Backend {
         let at = params.text_document_position;
         self.query_file("textDocument/completion", &at.text_document.uri, |q| {
             let offset = q.offset(at.position);
-            let word = q.index.range(word_range(q.an, q.file, offset));
+            let word = word_range(q.an, q.file, offset);
+            let text = q.an.file_text(q.file);
             let items = analysis::completions(q.an, q.file, offset)
                 .into_iter()
-                .map(|item| convert::completion_item(item, word, q.config.snippets))
+                .map(|item| {
+                    let range = q.index.range(item_range(text, word, offset, &item));
+                    convert::completion_item(item, range, q.config.snippets)
+                })
                 .collect();
             Some(lsp::CompletionResponse::Array(items))
         })
@@ -827,6 +876,38 @@ mod tests {
         assert_eq!(word_at("$0CC"), "");
     }
 
+    /// The text that an item labeled `label` replaces when completed at
+    /// `$0` in `text`.
+    fn replaced(text: &str, label: &str) -> String {
+        let offset = TextSize::try_from(text.find("$0").unwrap()).unwrap();
+        let text = text.replace("$0", "");
+        let mut an = Analysis::default();
+        let file = an.set_file(PathBuf::from("/project/main.ld"), text.clone());
+        let item = analysis::CompletionItem {
+            label: label.to_string(),
+            kind: analysis::CompletionKind::Section,
+            detail: None,
+            insert_snippet: None,
+        };
+        let range = item_range(&text, word_range(&an, file, offset), offset, &item);
+        text[range].to_string()
+    }
+
+    #[test]
+    fn an_item_replaces_the_start_of_its_label_typed_so_far() {
+        assert_eq!(replaced("x = SIZEOF(.$0", ".text"), ".");
+        assert_eq!(replaced("x = SIZEOF(.te$0)", ".text"), ".te");
+        assert_eq!(replaced("x = SIZEOF($0)", ".text"), "");
+        assert_eq!(replaced("SECTIONS { /$0 }", "/DISCARD/"), "/");
+        assert_eq!(replaced("SECTIONS { /DIS$0 }", "/DISCARD/"), "/DIS");
+        assert_eq!(replaced("SECTIONS { .t : { } >RAM-$0 }", "RAM-2"), "RAM-");
+        // Only what the label starts with, and not across spaces.
+        assert_eq!(replaced("SECTIONS { .t : { } >RAM-$0 }", "ROM"), "");
+        assert_eq!(replaced("x = a - $0", "- b"), "");
+        // The rest of the word at the cursor too.
+        assert_eq!(replaced("x = SIZEOF(.te$0xt)", ".text"), ".text");
+    }
+
     #[test]
     fn word_range_stays_on_the_line_of_the_cursor() {
         assert_eq!(word_at("x = \"ab\ncd\"$0;"), "cd\"");
@@ -848,7 +929,7 @@ mod tests {
             .analysis
             .file_for_path(Path::new("/project/a.ld"))
             .unwrap();
-        let mut published = state.diagnostics_with(PositionEncoding::Utf16, |an, file| {
+        let mut published = state.diagnostics_with(PositionEncoding::Utf16, None, |an, file| {
             assert_ne!(file, broken, "injected panic");
             analysis::diagnostics(an, file)
         });

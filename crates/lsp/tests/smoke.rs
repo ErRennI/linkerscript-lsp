@@ -404,6 +404,65 @@ fn diagnostics_follow_changes() {
 }
 
 #[test]
+fn a_change_publishes_only_the_diagnostics_it_can_change() {
+    let other = "file:///project/other.ld";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, UNDEFINED_REGION);
+    client.diagnostics(URI);
+    client.open(other, UNDEFINED_REGION);
+    client.diagnostics(other);
+    client.pending.clear();
+    // The two documents do not include each other: a change of one
+    // publishes the diagnostics of that one only.
+    client.change(URI, 2, &UNDEFINED_REGION.replace("FLSH", "FLASH"));
+    client.change(other, 2, UNDEFINED_REGION);
+    client.notification("textDocument/publishDiagnostics", |p| {
+        p["uri"] == other && p["version"] == 2
+    });
+    let published: Vec<(String, i64)> = client
+        .pending
+        .iter()
+        .filter(|m| m["method"] == "textDocument/publishDiagnostics")
+        .map(|m| {
+            let p = &m["params"];
+            (
+                p["uri"].as_str().unwrap().to_string(),
+                p["version"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(published, [(URI.to_string(), 2)]);
+}
+
+#[test]
+fn out_of_date_changes_are_ignored() {
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, "a = 1;\n");
+    client.change(URI, 3, "b = 1;\n");
+    // Older than version 3, and the same version again.
+    client.change(URI, 2, "c = 1;\n");
+    client.change(URI, 3, "d = 1;\n");
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let names: Vec<&str> = symbols
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["b"]);
+    let versions: Vec<i64> = client
+        .pending
+        .iter()
+        .filter(|m| m["method"] == "textDocument/publishDiagnostics")
+        .map(|m| m["params"]["version"].as_i64().unwrap())
+        .collect();
+    assert!(versions.iter().all(|&v| v == 1 || v == 3), "{versions:?}");
+}
+
+#[test]
 fn changes_to_an_open_included_file_update_its_includers() {
     let memory_uri = "file:///project/memory.ld";
     let (mut client, _) = Client::start(json!({}));
@@ -524,6 +583,33 @@ fn completion_roundtrip() {
         quoted["textEdit"]["range"],
         json!({ "start": position(7, 26), "end": position(7, 29) })
     );
+}
+
+#[test]
+fn completion_replaces_the_dot_typed_so_far() {
+    // `.` is a trigger character: accepting `.text` must not give `..text`.
+    let text = "SECTIONS { .text : { *(.text) } }\nx = SIZEOF(.\n";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, text);
+    let completion = client.request("textDocument/completion", at(URI, 1, 12));
+    let items = completion.get("items").unwrap_or(&completion);
+    let section = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == ".text")
+        .unwrap_or_else(|| panic!("no `.text` in {completion}"));
+    assert_eq!(
+        section["textEdit"],
+        json!({
+            "range": { "start": position(1, 11), "end": position(1, 12) },
+            "newText": ".text"
+        })
+    );
+    // Every item says what it replaces.
+    for item in items.as_array().unwrap() {
+        assert!(item["textEdit"].is_object(), "{item}");
+    }
 }
 
 #[test]

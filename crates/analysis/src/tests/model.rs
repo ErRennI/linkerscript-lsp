@@ -582,6 +582,26 @@ fn cache_invalidation_scoped() {
     assert_eq!(defs(&an, b), named(&[(Symbol, "a"), (Symbol, "b2")]));
 }
 
+/// The files whose results a change can change are those connected to
+/// the changed file through `INCLUDE`s.
+#[test]
+fn changed_files_are_the_connected_ones() {
+    let (mut an, a) =
+        multi_fixture("//- /a.ld\nINCLUDE b.ld\na = 1;\n//- /b.ld\nb = 1;\n//- /c.ld\nc = 1;\n");
+    let b = file(&an, "/fixture/b.ld");
+    let c = file(&an, "/fixture/c.ld");
+    an.take_changed();
+    an.set_file(PathBuf::from("/fixture/b.ld"), "b2 = 1;".into());
+    assert_eq!(an.take_changed(), [a, b].into());
+    assert_eq!(an.take_changed(), [].into());
+    an.set_file(PathBuf::from("/fixture/c.ld"), "c2 = 1;".into());
+    an.remove_file(c);
+    assert_eq!(an.take_changed(), [c].into());
+    // `a` no longer includes `b`: both were connected before the change.
+    an.set_file(PathBuf::from("/fixture/a.ld"), "a = 1;".into());
+    assert_eq!(an.take_changed(), [a, b].into());
+}
+
 /// Files with the same include closure have the same model, built once;
 /// scripts that include the same file have closures of their own.
 #[test]

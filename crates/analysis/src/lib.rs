@@ -63,6 +63,9 @@ pub struct Analysis {
     /// The models asked for since the last change that may have changed
     /// them.
     models: Mutex<Models>,
+    /// The files whose results may have changed since
+    /// [`Analysis::take_changed`] last ran.
+    changed: HashSet<FileId>,
 }
 
 #[derive(Default)]
@@ -79,7 +82,7 @@ impl Analysis {
     /// same path (after lexical normalization) always gets the same id.
     pub fn set_file(&mut self, path: PathBuf, text: String) -> FileId {
         let (id, affected) = self.workspace.set_file(path, text);
-        self.invalidate(&affected);
+        self.invalidate(affected);
         id
     }
 
@@ -87,7 +90,16 @@ impl Analysis {
     /// it, it is read from disk again.
     pub fn remove_file(&mut self, file: FileId) {
         let affected = self.workspace.remove_file(file);
-        self.invalidate(&affected);
+        self.invalidate(affected);
+    }
+
+    /// The files whose results (diagnostics, the model of their include
+    /// closure, what they are parsed as, ...) may have changed since this
+    /// was last called: those connected through `INCLUDE`s to a file that
+    /// was set or removed, before or after the change. Other files give
+    /// the same results as before.
+    pub fn take_changed(&mut self) -> HashSet<FileId> {
+        std::mem::take(&mut self.changed)
     }
 
     /// The loaded files, in id order.
@@ -187,8 +199,8 @@ impl Analysis {
     }
 
     /// Forgets the models of `files`, and those of closures that hold one
-    /// of them.
-    fn invalidate(&mut self, files: &HashSet<FileId>) {
+    /// of them, and adds `files` to those changed.
+    fn invalidate(&mut self, files: HashSet<FileId>) {
         let models = self
             .models
             .get_mut()
@@ -197,5 +209,6 @@ impl Analysis {
         models
             .of_closure
             .retain(|closure, _| !closure.iter().any(|file| files.contains(file)));
+        self.changed.extend(files);
     }
 }

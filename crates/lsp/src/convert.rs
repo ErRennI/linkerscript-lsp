@@ -51,11 +51,11 @@ pub fn completion_kind(kind: CompletionKind) -> lsp::CompletionItemKind {
     }
 }
 
-/// `item` as an LSP completion item. `word` is the range of the name at
-/// the cursor (empty at the cursor if there is none), which a quoted name
-/// replaces, so that a quote typed already is not doubled; `snippets` is
-/// whether the client supports snippets. Without snippets, an item with a
-/// snippet inserts its label.
+/// `item` as an LSP completion item. `word` is the range the item
+/// replaces, the part of it typed so far (empty at the cursor if there is
+/// none), so that a quote or a `.` typed already is not doubled;
+/// `snippets` is whether the client supports snippets. Without snippets,
+/// an item with a snippet inserts its label.
 pub fn completion_item(
     item: analysis::CompletionItem,
     word: lsp::Range,
@@ -71,23 +71,29 @@ pub fn completion_item(
         ..lsp::CompletionItem::default()
     };
     let snippet_format = snippets.then_some(lsp::InsertTextFormat::SNIPPET);
-    match item.insert_snippet {
+    // An edit for every item, as a client left to its own idea of the word
+    // typed so far may keep a `.` or `/` of it, turning `.` into `..text`.
+    let new_text = match item.insert_snippet {
         Some(snippet) if snippet.starts_with('"') => {
             let quoted = format!("\"{}\"", item.label);
-            let new_text = if snippets { snippet } else { quoted.clone() };
-            out.text_edit = Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
-                word, new_text,
-            )));
             out.insert_text_format = snippet_format;
             // Matched against the replaced word, which may start with `"`.
-            out.filter_text = Some(quoted);
+            out.filter_text = Some(quoted.clone());
+            if snippets {
+                snippet
+            } else {
+                quoted
+            }
         }
         Some(snippet) if snippets => {
-            out.insert_text = Some(snippet);
             out.insert_text_format = snippet_format;
+            snippet
         }
-        _ => {}
-    }
+        _ => item.label.clone(),
+    };
+    out.text_edit = Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+        word, new_text,
+    )));
     out.label = item.label;
     out
 }
@@ -378,7 +384,13 @@ mod tests {
         );
         assert_eq!(converted.insert_text, None);
         assert_eq!(converted.insert_text_format, None);
-        assert_eq!(converted.text_edit, None);
+        assert_eq!(
+            converted.text_edit,
+            Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                Range::default(),
+                "ALIGN".to_string()
+            )))
+        );
     }
 
     #[test]
@@ -389,16 +401,23 @@ mod tests {
             detail: None,
             insert_snippet: Some("SECTIONS\n{\n\t$0\n}".to_string()),
         };
+        let edit = |text: &str| {
+            Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                Range::default(),
+                text.to_string(),
+            )))
+        };
         let with = completion_item(item.clone(), Range::default(), true);
-        assert_eq!(with.insert_text.as_deref(), Some("SECTIONS\n{\n\t$0\n}"));
+        assert_eq!(with.text_edit, edit("SECTIONS\n{\n\t$0\n}"));
         assert_eq!(
             with.insert_text_format,
             Some(lsp::InsertTextFormat::SNIPPET)
         );
-        assert_eq!(with.text_edit, None);
+        assert_eq!(with.insert_text, None);
 
         let without = completion_item(item, Range::default(), false);
         assert_eq!(without.label, "SECTIONS");
+        assert_eq!(without.text_edit, edit("SECTIONS"));
         assert_eq!(without.insert_text, None);
         assert_eq!(without.insert_text_format, None);
     }
