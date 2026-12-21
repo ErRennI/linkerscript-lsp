@@ -27,8 +27,8 @@ impl zed::Extension for LinkerScriptExtension {
 
 fn missing_binary_message() -> String {
     format!(
-        "`{SERVER_BINARY}` was not found on PATH. Install it with \
-         `cargo install --path crates/lsp` (or `cargo install --git <repository-url> {SERVER_BINARY}`) \
+        "`{SERVER_BINARY}` was not found on PATH. Install it from a checkout of \
+         https://github.com/ErRennI/linkerscript-lsp with `cargo install --path crates/lsp` \
          and make sure ~/.cargo/bin is on PATH."
     )
 }

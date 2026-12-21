@@ -4,7 +4,7 @@ version = "0.1.0"
 schema_version = 1
 authors = ["linkerscript-lsp contributors"]
 description = "GNU ld linker script support backed by the linkerscript-lsp language server."
-repository = "https://example.invalid/linkerscript-lsp"
+repository = "https://github.com/ErRennI/linkerscript-lsp"
 
 [grammars.linkerscript]
 repository = "https://github.com/amaanq/tree-sitter-linkerscript"

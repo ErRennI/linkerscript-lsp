@@ -25,6 +25,8 @@ Build and install the server (it must be on `PATH` as `linkerscript-lsp`):
 cargo install --path crates/lsp
 ```
 
+The repository uses Git's SHA-256 object format, so clone it with a recent Git and install from the checkout; `cargo install --git` cannot fetch SHA-256 repositories.
+
 The server speaks LSP over stdio. `--stdio` is accepted and ignored; `--version` prints the version.
 
 ### Zed
