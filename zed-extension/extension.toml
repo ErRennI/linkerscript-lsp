@@ -2,7 +2,7 @@ id = "linkerscript-lsp"
 name = "Linker Script (LSP)"
 version = "0.1.0"
 schema_version = 1
-authors = ["linkerscript-lsp contributors"]
+authors = ["ErRennI <erenadadgn05@gmail.com>"]
 description = "GNU ld linker script support backed by the linkerscript-lsp language server."
 repository = "https://github.com/ErRennI/linkerscript-lsp"
 

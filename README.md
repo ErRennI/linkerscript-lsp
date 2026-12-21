@@ -92,7 +92,9 @@ Layout: `crates/syntax` (lexer, parser, lossless CST), `crates/analysis` (editor
 
 ## License
 
-MIT. See `LICENSE`.
+MIT, copyright (c) 2026 ErRennI. See `LICENSE`.
+
+Maintainer: ErRennI (<erenadadgn05@gmail.com>, [GitHub](https://github.com/ErRennI)).
 
 ## Acknowledgements
 

@@ -3,6 +3,8 @@ name = "linkerscript-lsp-zed"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+authors = ["ErRennI <erenadadgn05@gmail.com>"]
+repository = "https://github.com/ErRennI/linkerscript-lsp"
 publish = false
 
 [lib]
