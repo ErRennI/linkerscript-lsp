@@ -34,8 +34,26 @@ struct Client {
 impl Client {
     /// A server started with the arguments `args`.
     fn spawn(args: &[&str]) -> Client {
-        let mut child = Command::new(BIN)
-            .args(args)
+        let mut command = Command::new(BIN);
+        command.args(args);
+        Client::spawn_command(command)
+    }
+
+    /// A server whose main thread has a 1 MiB stack, as on Windows: on
+    /// Unix, the shell lowers the stack limit before it runs the server.
+    fn spawn_with_small_main_stack() -> Client {
+        if cfg!(unix) {
+            let mut command = Command::new("sh");
+            command.args(["-c", "ulimit -s 1024 && exec \"$0\"", BIN]);
+            Client::spawn_command(command)
+        } else {
+            Client::spawn(&[])
+        }
+    }
+
+    /// A server started with `command`.
+    fn spawn_command(mut command: Command) -> Client {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -58,7 +76,12 @@ impl Client {
     /// A server initialized with the client `capabilities`, and the result
     /// of `initialize`.
     fn start(capabilities: Value) -> (Client, Value) {
-        let mut client = Client::spawn(&[]);
+        Client::initialize(Client::spawn(&[]), capabilities)
+    }
+
+    /// `client` initialized with the client `capabilities`, and the result
+    /// of `initialize`.
+    fn initialize(mut client: Client, capabilities: Value) -> (Client, Value) {
         let result = client.request(
             "initialize",
             json!({ "processId": null, "rootUri": null, "capabilities": capabilities }),
@@ -834,6 +857,45 @@ fn long_operator_chain_on_the_server_thread() {
     let references = client.request("textDocument/references", params);
     assert_eq!(references.as_array().unwrap().len(), 2);
     assert_eq!(client.logged_errors(), Vec::<Value>::new());
+}
+
+#[test]
+fn deep_nesting_on_the_analysis_thread() {
+    // 5 000 levels of parentheses, the deepest nesting the parser takes
+    // (GNU ld 2.42 links it). The tree nests as deep, and the parser and
+    // the features recurse through it on the thread the server runs them
+    // on, whose stack must take that in this (debug) build, whatever the
+    // stack of the main thread.
+    let (mut client, _) = Client::initialize(Client::spawn_with_small_main_stack(), json!({}));
+    let depth = 5_000;
+    let text = format!(
+        "x = {}1{};\ny = x;\nSECTIONS {{\n    .text : {{\n        *(.text)\n    }}\n}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    client.open(URI, &text);
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    let document = json!({ "textDocument": { "uri": URI } });
+    // The value of `x`, and the innermost number.
+    let hover = client.request("textDocument/hover", at(URI, 1, 4));
+    let value = hover["contents"]["value"].as_str().unwrap();
+    assert!(value.contains("= 0x1"), "{value}");
+    let innermost = 4 + depth as u32;
+    let hover = client.request("textDocument/hover", at(URI, 0, innermost));
+    assert_eq!(hover["contents"]["value"], "= 0x1", "{hover}");
+    let tokens = client.request("textDocument/semanticTokens/full", document.clone());
+    assert!(!tokens["data"].as_array().unwrap().is_empty());
+    let edits = client.request("textDocument/formatting", {
+        let mut params = document.clone();
+        params["options"] = json!({ "tabSize": 4, "insertSpaces": true });
+        params
+    });
+    assert_eq!(edits, json!([]));
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
+    let response = client.response("shutdown", Value::Null);
+    assert!(response.get("error").is_none(), "{response}");
+    client.notify("exit", Value::Null);
+    assert_eq!(client.wait_for_exit().code(), Some(0));
 }
 
 #[test]

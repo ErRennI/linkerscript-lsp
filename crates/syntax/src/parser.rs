@@ -32,12 +32,18 @@ pub(crate) enum Event {
     Error(SyntaxError),
 }
 
-/// Lookahead steps without consuming a token before the parser is
+/// Lookahead steps without consuming a token (or leaving a level open
+/// since the last one; see [`Parser::leave`]) before the parser is
 /// considered stuck in a loop (checked in debug builds only).
 const STEP_LIMIT: u32 = 10_000;
 
-/// Maximum nesting of parentheses, calls and similar recursive constructs.
-const MAX_DEPTH: u32 = 256;
+/// The deepest nesting of parentheses, calls and similar recursive
+/// constructs, counted inside the outermost one: an expression may hold
+/// this many levels of parentheses. GNU ld 2.42 takes up to 9 990, but
+/// past this limit one error is reported, so that the stack the parser and
+/// the features need stays bounded (about 4 MiB here in a debug build, well
+/// within `analysis::ANALYSIS_STACK_SIZE`).
+const MAX_DEPTH: u32 = 5_000;
 
 /// A non-trivia token, with the modes the lexer goes on in after it.
 #[derive(Clone, Copy)]
@@ -166,6 +172,9 @@ pub(crate) struct Parser<'t> {
     steps: Cell<u32>,
     /// Current nesting of recursive constructs; see [`Parser::enter`].
     depth: u32,
+    /// The lowest `depth` since a token was last consumed; see
+    /// [`Parser::leave`].
+    shallowest: u32,
     depth_error_reported: bool,
     /// Whether an error has been reported at the end of the input; see
     /// [`Parser::error`].
@@ -194,6 +203,7 @@ impl<'t> Parser<'t> {
             events: Vec::new(),
             steps: Cell::new(0),
             depth: 0,
+            shallowest: 0,
             depth_error_reported: false,
             eof_error_reported: false,
             last_error: None,
@@ -246,7 +256,8 @@ impl<'t> Parser<'t> {
     /// that no input can overflow the stack. Every `true` must be paired
     /// with [`Parser::leave`].
     pub(crate) fn enter(&mut self) -> bool {
-        if self.depth >= MAX_DEPTH {
+        // The outermost level is the construct itself, not nesting.
+        if self.depth > MAX_DEPTH {
             if !self.depth_error_reported {
                 self.depth_error_reported = true;
                 self.error("nesting is too deep");
@@ -259,6 +270,14 @@ impl<'t> Parser<'t> {
 
     pub(crate) fn leave(&mut self) {
         self.depth -= 1;
+        // Leaving a level that was open when the last token was consumed is
+        // progress, made at most once per level: the levels left unclosed
+        // before the same token, thousands of them, each look ahead a few
+        // tokens as they end, and that is no loop.
+        if self.depth < self.shallowest {
+            self.shallowest = self.depth;
+            self.steps.set(0);
+        }
     }
 
     /// The events of the parse, every token of the text, and the ranges
@@ -377,6 +396,7 @@ impl<'t> Parser<'t> {
         self.events.push(Event::Token);
         self.pos += 1;
         self.steps.set(0);
+        self.shallowest = self.depth;
     }
 
     pub(crate) fn eat(&mut self, kind: SyntaxKind) -> bool {

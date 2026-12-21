@@ -39,6 +39,27 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    // The server answers requests, and so runs the analysis, on the thread
+    // of its runtime. Deeply nested scripts need a larger stack there than
+    // a main thread has (1 MiB on Windows).
+    let server = std::thread::Builder::new()
+        .name("server".to_string())
+        .stack_size(analysis::ANALYSIS_STACK_SIZE)
+        .spawn(serve);
+    let server = match server {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("linkerscript-lsp: cannot start the server thread: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // A panic there has been printed already.
+    server.join().unwrap_or(ExitCode::FAILURE)
+}
+
+/// Serves the client over stdin and stdout on a runtime that runs on the
+/// calling thread, until the client exits.
+fn serve() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

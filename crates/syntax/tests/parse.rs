@@ -897,56 +897,92 @@ fn unfinished_expressions_recover() {
     }
 }
 
-/// Parses `text` on a thread with the default test stack size, 2 MB.
-fn parse_on_small_stack(text: String) {
-    parse_fragment_on_small_stack(text, FragmentKind::Script);
+/// The stack size of the thread the language server parses on,
+/// `analysis::ANALYSIS_STACK_SIZE` (which this crate cannot depend on).
+/// The parser recurses once per level of nesting, up to its limit of 5 000
+/// levels, and dropping the tree as deep as the tree nests: too deep for
+/// the 2 MiB stack of a test thread in a debug build.
+const ANALYSIS_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// Runs `f` on a thread with an [`ANALYSIS_STACK_SIZE`] stack, passing its
+/// panic on.
+fn on_analysis_stack(f: impl FnOnce() + Send + 'static) {
+    let result = std::thread::Builder::new()
+        .stack_size(ANALYSIS_STACK_SIZE)
+        .spawn(f)
+        .unwrap()
+        .join();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
-/// Like [`parse_on_small_stack`], with `text` parsed as included in `kind`.
-fn parse_fragment_on_small_stack(text: String, kind: FragmentKind) {
-    std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let p = parse_fragment(&text, kind);
-            assert!(!p.errors().is_empty());
-            assert_eq!(p.syntax_node().text().to_string(), text);
-        })
-        .unwrap()
-        .join()
-        .expect("parser overflowed the stack");
+/// Parses `text`, which has syntax errors, on a thread with the stack the
+/// server parses on, and checks that the tree holds all of it.
+fn parse_on_analysis_stack(text: String) {
+    parse_fragment_on_analysis_stack(text, FragmentKind::Script);
+}
+
+/// Like [`parse_on_analysis_stack`], with `text` parsed as included in
+/// `kind`.
+fn parse_fragment_on_analysis_stack(text: String, kind: FragmentKind) {
+    on_analysis_stack(move || {
+        let p = parse_fragment(&text, kind);
+        assert!(!p.errors().is_empty());
+        assert_eq!(p.syntax_node().text().to_string(), text);
+    });
 }
 
 #[test]
 fn deep_parens_do_not_overflow() {
-    parse_on_small_stack(format!("a = {}1;", "(".repeat(100_000)));
-    parse_on_small_stack(format!(
+    parse_on_analysis_stack(format!("a = {}1;", "(".repeat(100_000)));
+    parse_on_analysis_stack(format!(
         "a = {}1{};",
         "(".repeat(100_000),
         ")".repeat(100_000)
     ));
-    parse_on_small_stack(format!("a = {}1;", "f(".repeat(100_000)));
+    parse_on_analysis_stack(format!("a = {}1;", "f(".repeat(100_000)));
 }
 
 #[test]
 fn deep_prefix_operators_do_not_overflow() {
-    parse_on_small_stack(format!("a = {}1;", "-".repeat(100_000)));
+    parse_on_analysis_stack(format!("a = {}1;", "-".repeat(100_000)));
 }
 
 #[test]
 fn deep_ternary_chain_does_not_overflow() {
-    parse_on_small_stack(format!("a = {}c;", "b ? c : ".repeat(100_000)));
-    parse_on_small_stack(format!("a = {}c;", "b ? ".repeat(100_000)));
-    parse_on_small_stack(format!("a = {}c;", "b ? (".repeat(100_000)));
+    parse_on_analysis_stack(format!("a = {}c;", "b ? ".repeat(100_000)));
+    parse_on_analysis_stack(format!("a = {}c;", "b ? (".repeat(100_000)));
+}
+
+#[test]
+fn long_ternary_chain() {
+    // A chain of `?:` costs no depth: it is parsed in a loop. Each link
+    // still nests one level deeper in the tree.
+    for links in [10_000, 100_000] {
+        on_analysis_stack(move || {
+            let text = format!("a = {}0;", "c ? 1 : ".repeat(links));
+            let p = parse(&text);
+            assert_eq!(p.errors(), []);
+            let root = p.syntax_node();
+            assert_eq!(root.text().to_string(), text);
+            let ternaries = root
+                .descendants()
+                .filter(|n| n.kind() == SyntaxKind::TERNARY_EXPR)
+                .count();
+            assert_eq!(ternaries, links);
+        });
+    }
 }
 
 #[test]
 fn deep_as_needed_does_not_overflow() {
-    parse_on_small_stack(format!("GROUP({}", "AS_NEEDED(".repeat(100_000)));
+    parse_on_analysis_stack(format!("GROUP({}", "AS_NEEDED(".repeat(100_000)));
 }
 
 #[test]
 fn long_left_assoc_chain_does_not_overflow() {
-    parse_on_small_stack(format!("a = 1{}", "+1".repeat(100_000)));
+    parse_on_analysis_stack(format!("a = 1{}", "+1".repeat(100_000)));
 }
 
 #[test]
@@ -1031,31 +1067,48 @@ fn moderate_nesting_is_fine() {
 }
 
 #[test]
+fn deepest_nesting_is_fine() {
+    on_analysis_stack(|| {
+        let text = format!("a = {}1{};", "(".repeat(5_000), ")".repeat(5_000));
+        assert_no_errors(&text);
+        assert_no_errors(&format!(
+            "VERSION {{ v {{ global: {}x;{} }}; }}",
+            "extern \"C++\" { ".repeat(5_000),
+            " };".repeat(5_000)
+        ));
+    });
+}
+
+#[test]
 fn too_deep_nesting_reports_once() {
-    let text = format!("a = {}1{};", "(".repeat(1000), ")".repeat(1000));
-    let p = parse(&text);
-    let n = p
-        .errors()
-        .iter()
-        .filter(|e| e.message == "nesting is too deep")
-        .count();
-    assert_eq!(n, 1);
+    on_analysis_stack(|| {
+        let text = format!("a = {}1{};", "(".repeat(10_000), ")".repeat(10_000));
+        let p = parse(&text);
+        let n = p
+            .errors()
+            .iter()
+            .filter(|e| e.message == "nesting is too deep")
+            .count();
+        assert_eq!(n, 1);
+    });
 }
 
 #[test]
 fn too_deep_version_nesting_reports_once() {
-    let text = format!(
-        "VERSION {{ v {{ global: {}x;{} }}; }}",
-        "extern \"C++\" { ".repeat(400),
-        " };".repeat(400)
-    );
-    let p = parse(&text);
-    let n = p
-        .errors()
-        .iter()
-        .filter(|e| e.message == "nesting is too deep")
-        .count();
-    assert_eq!(n, 1, "{:?}", p.errors());
+    on_analysis_stack(|| {
+        let text = format!(
+            "VERSION {{ v {{ global: {}x;{} }}; }}",
+            "extern \"C++\" { ".repeat(10_000),
+            " };".repeat(10_000)
+        );
+        let p = parse(&text);
+        let n = p
+            .errors()
+            .iter()
+            .filter(|e| e.message == "nesting is too deep")
+            .count();
+        assert_eq!(n, 1, "{:?}", p.errors());
+    });
 }
 
 #[test]
@@ -1205,11 +1258,11 @@ fn version_forms() {
 
 #[test]
 fn deep_version_extern_does_not_overflow() {
-    parse_on_small_stack(format!(
+    parse_on_analysis_stack(format!(
         "VERSION {{ V {{ {}",
         "extern \"C\" {".repeat(100_000)
     ));
-    parse_on_small_stack(format!("VERSION {{ V {{ {}", "extern {".repeat(100_000)));
+    parse_on_analysis_stack(format!("VERSION {{ V {{ {}", "extern {".repeat(100_000)));
 }
 
 /// Texts of the nodes of `kind` in `text`, in source order.
@@ -1844,22 +1897,23 @@ fn section_garbage_recovers() {
 
 #[test]
 fn deep_sort_does_not_overflow() {
-    parse_on_small_stack(format!("SECTIONS {{ .t : {{ *({}", "SORT(".repeat(100_000)));
-    parse_on_small_stack(format!(
+    parse_on_analysis_stack(format!("SECTIONS {{ .t : {{ *({}", "SORT(".repeat(100_000)));
+    parse_on_analysis_stack(format!(
         "SECTIONS {{ .t : {{ *({}.a{} }} }}",
         "SORT(".repeat(100_000),
         ")".repeat(100_000)
     ));
-    parse_on_small_stack(format!("SECTIONS {{ .t : {{ {}*", "SORT(".repeat(100_000)));
-    parse_on_small_stack(format!(
+    parse_on_analysis_stack(format!("SECTIONS {{ .t : {{ {}*", "SORT(".repeat(100_000)));
+    parse_on_analysis_stack(format!(
         "SECTIONS {{ .t : {{ *({}",
         "EXCLUDE_FILE(".repeat(100_000)
     ));
-    parse_on_small_stack(format!("SECTIONS {{ .t : {{ {}", "KEEP(".repeat(100_000)));
-    // Every level left open looks ahead at the next section's long name.
-    parse_on_small_stack(format!(
+    parse_on_analysis_stack(format!("SECTIONS {{ .t : {{ {}", "KEEP(".repeat(100_000)));
+    // Every level left open, as many as the nesting limit allows, looks
+    // ahead at the next section's long name as it ends: that is no loop.
+    parse_on_analysis_stack(format!(
         "SECTIONS {{ .t : {{ *({}.x\n{} : {{ }} }}",
-        "SORT(".repeat(256),
+        "SORT(".repeat(5_000),
         ["a"; 8].join("-")
     ));
 }
@@ -2261,14 +2315,14 @@ fn misplaced_command_in_fragment_is_one_error() {
 #[test]
 fn deep_nesting_in_fragments_does_not_overflow() {
     use FragmentKind::*;
-    parse_fragment_on_small_stack(format!("*({}", "SORT(".repeat(100_000)), OutputSectionBody);
-    parse_fragment_on_small_stack("SORT(".repeat(100_000), OutputSectionBody);
-    parse_fragment_on_small_stack("KEEP(".repeat(100_000), OutputSectionBody);
-    parse_fragment_on_small_stack(
+    parse_fragment_on_analysis_stack(format!("*({}", "SORT(".repeat(100_000)), OutputSectionBody);
+    parse_fragment_on_analysis_stack("SORT(".repeat(100_000), OutputSectionBody);
+    parse_fragment_on_analysis_stack("KEEP(".repeat(100_000), OutputSectionBody);
+    parse_fragment_on_analysis_stack(
         format!(".t : {{ *({}", "SORT(".repeat(100_000)),
         SectionsBody,
     );
-    parse_fragment_on_small_stack(format!("R : ORIGIN = {}0", "(".repeat(100_000)), MemoryBody);
+    parse_fragment_on_analysis_stack(format!("R : ORIGIN = {}0", "(".repeat(100_000)), MemoryBody);
 }
 
 /// Random token runs in each kind of fragment, also after the start of a

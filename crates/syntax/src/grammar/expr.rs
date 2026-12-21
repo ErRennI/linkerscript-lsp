@@ -125,14 +125,11 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
     let mut lhs = binary(p, min_bp.max(1))?;
     if min_bp == 0 {
         // A right-associative `?:` chain is parsed in a loop, with the
-        // enclosing ternaries completed last, so its length costs no stack.
-        // Each link nests one level in the tree, so it counts as depth.
+        // enclosing ternaries completed last, so that its length costs
+        // neither stack nor depth: a chain of any length parses. Each link
+        // still nests one level deeper in the tree.
         let mut open = Vec::new();
         while p.at(QUESTION) {
-            if !p.enter() {
-                skip_too_deep(p);
-                break;
-            }
             let m = lhs.precede(p);
             p.bump(QUESTION);
             expr_bp(p, 0);
@@ -148,7 +145,6 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
         }
         while let Some(m) = open.pop() {
             lhs = m.complete(p, TERNARY_EXPR);
-            p.leave();
         }
     }
     Some(lhs)

@@ -9,10 +9,11 @@
 //! definition (an undefined segment, a `REGION_ALIAS` of an undefined
 //! region) is only a warning when a file that might define it was not seen.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, TernaryExpr};
+use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
 use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::docs::{self, DocKind};
@@ -71,23 +72,32 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             ),
         });
     }
-    undefined_names(an, file, &root, &mut out);
-    for root_file in roots(an, file) {
-        duplicates(an, file, root_file, &mut out);
-        overlaps(an, file, root_file, &mut out);
-    }
-    // Calls and numbers in one walk over the nodes: walking a tree costs.
+    // Calls, numbers and the nodes whose names need no definition, in one
+    // walk over the nodes: walking a tree costs. Its diagnostics go after
+    // those of the undefined names, which need the nodes it finds.
+    let mut walked = Vec::new();
     let mut numbers = Vec::new();
+    let mut exempting = Exempting::default();
     for node in root.descendants() {
         match node.kind() {
-            SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut out),
+            SyntaxKind::CALL_EXPR => {
+                call(&node, parse.errors(), &mut walked);
+                exempting.add(node);
+            }
+            SyntaxKind::COMMAND => exempting.add(node),
             SyntaxKind::LITERAL => number(&node, &mut numbers),
             SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
-                out.extend(glued_comma(&node));
+                walked.extend(glued_comma(&node));
             }
             _ => {}
         }
     }
+    undefined_names(an, file, &root, &exempting, &mut out);
+    for root_file in roots(an, file) {
+        duplicates(an, file, root_file, &mut out);
+        overlaps(an, file, root_file, &mut out);
+    }
+    out.append(&mut walked);
     out.append(&mut numbers);
     finish(out)
 }
@@ -247,8 +257,15 @@ fn finish(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
 }
 
 /// Uses in `file` of regions, segments and symbols that the include
-/// closure of `file` does not define.
-fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+/// closure of `file` does not define. `exempting` holds the nodes of the
+/// file whose names need no definition.
+fn undefined_names(
+    an: &Analysis,
+    file: FileId,
+    root: &SyntaxNode,
+    exempting: &Exempting,
+    out: &mut Vec<Diagnostic>,
+) {
     let model = an.model(file);
     let (severity, maybe) = match unseen_definitions(an, file) {
         Some(reason) => (Severity::Warning, reason),
@@ -277,7 +294,7 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
                     format!("segment `{}` is not defined{maybe}", r.name)
                 },
             ),
-            DefKind::Symbol if !is_exempt_symbol(root, r) => {
+            DefKind::Symbol if !is_exempt_symbol(root, r, exempting) => {
                 let (code, message) = undefined_symbol(&text[r.range], &r.name);
                 (Severity::Warning, code, message)
             }
@@ -441,21 +458,75 @@ fn file_name(an: &Analysis, file: FileId) -> String {
 /// Whether an undefined symbol is fine where `r` uses it: a known symbol of
 /// a Rust embedded runtime, a name in `ENTRY(...)`, `EXTERN(...)` or
 /// `DEFINED(...)`, or a use guarded by `DEFINED(name) ? name : ...`.
-fn is_exempt_symbol(root: &SyntaxNode, r: &Ref) -> bool {
+/// `exempting` holds the nodes of the file whose names need no definition.
+fn is_exempt_symbol(root: &SyntaxNode, r: &Ref, exempting: &Exempting) -> bool {
     if lookup_known(&r.name).is_some() {
         return true;
+    }
+    if !exempting.may_exempt(&r.name) {
+        return false;
     }
     let Some(node) = node_covering(root, r.range) else {
         return false;
     };
     node.ancestors().any(|n| {
-        let command = n.kind() == SyntaxKind::COMMAND
-            && n.first_token()
-                .is_some_and(|t| matches!(t.text(), "ENTRY" | "EXTERN"));
-        command
-            || CallExpr::cast(n.clone()).is_some_and(|c| c.func_name() == "DEFINED")
-            || TernaryExpr::cast(n).is_some_and(|t| is_guarded_by_defined(&t, r))
+        is_exempting(&n) || TernaryExpr::cast(n).is_some_and(|t| is_guarded_by_defined(&t, r))
     })
+}
+
+/// Whether the names in `node` need no definition: it is an `ENTRY(...)`
+/// or `EXTERN(...)` command or a `DEFINED(...)` call.
+fn is_exempting(node: &SyntaxNode) -> bool {
+    let keywords: &[&str] = match node.kind() {
+        SyntaxKind::COMMAND => &["ENTRY", "EXTERN"],
+        SyntaxKind::CALL_EXPR => &["DEFINED"],
+        _ => return false,
+    };
+    // The keyword is the first child. The green tree gives it without
+    // making a node for it, which this check on every call and command
+    // would cost.
+    let green = node.green();
+    green
+        .children()
+        .next()
+        .and_then(|child| child.into_token())
+        .is_some_and(|keyword| keywords.contains(&keyword.text()))
+}
+
+/// The nodes of a file that are [`is_exempting`].
+#[derive(Default)]
+struct Exempting {
+    nodes: Vec<SyntaxNode>,
+    /// The names written in `nodes`, once asked for.
+    names: OnceCell<HashSet<String>>,
+}
+
+impl Exempting {
+    /// Adds `node` if it is [`is_exempting`].
+    fn add(&mut self, node: SyntaxNode) {
+        if is_exempting(&node) {
+            self.nodes.push(node);
+        }
+    }
+
+    /// Whether a use of `name` may be exempt where it is: only a name
+    /// written in one of the nodes can be in one of them or guarded by
+    /// `DEFINED(name)`. The uses of other names, deep in a long `?:` chain
+    /// say, need no walk up to the root.
+    fn may_exempt(&self, name: &str) -> bool {
+        let names = self.names.get_or_init(|| {
+            let mut names = HashSet::new();
+            for inner in self.nodes.iter().flat_map(|node| node.descendants()) {
+                if let Some(name) = NameRef::cast(inner.clone()) {
+                    names.insert(name.text());
+                } else if let Some(name) = Name::cast(inner) {
+                    names.insert(name.text());
+                }
+            }
+            names
+        });
+        names.contains(name)
+    }
 }
 
 /// Whether `r` is in the branch of `t` that is taken only when `name` is

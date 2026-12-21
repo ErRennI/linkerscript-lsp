@@ -81,6 +81,7 @@ impl Model {
             Collector {
                 file,
                 model: &mut model,
+                section_type: None,
             }
             .collect(&parse.syntax_node());
         }
@@ -187,6 +188,11 @@ pub(crate) fn assignment_of(an: &Analysis, def: &Def) -> Option<Assignment> {
 struct Collector<'a> {
     file: FileId,
     model: &'a mut Model,
+    /// The last section type met, as in `(TYPE = SHT_PROGBITS)`. They do
+    /// not nest, and the names in one come after it in the walk, so this
+    /// tells whether a name is in one without walking up from the name
+    /// through an expression of any depth.
+    section_type: Option<TextRange>,
 }
 
 impl Collector<'_> {
@@ -241,6 +247,12 @@ impl Collector<'_> {
                         self.reference(DefKind::Section, name.text(), name.syntax());
                     }
                 }
+                SECTION_TYPE => self.section_type = Some(node.text_range()),
+                // `TYPE = SHT_PROGBITS` names no symbol.
+                NAME_REF
+                    if self
+                        .section_type
+                        .is_some_and(|r| r.contains_range(node.text_range())) => {}
                 NAME_REF => {
                     if let Some(kind) = name_ref_kind(&node) {
                         let name = NameRef::cast(node.clone()).map(|n| n.text());
@@ -323,9 +335,10 @@ pub(crate) fn name_arg_kind(func: &str) -> Option<DefKind> {
     }
 }
 
-/// What a `NAME_REF` refers to, from where it is; `None` if it is no use
-/// of a defined name (an assignment target, a keyword argument such as
-/// `MAXPAGESIZE` in `CONSTANT(...)`, a section type such as `SHT_PROGBITS`).
+/// What a `NAME_REF` outside section types (such as `SHT_PROGBITS`) refers
+/// to, from where it is; `None` if it is no use of a defined name (an
+/// assignment target, a keyword argument such as `MAXPAGESIZE` in
+/// `CONSTANT(...)`).
 fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
     use SyntaxKind::*;
     let parent = name_ref.parent()?;
@@ -369,9 +382,6 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
     // `.` alone is a `DOT_EXPR`, no `NAME_REF`.
     let text = name_ref.text();
     if text == "SIZEOF_HEADERS" || text == "sizeof_headers" {
-        return None;
-    }
-    if name_ref.ancestors().any(|n| n.kind() == SECTION_TYPE) {
         return None;
     }
     Some(DefKind::Symbol)

@@ -76,7 +76,7 @@ GNU ld reads names differently depending on where they are; the server approxima
 - After `>`, `AT>` and `:` at the end of an output section, ld reads a name on through `:`, `,` and `=`: in `} >RAM:text` the region is `RAM:text`, which ld warns is not declared, and in `} :text=0x90` the segment is `text=0x90`, which does not exist, so the link fails. The server ends these names before `:`, `,` and `=`, and reads a region, a segment and a fill pattern there.
 - Inside `INPUT(...)` and `GROUP(...)`, ld skips `;`, `{` and `}` as it skips `#`; the server reads them as the end of the list, so that a list left unclosed does not take in the commands after it.
 - A byte order mark at the start of a file gets a warning: ld links the file, but warns "ignoring invalid character" for each of its bytes. So do other characters that ld skips with that warning, such as `@`, a form feed or a no-break space; the formatter leaves a file with one of those (other than a leading byte order mark) as it is.
-- Nesting deeper than 256 levels (of parentheses, say) is reported as an error; ld takes a few thousand.
+- Nesting deeper than 5 000 levels (of parentheses, say) is reported as an error, although ld 2.42 takes up to 9 990 levels of parentheses. `?:` chains such as `a ? 1 : b ? 2 : 0` have no such limit; ld 2.42 runs out of memory ("memory exhausted") on chains of more than 2 497 links, which get no error here.
 - A script is checked with the files it `INCLUDE`s that are found next to it or in its `SEARCH_DIR`s, not with ld's `-L` paths, build output or other scripts given by more `-T` options. Names that come from those (as when riscv-rt's `link.x` is opened without its `memory.x`) get warnings, not errors, by design.
 
 ## Development
