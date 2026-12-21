@@ -1,154 +1,173 @@
-# Linker Script Dil Sunucusu (Rust) + Zed Eklentisi — Tasarım
+# Linker Script Language Server (Rust) + Zed Extension — Design
 
-Tarih: 2026-12-19
+Date: 2026-12-19
 
-## Amaç ve neden
+## Purpose and rationale
 
-GNU ld linker scriptlerinde (`.ld`, `.lds`, `.x`) MEMORY / SECTIONS / sembol
-hataları ancak link aşamasında ortaya çıkıyor. Hedef: bu hataları yazarken
-editörde görmek, scriptler içinde hızlı gezinmek ve hesaplanan adresleri anında
-görebilmek. Birincil ortam **Zed**; sunucu editörden bağımsız (LSP standardı)
-olduğu için Neovim/Helix'te de çalışmalı.
+In GNU ld linker scripts (`.ld`, `.lds`, `.x`), errors in MEMORY / SECTIONS /
+symbols only surface at link time. Goal: see these errors in the editor while
+typing, navigate quickly within scripts, and see computed addresses instantly.
+The primary environment is **Zed**; since the server is editor-independent (LSP
+standard), it should also work in Neovim/Helix.
 
-## Hedefler
+## Goals
 
-- GNU ld linker script dilinin tamamını ayrıştırmak (aşağıdaki kapsam listesi).
-- Zed'de kurulup kullanılabilen bir eklenti + `linkerscript-lsp` programı.
-- Hatalı / yarım yazılmış kodda bile çalışan (hata toleranslı) ayrıştırma.
+- Parse the whole GNU ld linker script language (see the scope list below).
+- An extension that can be installed and used in Zed + the `linkerscript-lsp` program.
+- Parsing that works (error tolerant) even on faulty / half-written code.
 
-## Hedef olmayanlar
+## Non-goals
 
-- Gerçek bir linker olmak (nesne dosyalarını okumak, gerçek yerleşim hesaplamak).
-- Komut satırı seçeneklerini (`-T`, `--defsym`) veya derleme sistemini anlamak.
-- Renklendirme dilbilgisini sıfırdan yazmak (mevcut tree-sitter dilbilgisi kullanılır).
+- Being a real linker (reading object files, computing the real layout).
+- Understanding command-line options (`-T`, `--defsym`) or the build system.
+- Writing the highlighting grammar from scratch (the existing tree-sitter grammar is used).
 
-## Kaçınılacaklar (çalışsa bile başarısızlık sayılır)
+## To avoid (counts as a failure even if it works)
 
-- Geçerli GNU ld scriptlerinde yanlış hata göstermek (false positive). Emin
-  olunamayan denetimler uyarı (warning) olmalı, hata değil.
-- Bilinmeyen sözdiziminde çökmek veya dosyanın geri kalanını işlemeyi bırakmak.
-- Biçimlendiricinin yorumları ya da anlamı değiştirmesi.
+- Showing a wrong error on a valid GNU ld script (false positive). Checks that
+  cannot be certain must be warnings, not errors.
+- Crashing on unknown syntax or giving up on processing the rest of the file.
+- The formatter changing comments or meaning.
 
-## Kısıtlar
+## Constraints
 
-- Dil: Rust (stable). Sunucu: `tower-lsp` + `tokio`. Sözdizimi ağacı: `rowan`.
-- Zed eklentisi: Rust → WASM, `zed_extension_api`; renklendirme için mevcut
-  `tree-sitter-linkerscript` dilbilgisi.
-- Sunucu programı eklenti tarafından PATH'te bulunur (`cargo install`).
+- Language: Rust (stable). Server: `tower-lsp` + `tokio`. Syntax tree: `rowan`.
+- Zed extension: Rust → WASM, `zed_extension_api`; the existing
+  `tree-sitter-linkerscript` grammar for highlighting.
+- The server program is found on PATH by the extension (`cargo install`).
 
-## Yaklaşımlar
+## Approaches
 
-1. **Kendi Zed eklentimiz + ayrı Rust sunucu, elle yazılmış ayrıştırıcı +
-   rowan (SEÇİLEN).** Hata toleransı, kesin hata konumları, güvenilir
-   biçimlendirme/yeniden adlandırma. Bedeli: ayrıştırıcının elle yazılması.
-2. Mevcut `linkerscript-zed` eklentisini çatallamak — başkasının deposuna
-   bağımlılık ve mağazada çakışma; reddedildi.
-3. Sunucuda tree-sitter kullanmak — kaba hata mesajları, dilbilgisi
-   eksiklerine bağımlılık; "tam" hedefine ters; reddedildi.
+1. **Our own Zed extension + a separate Rust server, hand-written parser +
+   rowan (CHOSEN).** Error tolerance, precise error locations, reliable
+   formatting/renaming. Cost: writing the parser by hand.
+2. Forking the existing `linkerscript-zed` extension — dependence on someone
+   else's repository and a collision in the store; rejected.
+3. Using tree-sitter in the server — coarse error messages, dependence on
+   gaps in the grammar; contradicts the "complete" goal; rejected.
 
-Kullanıcı 1. yaklaşımı seçti (A + 1).
+The user chose approach 1 (A + 1).
 
-## Dil kapsamı
+## Language scope
 
-- Komutlar: `ENTRY`, `INCLUDE`, `INPUT`, `GROUP`, `AS_NEEDED`, `OUTPUT`,
+- Commands: `ENTRY`, `INCLUDE`, `INPUT`, `GROUP`, `AS_NEEDED`, `OUTPUT`,
   `SEARCH_DIR`, `STARTUP`, `OUTPUT_FORMAT`, `OUTPUT_ARCH`, `TARGET`,
   `REGION_ALIAS`, `ASSERT`, `EXTERN`, `FORCE_COMMON_ALLOCATION`,
   `INHIBIT_COMMON_ALLOCATION`, `FORCE_GROUP_ALLOCATION`, `INSERT AFTER/BEFORE`,
   `NOCROSSREFS`, `NOCROSSREFS_TO`, `LD_FEATURE`.
 - `MEMORY { name (attr) : ORIGIN/org/o = expr, LENGTH/len/l = expr }`.
-- `SECTIONS`: çıktı bölümü tam sözdizimi
+- `SECTIONS`: the full output section syntax
   (`name [addr] [(type)] : [AT(lma)] [ALIGN()] [ALIGN_WITH_INPUT] [SUBALIGN()]
   [ONLY_IF_RO|ONLY_IF_RW] { ... } [>region] [AT>lma_region] [:phdr...] [=fill]`),
-  girdi bölümü tanımları (`*(.text*)`, `KEEP`, `EXCLUDE_FILE`, `SORT*`,
-  `INPUT_SECTION_FLAGS`, `COMMON`, `archive:member`), veri komutları
+  input section descriptions (`*(.text*)`, `KEEP`, `EXCLUDE_FILE`, `SORT*`,
+  `INPUT_SECTION_FLAGS`, `COMMON`, `archive:member`), data commands
   (`BYTE/SHORT/LONG/QUAD/SQUAD`, `FILL`), `CREATE_OBJECT_SYMBOLS`,
-  `CONSTRUCTORS`, `/DISCARD/`, `OVERLAY`, `. = ...` atamaları.
-- Atamalar: `=`, `+=`, `-=`, `*=`, `/=`, `<<=`, `>>=`, `&=`, `|=`, `^=`,
+  `CONSTRUCTORS`, `/DISCARD/`, `OVERLAY`, `. = ...` assignments.
+- Assignments: `=`, `+=`, `-=`, `*=`, `/=`, `<<=`, `>>=`, `&=`, `|=`, `^=`,
   `HIDDEN`, `PROVIDE`, `PROVIDE_HIDDEN`.
-- `PHDRS`, `VERSION { ... }` blokları.
-- İfadeler: C öncelik kuralları, `?:`, sayı sonekleri (`K`, `M`, sekizlik/onaltılık,
-  `h`/`o`/`b` sonekleri), yerleşik fonksiyonlar: `ABSOLUTE`, `ADDR`, `ALIGN`
-  (1 ve 2 argümanlı), `ALIGNOF`, `BLOCK`, `DATA_SEGMENT_ALIGN/END/RELRO_END`,
+- `PHDRS`, `VERSION { ... }` blocks.
+- Expressions: C precedence rules, `?:`, number suffixes (`K`, `M`, octal/hexadecimal,
+  `h`/`o`/`b` suffixes), built-in functions: `ABSOLUTE`, `ADDR`, `ALIGN`
+  (1 and 2 arguments), `ALIGNOF`, `BLOCK`, `DATA_SEGMENT_ALIGN/END/RELRO_END`,
   `DEFINED`, `LENGTH`, `LOADADDR`, `LOG2CEIL`, `MAX`, `MIN`, `NEXT`, `ORIGIN`,
   `SEGMENT_START`, `SIZEOF`, `SIZEOF_HEADERS`, `CONSTANT(MAXPAGESIZE|COMMONPAGESIZE)`.
-- Yorumlar `/* */`; dosya adı/sembol sözcük kuralları GNU ld ile uyumlu
-  (ör. `.text.*`, `*crtbegin.o`).
+- `/* */` comments; the lexical rules for file names/symbols are compatible with GNU ld
+  (e.g. `.text.*`, `*crtbegin.o`).
 
-## Özellikler
+## Features
 
-- **Tanılama (diagnostics):** sözdizimi hataları (toleranslı, devam eder);
-  tanımsız bellek bölgesi (`>REGION`, `AT>`, `REGION_ALIAS`); tanımsız PHDR;
-  örtüşen MEMORY bölgeleri (sabit değerlendirilebiliyorsa); yinelenen MEMORY /
-  çıktı bölümü adları (uyarı); `INCLUDE` dosyası bulunamadı (uyarı — dosya
-  linker'ın `-L` arama yolundan ya da derleme çıktısından, ör. Rust `OUT_DIR`,
-  gelebilir); dosyada hiç tanımlanmamış sembol kullanımı (uyarı — semboller
-  nesne dosyalarından gelebilir); bilinmeyen fonksiyon/yanlış argüman sayısı.
-  Bir dosyada çözülemeyen `INCLUDE` varsa, tanımsız bölge/PHDR hataları da
-  uyarıya düşer (tanım eksik dosyada olabilir).
-- **Tamamlama:** bağlama duyarlı — üst düzey komutlar; `>`/`AT>` sonrası bölge
-  adları; `:` sonrası PHDR adları; ifade içinde fonksiyonlar + semboller +
-  bölüm adları (`ADDR(`, `SIZEOF(` içinde bölümler; `ORIGIN(`, `LENGTH(` içinde
-  bölgeler); çıktı bölümü gövdesinde `KEEP`, `SORT`, yaygın girdi kalıpları.
-- **Hover:** her anahtar kelime/fonksiyon için kısa belge; semboller, bölgeler
-  ve bölümler için tanım satırı; sabit ifadelerin hesaplanmış değeri
+- **Diagnostics:** syntax errors (tolerant, keeps going);
+  undefined memory region (`>REGION`, `AT>`, `REGION_ALIAS`); undefined PHDR;
+  overlapping MEMORY regions (if they can be evaluated as constants); duplicate MEMORY /
+  output section names (warning); `INCLUDE` file not found (warning — the file
+  may come from the linker's `-L` search path or from the build output, e.g. Rust `OUT_DIR`);
+  use of a symbol that is not defined anywhere in the file (warning — symbols may come from
+  object files); unknown function / wrong number of arguments.
+  If a file has an `INCLUDE` that cannot be resolved, undefined region/PHDR errors also
+  fall back to warnings (the definition may be in the missing file).
+- **Completion:** context-aware — top-level commands; region
+  names after `>`/`AT>`; PHDR names after `:`; inside an expression, functions + symbols +
+  section names (sections inside `ADDR(`, `SIZEOF(`; regions inside `ORIGIN(`, `LENGTH(`);
+  inside an output section body, `KEEP`, `SORT`, common input patterns.
+- **Hover:** short documentation for every keyword/function; the definition line for symbols, regions
+  and sections; the computed value of constant expressions
   (`0x20020000 (128 KiB)`).
-- **Gezinme:** tanıma git, tüm kullanımlar, yeniden adlandırma (sembol, bölge,
-  bölüm, PHDR) — `INCLUDE` ile bağlı dosyalar dahil; belge sembolleri (outline);
-  çalışma alanı sembol araması.
-- **Diğer:** katlama aralıkları, anlamsal renklendirme (semantic tokens),
-  biçimlendirme (tüm belge), inlay hint (MEMORY bölgelerinin yanında bitiş
-  adresi/boyut), imza yardımı (signature help) fonksiyonlar için.
+- **Navigation:** go to definition, all references, rename (symbol, region,
+  section, PHDR) — including files linked by `INCLUDE`; document symbols (outline);
+  workspace symbol search.
+- **Other:** folding ranges, semantic highlighting (semantic tokens),
+  formatting (whole document), inlay hints (end
+  address/size next to MEMORY regions), signature help for functions.
 
-## Rust gömülü projeleri (cortex-m-rt, riscv-rt)
+## Rust embedded projects (cortex-m-rt, riscv-rt)
 
-- `memory.x` / `link.x` tarzı dosyalar (`.x` uzantısı) birinci sınıf hedef:
-  bu dosyalardaki tüm yapılar (ör. `. = ASSERT(…)` ifade olarak,
+- Files in the `memory.x` / `link.x` style (`.x` extension) are a first-class target:
+  all constructs in these files (e.g. `. = ASSERT(…)` as an expression,
   `KEEP(*(.vector_table.reset_vector))`, `*(.text .text.*)`, `PROVIDE(X = DefaultHandler)`,
-  `INSERT AFTER`, `EXTERN(__EXCEPTIONS)`) hatasız ayrıştırılır.
-- cortex-m-rt ve riscv-rt'nin Rust kodunda (`#[no_mangle]`, `#[export_name]`)
-  tanımladığı ve linker scriptlerinin kullandığı semboller bilinen semboller
-  listesindedir: bunlar için "tanımsız sembol" uyarısı verilmez; hover'da
-  hangi crate'ten geldiği yazılır. Liste crate kaynaklarından çıkarılır.
-- Bu tarz dosyalar için elle yazılmış derlem örnekleri (birebir kopya değil).
+  `INSERT AFTER`, `EXTERN(__EXCEPTIONS)`) are parsed without errors.
+- Symbols that cortex-m-rt and riscv-rt define in their Rust code (`#[no_mangle]`, `#[export_name]`)
+  and that the linker scripts use are in the known symbols
+  list: no "undefined symbol" warning is given for them; hover states
+  which crate they come from. The list is extracted from the crate sources.
+- Hand-written corpus examples for files of this style (not verbatim copies).
 
-## Performans
+## Performance
 
-- Son aşamada ölçüme dayalı optimizasyon: büyük (≈50 000 satır) ve gerçekçi
-  scriptlerle ayrıştırma, tanılama, tamamlama süreleri ölçülür; hedef, tipik
-  dosyada her düzenlemeden sonra tanılama + tamamlama yanıtının 10 ms altında
-  kalması.
-- Analiz önbelleği yalnızca değişen dosyayı ve onunla INCLUDE bağı olan
-  dosyaları geçersiz kılar.
-- `release` profilinde LTO, `codegen-units = 1`, `strip`.
-- Her optimizasyon öncesi/sonrası ölçümle kanıtlanır.
+- Measurement-based optimization in the final stage: parsing, diagnostics and completion times
+  are measured with large (≈50 000 lines) and realistic scripts; the goal is that,
+  for a typical file, the diagnostics + completion response after every edit
+  stays under 10 ms.
+- The analysis cache invalidates only the changed file and the files
+  connected to it by INCLUDE.
+- In the `release` profile: LTO, `codegen-units = 1`, `strip`.
+- Every optimization is proven by measurement before/after.
 
-## Mimari
+## Architecture
 
-Cargo çalışma alanı:
+Cargo workspace:
 
-- `crates/syntax` — lexer, olay tabanlı hata toleranslı ayrıştırıcı, `rowan`
-  CST, tipli AST sarmalayıcıları.
-- `crates/analysis` — anlamsal model (semboller, bölgeler, bölümler, PHDR'ler,
-  INCLUDE grafiği), ifade değerlendirici, tanılama ve her LSP özelliğinin saf
-  fonksiyonları (LSP tiplerinden bağımsız, kolay test edilir).
-- `crates/lsp` — `linkerscript-lsp` ikili programı; `tower-lsp` ile belge
-  deposu, artımlı olmayan (tam metin) senkronizasyon, analizi çağırma.
+- `crates/syntax` — lexer, event-based error-tolerant parser, `rowan`
+  CST, typed AST wrappers.
+- `crates/analysis` — semantic model (symbols, regions, sections, PHDRs,
+  INCLUDE graph), expression evaluator, diagnostics and pure functions for every LSP
+  feature (independent of LSP types, easy to test).
+- `crates/lsp` — the `linkerscript-lsp` binary; with `tower-lsp`, a document
+  store, non-incremental (full text) synchronization, calling the analysis.
 - `zed-extension/` — `extension.toml`, `languages/linkerscript/config.toml`,
-  tree-sitter sorguları (`highlights.scm` vb.), WASM eklenti kodu (PATH'ten
-  `linkerscript-lsp` bulur).
+  tree-sitter queries (`highlights.scm` etc.), WASM extension code (finds
+  `linkerscript-lsp` on PATH).
 
-## Test
+## Testing
 
-- Ayrıştırıcı: anlık görüntü (snapshot, `expect-test`) testleri; her hatalı
-  girdide çökmeme.
-- Analiz: her özellik için birim testleri (imleç işaretli test metinleri).
-- Gerçek dünya derlemi: STM32/Cortex-M, Zephyr tarzı, Linux kernel tarzı,
-  GNU ld varsayılan script tarzı örnekler — sıfır sözdizimi hatası beklenir.
-- LSP uçtan uca: sunucuyu stdin/stdout üzerinden süren birkaç duman testi.
+- Parser: snapshot (`expect-test`) tests; no crash on any faulty
+  input.
+- Analysis: unit tests for each feature (test texts with a cursor marker).
+- Real-world corpus: STM32/Cortex-M, Zephyr-style, Linux kernel-style,
+  GNU ld default script-style examples — zero syntax errors expected.
+- LSP end to end: a few smoke tests driving the server over stdin/stdout.
 
-## Uygulayıcıya bırakılanlar
+## Left to the implementer
 
-- Hata kurtarma noktalarının ayrıntısı, biçimlendirici stil kuralları
-  (4 boşluk girinti varsayılanı), belge metinlerinin içeriği.
-- Tree-sitter dilbilgisinin tam deposu/commit'i (eklentide sabitlenir).
-- Lisans: MIT (varsayılan çağrı).
+- The details of the error recovery points, the formatter style rules
+  (default of 4-space indentation), the content of the documentation texts.
+- The exact repository/commit of the tree-sitter grammar (pinned in the extension).
+- License: MIT (default call).
+
+## Implementation notes (as built)
+
+Where the implementation departs from the text above, the implementation is
+authoritative:
+
+- The server uses `tower-lsp-server`, the maintained fork of `tower-lsp`. It
+  negotiates UTF-8 positions when the client offers them, and uses UTF-16
+  otherwise.
+- Fragment files (a file that is only ever included inside `MEMORY`,
+  `SECTIONS` or an output section) are re-parsed in the context of their
+  includers. Files opened on their own get their kind inferred from content.
+- Severities follow what GNU ld does with the construct. A check is an
+  `Error` only when ld rejects the script.
+- The formatter keeps whitespace wherever removing it would make ld read two
+  tokens as one name (for example `a , b` inside file name patterns).
+- An edit invalidates only the cached models of files connected to the edited
+  file through INCLUDE edges, using the edges from both before and after the
+  edit.
