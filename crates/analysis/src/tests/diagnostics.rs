@@ -1091,6 +1091,21 @@ fn invalid_characters_are_warnings() {
 }
 
 #[test]
+fn spacing_that_ld_does_not_take_is_a_warning() {
+    // GNU ld 2.42 reads only spaces, tabs and line breaks as whitespace;
+    // it links this, warning "ignoring invalid character `\014'".
+    let text = "SECTIONS {\u{c} .text : { *(.text) } }\n";
+    let (d, covered) = only(text, "invalid-character");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "\u{c}");
+    assert_eq!(
+        d.message,
+        "`\\u{c}` is not valid here; ld ignores it with a warning"
+    );
+    assert_eq!(errors(diags(text)), []);
+}
+
+#[test]
 fn byte_order_mark_is_a_warning() {
     // GNU ld 2.42 links a script that starts with a byte order mark, with
     // a warning for each of its three bytes.

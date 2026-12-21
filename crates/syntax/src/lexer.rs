@@ -21,6 +21,13 @@ const BOM: char = '\u{feff}';
 /// GNU ld reads `\\` as part of a name everywhere, as it does `_`, `.`
 /// and `$`: in symbols, file names and patterns (where it escapes the
 /// next character).
+/// Whitespace as GNU ld reads it. Other spacing characters, such as a form
+/// feed or a no-break space, start no token: ld ignores them with a
+/// warning, as it does `@`.
+fn is_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$' | '\\')
 }
@@ -117,10 +124,8 @@ fn continues_glob(before: Before, after: &str) -> bool {
 fn next_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     let prev = before.last;
     let c = rest.chars().next().expect("non-empty input");
-    if c.is_whitespace() {
-        let len = rest
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(rest.len());
+    if is_whitespace(c) {
+        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
         return (WHITESPACE, len);
     }
     if let Some(body) = rest.strip_prefix("/*") {
@@ -170,7 +175,7 @@ fn next_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
 /// Whether a valid (non-ERROR) token starts at the beginning of `rest`.
 fn starts_token(rest: &str) -> bool {
     let c = rest.chars().next().expect("non-empty input");
-    c.is_whitespace()
+    is_whitespace(c)
         || c == '"'
         || c == '#'
         || c.is_ascii_digit()
@@ -297,6 +302,14 @@ mod tests {
             kinds("a /2/*c*/"),
             [IDENT, WHITESPACE, SLASH, NUMBER, COMMENT]
         );
+    }
+    #[test]
+    fn lex_only_the_whitespace_of_ld() {
+        assert_eq!(kinds(" \t\r\n"), [WHITESPACE]);
+        // GNU ld 2.42 warns "ignoring invalid character" for these.
+        assert_eq!(kinds("a\u{c}b"), [IDENT, ERROR, IDENT]);
+        assert_eq!(kinds("a\u{b}\u{a0}\u{2003}b"), [IDENT, ERROR, IDENT]);
+        assert_eq!(kinds("a \u{c}\n"), [IDENT, WHITESPACE, ERROR, WHITESPACE]);
     }
     #[test]
     fn lex_backslash_is_part_of_names() {

@@ -90,6 +90,17 @@ fn invalid_chars(chars: &str, range: TextRange) -> Diagnostic {
          for each of its bytes)"
             .to_string()
     } else {
+        // Spacing and control characters escaped, so that they show.
+        let chars: String = chars
+            .chars()
+            .map(|c| {
+                if c.is_whitespace() || c.is_control() {
+                    c.escape_default().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
         format!("`{chars}` is not valid here; ld ignores it with a warning")
     };
     Diagnostic {
