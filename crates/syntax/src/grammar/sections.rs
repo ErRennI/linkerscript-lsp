@@ -79,7 +79,6 @@ fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
         match p.current() {
             R_CURLY | EOF => break,
             SEMICOLON => p.bump(SEMICOLON),
-            ERROR => p.err_and_bump("unexpected character"),
             _ => {
                 if !item(p) {
                     break;
@@ -434,8 +433,6 @@ fn keep(p: &mut Parser) {
         }
         if at_pattern_start(p) {
             input_section(p);
-        } else if p.at(ERROR) {
-            p.err_and_bump("unexpected character");
         } else {
             p.err_recover("expected an input section description", KEEP_RECOVERY);
         }
@@ -525,8 +522,6 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
             exclude_file(p);
         } else if at_pattern_start(p) {
             pattern(p, kind);
-        } else if p.at(ERROR) {
-            p.err_and_bump("unexpected character");
         } else if kind == FILE_PATTERN {
             p.err_recover("expected a file name pattern", PATTERN_LIST_RECOVERY);
         } else {
@@ -614,7 +609,6 @@ fn overlay_sections(p: &mut Parser) {
     loop {
         match p.current() {
             R_CURLY | EOF => break,
-            ERROR => p.err_and_bump("unexpected character"),
             SEMICOLON => p.err_and_bump("expected an overlay section"),
             _ if at_command_start(p) => break,
             IDENT | STRING | SLASH => overlay_section(p),

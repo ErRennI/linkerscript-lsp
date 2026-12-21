@@ -22,6 +22,7 @@ pub struct SyntaxError {
 pub struct Parse {
     green: rowan::GreenNode,
     errors: Vec<SyntaxError>,
+    invalid_chars: Vec<TextRange>,
 }
 
 impl Parse {
@@ -32,6 +33,13 @@ impl Parse {
     /// Errors sorted by start offset.
     pub fn errors(&self) -> &[SyntaxError] {
         &self.errors
+    }
+
+    /// The runs of characters that start no token, such as `@` or a byte
+    /// order mark, in order. GNU ld skips them with a warning ("ignoring
+    /// invalid character"), and so does the parser: they are no errors.
+    pub fn invalid_chars(&self) -> &[TextRange] {
+        &self.invalid_chars
     }
 }
 
@@ -68,6 +76,10 @@ pub fn parse_fragment(text: &str, kind: FragmentKind) -> Parse {
     let tokens = lex(text);
     let mut p = parser::Parser::new(text, &tokens);
     grammar::fragment(&mut p, kind);
-    let (green, errors) = parser::build_tree(text, &tokens, p.finish());
-    Parse { green, errors }
+    let built = parser::build_tree(text, &tokens, p.finish());
+    Parse {
+        green: built.green,
+        errors: built.errors,
+        invalid_chars: built.invalid_chars,
+    }
 }

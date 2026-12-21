@@ -1,6 +1,6 @@
 use expect_test::expect_file;
 use syntax::ast::{AstNode, Script};
-use syntax::{parse, parse_fragment, FragmentKind, SyntaxKind, SyntaxNode};
+use syntax::{parse, parse_fragment, FragmentKind, SyntaxKind, SyntaxNode, TextRange};
 
 /// The CST in rowan's `{:#?}` format followed by one line per error.
 fn debug_tree(text: &str) -> String {
@@ -144,9 +144,49 @@ fn every_prefix_is_lossless() {
 
 #[test]
 fn garbage_recovers() {
+    // GNU ld 2.42 links `@@@ ENTRY(main)`: it warns three times "ignoring
+    // invalid character `@' in script" and exits with 0. The characters are
+    // reported apart from the syntax errors.
     let p = parse("@@@ ENTRY(main)");
-    assert_eq!(p.errors().len(), 1);
+    assert_eq!(p.errors(), []);
+    assert_eq!(p.invalid_chars(), [TextRange::new(0.into(), 3.into())]);
     assert!(debug_tree("@@@ ENTRY(main)").contains("COMMAND"));
+}
+
+#[test]
+fn invalid_characters_are_skipped_like_whitespace() {
+    for text in [
+        "\u{feff}SECTIONS { .text : { *(.text) } }",
+        "x = 1 @ + 2;",
+        "SECTIONS { .text : { *(.te@xt) } } ` ' \u{e9}",
+        "MEMORY { RAM (rx) : ORIGIN = 0, LENGTH = 1K } @",
+        "PHDRS { text PT_LOAD @; } VERSION { V1 { global: @ foo; }; }",
+    ] {
+        assert_no_errors(text);
+        assert!(!parse(text).invalid_chars().is_empty(), "{text:?}");
+    }
+    // As in ld, they separate the names around them.
+    let root = parse("SECTIONS { .text : { *(.te@xt) } }").syntax_node();
+    let patterns: Vec<String> = root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::SECTION_PATTERN)
+        .map(|n| n.text().to_string())
+        .collect();
+    assert_eq!(patterns, [".te", "xt"]);
+}
+
+#[test]
+fn hash_comments_run_to_the_end_of_the_line() {
+    for text in [
+        "# 1 \"link.ld.S\"\n# 1 \"<built-in>\"\nENTRY(main)",
+        "x = 1 + # 2 junk ) (\n 3;",
+        "SECTIONS # a comment\n{\n .text#x\n : { *(.te#xt\n) } # c\n}",
+        "MEMORY { RAM (rx#w\n) : ORIGIN = 0, LENGTH = 1K }",
+        "VERSION { # c\n V1 { global: foo#bar\n; local: *; }; }",
+        "ENTRY(main) # no line break at the end",
+    ] {
+        assert_no_errors(text);
+    }
 }
 
 #[test]

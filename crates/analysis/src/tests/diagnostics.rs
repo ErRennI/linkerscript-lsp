@@ -1046,3 +1046,46 @@ fn docs_are_well_formed() {
         "ALIGN(align)\nALIGN(exp, align)"
     );
 }
+
+// Comments and characters GNU ld reads in its own way.
+
+#[test]
+fn hash_comments_run_to_the_end_of_the_line() {
+    // GNU ld 2.42 links this script (`x` is 4, as nm shows): `#` starts a
+    // comment anywhere, as in the line markers of the C preprocessor.
+    let text = "# 1 \"link.ld.S\"\n# 1 \"<built-in>\"\n\
+                x = 1 + # 2 junk ) (\n 3;\n\
+                SECTIONS # a comment\n{\n .text#name\n : { *(.te#xt\n) *(.text) } # c\n}\n";
+    assert_eq!(errors(diags(text)), []);
+}
+
+#[test]
+fn invalid_characters_are_warnings() {
+    // GNU ld 2.42 links this script, warning "ignoring invalid character"
+    // for each character.
+    let text = "x = 1 @ + 2;\nSECTIONS { .text : { *(.te@xt) } }\n` ' \u{e9}\n";
+    let d = diags(text);
+    assert_eq!(errors(d.clone()), []);
+    let invalid: Vec<&Diagnostic> = d.iter().filter(|d| d.code == "invalid-character").collect();
+    let covered: Vec<&str> = invalid.iter().map(|d| &text[d.range]).collect();
+    assert_eq!(covered, ["@", "@", "`", "'", "\u{e9}"]);
+    assert!(invalid.iter().all(|d| d.severity == Severity::Warning));
+    assert!(
+        invalid[0].message.contains("ld ignores"),
+        "{}",
+        invalid[0].message
+    );
+}
+
+#[test]
+fn byte_order_mark_is_a_warning() {
+    // GNU ld 2.42 links a script that starts with a byte order mark, with
+    // a warning for each of its three bytes.
+    let (d, covered) = only(
+        "\u{feff}SECTIONS { .text : { *(.text) } }\n",
+        "invalid-character",
+    );
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "\u{feff}");
+    assert!(d.message.contains("byte order mark"), "{}", d.message);
+}

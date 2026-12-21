@@ -1,5 +1,9 @@
 //! Fine-grained lexer. Every input byte belongs to a token. The only
 //! context it uses is the previous token, to tell `o1/*.o` from a comment.
+//!
+//! As in GNU ld, `#` starts a comment that runs to the end of the line,
+//! and characters that start no token (such as `@` or a byte order mark)
+//! are skipped like whitespace: they form `ERROR` tokens, which are trivia.
 
 use crate::SyntaxKind::{self, *};
 use rowan::TextSize;
@@ -9,6 +13,9 @@ pub struct Token {
     pub kind: SyntaxKind,
     pub len: TextSize,
 }
+
+/// The byte order mark, which some editors write at the start of a file.
+const BOM: char = '\u{feff}';
 
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$')
@@ -88,6 +95,16 @@ fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
             return (COMMENT, len);
         }
     }
+    if c == '#' {
+        // Up to the `\n` that ends the line, as in ld; that and a `\r`
+        // before it stay out of the comment.
+        let end = rest.find('\n').unwrap_or(rest.len());
+        let len = end - usize::from(rest[..end].ends_with('\r'));
+        return (COMMENT, len);
+    }
+    if c == BOM && prev.is_none() {
+        return (ERROR, BOM.len_utf8());
+    }
     if c == '"' {
         let len = rest[1..].find('"').map_or(rest.len(), |i| 1 + i + 1);
         return (STRING, len);
@@ -108,6 +125,7 @@ fn next_token(rest: &str, prev: Option<SyntaxKind>) -> (SyntaxKind, usize) {
         return (*kind, op.len());
     }
     // Consecutive characters that start no valid token form one ERROR token.
+    // GNU ld ignores them (with a warning), so they are trivia.
     let len = rest
         .char_indices()
         .find(|&(i, _)| i > 0 && starts_token(&rest[i..]))
@@ -120,6 +138,7 @@ fn starts_token(rest: &str) -> bool {
     let c = rest.chars().next().expect("non-empty input");
     c.is_whitespace()
         || c == '"'
+        || c == '#'
         || c.is_ascii_digit()
         || is_ident_start(c)
         || operator(rest).is_some()
@@ -224,6 +243,29 @@ mod tests {
         assert_eq!(kinds("512K/*c*/"), [NUMBER, COMMENT]);
         assert_eq!(kinds("/*a*//*b*/"), [COMMENT, COMMENT]);
         assert_eq!(kinds("a/*"), [IDENT, COMMENT]);
+    }
+    #[test]
+    fn lex_hash_comment_runs_to_the_end_of_the_line() {
+        // GNU ld 2.42 reads `#` up to the line break as a comment anywhere,
+        // even in the middle of a name or an expression.
+        assert_eq!(kinds("# 1 \"foo.ld\"\nENTRY"), [COMMENT, WHITESPACE, IDENT]);
+        assert_eq!(kinds("a#b ) (\nc"), [IDENT, COMMENT, WHITESPACE, IDENT]);
+        assert_eq!(kinds("#x\r\ny"), [COMMENT, WHITESPACE, IDENT]);
+        assert_eq!(kinds("#\r\n"), [COMMENT, WHITESPACE]);
+        // A `\r` alone ends no line.
+        assert_eq!(kinds("#a\rb\nc"), [COMMENT, WHITESPACE, IDENT]);
+        assert_eq!(
+            kinds("x = 1 #"),
+            [IDENT, WHITESPACE, EQ, WHITESPACE, NUMBER, WHITESPACE, COMMENT]
+        );
+        assert_eq!(kinds("\"a#b\" /* # */"), [STRING, WHITESPACE, COMMENT]);
+    }
+    #[test]
+    fn lex_invalid_characters_are_trivia() {
+        assert!(ERROR.is_trivia());
+        // A leading byte order mark is a token of its own.
+        assert_eq!(kinds("\u{feff}@x"), [ERROR, ERROR, IDENT]);
+        assert_eq!(kinds("a\u{feff}b"), [IDENT, ERROR, IDENT]);
     }
     #[test]
     fn lex_brackets_and_operators() {

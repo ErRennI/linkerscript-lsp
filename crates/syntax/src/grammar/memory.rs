@@ -42,10 +42,6 @@ pub(super) fn items(p: &mut Parser) {
                 true
             }
             IDENT => break,
-            ERROR => {
-                p.err_and_bump("unexpected character");
-                false
-            }
             _ => {
                 p.err_and_bump("expected a memory region");
                 false

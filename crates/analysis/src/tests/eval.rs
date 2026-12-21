@@ -55,6 +55,13 @@ fn invalid_numbers() {
 }
 
 #[test]
+fn comments_and_invalid_characters_are_skipped() {
+    // As GNU ld 2.42 reads them (checked with nm).
+    assert_eq!(ev("", "1 + # 2 junk ) (\n 3"), Some(4));
+    assert_eq!(ev("", "1 @ + 2"), Some(3));
+}
+
+#[test]
 fn origin_plus_length() {
     assert_eq!(ev(RAM, "ORIGIN(RAM) + LENGTH(RAM)"), Some(0x2002_0000));
 }

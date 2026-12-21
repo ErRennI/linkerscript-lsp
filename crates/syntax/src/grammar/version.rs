@@ -17,7 +17,6 @@ pub(super) fn block(p: &mut Parser) {
             R_CURLY | EOF => break,
             _ if at_command_start(p) => break,
             IDENT | NUMBER | STRING | L_CURLY => version_node(p),
-            ERROR => p.err_and_bump("unexpected character"),
             _ => p.err_and_bump("expected a version node"),
         }
     }
@@ -87,8 +86,6 @@ fn scopes(p: &mut Parser) {
             }
         } else if p.at(L_CURLY) {
             p.err_recover("expected a symbol pattern", &[]);
-        } else if p.at(ERROR) {
-            p.err_and_bump("unexpected character");
         } else {
             p.err_and_bump("expected a symbol pattern");
         }

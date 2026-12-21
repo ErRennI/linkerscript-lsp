@@ -12,7 +12,6 @@ pub(super) fn block(p: &mut Parser) {
             R_CURLY | EOF => break,
             IDENT if !at_command_start(p) => phdr(p),
             IDENT => break,
-            ERROR => p.err_and_bump("unexpected character"),
             _ => p.err_and_bump("expected a segment name"),
         }
     }

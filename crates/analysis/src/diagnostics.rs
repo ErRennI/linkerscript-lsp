@@ -1,6 +1,6 @@
-//! Diagnostics of a file: syntax errors, names that are not defined or
-//! defined twice, overlapping memory regions, unknown functions, wrong
-//! argument counts and invalid numbers.
+//! Diagnostics of a file: syntax errors, invalid characters, names that
+//! are not defined or defined twice, overlapping memory regions, unknown
+//! functions, wrong argument counts and invalid numbers.
 //!
 //! Severities follow what GNU ld (2.42) does: what it rejects is an error,
 //! what it accepts is at most a warning. So is what may be fine: a symbol
@@ -48,6 +48,10 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             message: error.message.clone(),
         });
     }
+    let text = an.file_text(file);
+    for &range in parse.invalid_chars() {
+        out.push(invalid_chars(&text[range], range));
+    }
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
             range,
@@ -75,6 +79,25 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     }
     out.append(&mut numbers);
     finish(out)
+}
+
+/// The warning for `chars`, characters at `range` that start no token.
+/// GNU ld (2.42) skips them, warning "ignoring invalid character" for each
+/// byte, and goes on reading the script.
+fn invalid_chars(chars: &str, range: TextRange) -> Diagnostic {
+    let message = if chars == "\u{feff}" {
+        "byte order mark; ld ignores it with a warning (\"ignoring invalid character\" \
+         for each of its bytes)"
+            .to_string()
+    } else {
+        format!("`{chars}` is not valid here; ld ignores it with a warning")
+    };
+    Diagnostic {
+        range,
+        severity: Severity::Warning,
+        code: "invalid-character",
+        message,
+    }
 }
 
 /// Sorts `diags` by start and drops repeats of a code on a range.

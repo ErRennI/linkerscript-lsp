@@ -1,6 +1,5 @@
 SCRIPT@0..100
-  ERROR_NODE@0..3
-    ERROR@0..3 "@@@"
+  ERROR@0..3 "@@@"
   WHITESPACE@3..4 " "
   COMMAND@4..22
     IDENT@4..9 "ENTRY"
@@ -77,7 +76,6 @@ SCRIPT@0..100
           NUMBER@91..92 "0"
   WHITESPACE@92..93 " "
   COMMENT@93..100 "/* open"
-error 0..3: expected a command or assignment
 error 22..22: expected `)`
 error 23..29: expected a command or assignment
 error 47..48: unmatched `}`

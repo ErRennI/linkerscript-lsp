@@ -259,11 +259,12 @@ impl Cursor {
 
 /// Whether the cursor at `offset` is inside `token`, which holds the
 /// character before it: before its end, or at the end of a comment or
-/// string left unclosed.
+/// string left unclosed. A `#` comment is closed only by the end of its
+/// line, which is not part of it.
 pub(crate) fn is_inside(token: &SyntaxToken, offset: TextSize) -> bool {
     let text = token.text();
     let closed = match token.kind() {
-        COMMENT => text.len() >= 4 && text.ends_with("*/"),
+        COMMENT => text.starts_with("/*") && text.len() >= 4 && text.ends_with("*/"),
         STRING => text.len() >= 2 && text.ends_with('"'),
         _ => true,
     };

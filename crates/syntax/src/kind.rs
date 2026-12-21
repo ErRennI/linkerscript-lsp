@@ -6,6 +6,7 @@
 #[repr(u16)]
 pub enum SyntaxKind {
     WHITESPACE,
+    /// `/* ... */`, or `#` up to the end of the line.
     COMMENT,
     IDENT,
     NUMBER,
@@ -50,6 +51,8 @@ pub enum SyntaxKind {
     GT,
     LTEQ,
     GTEQ,
+    /// Characters that start no token, such as `@` or a byte order mark.
+    /// GNU ld skips them with a warning, so they are trivia.
     ERROR,
     EOF,
 
@@ -172,9 +175,12 @@ pub enum SyntaxKind {
 }
 
 impl SyntaxKind {
-    /// Whitespace and comments, which the parser skips.
+    /// Whitespace, comments and invalid characters, which the parser skips.
     pub fn is_trivia(self) -> bool {
-        matches!(self, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)
+        matches!(
+            self,
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | SyntaxKind::ERROR
+        )
     }
 }
 

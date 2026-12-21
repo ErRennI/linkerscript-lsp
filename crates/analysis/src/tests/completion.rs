@@ -563,6 +563,17 @@ fn nothing_in_comments() {
 }
 
 #[test]
+fn nothing_in_hash_comments() {
+    // A `#` comment runs to the end of the line, also after `*/`.
+    assert_labels("# $0", &[]);
+    assert_labels("a = 1; # SEC$0", &[]);
+    assert_labels("# a */$0", &[]);
+    assert_labels("SECTIONS{.t:{ # KE$0\n }}", &[]);
+    // On the next line, the context applies again.
+    assert_contains("# c\n$0", "SECTIONS");
+}
+
+#[test]
 fn nothing_in_strings() {
     assert_labels("MEMORY{RAM:o=0,l=1} SECTIONS{.d:{} >\"RA$0", &[]);
     assert_labels("MEMORY{RAM:o=0,l=1} SECTIONS{.d:{} >\"R$0A\" }", &[]);

@@ -173,6 +173,48 @@ fn format_preserves_comments() {
 }
 
 #[test]
+fn format_keeps_hash_comments_ending_their_lines() {
+    check(
+        "# 1 \"link.ld.S\"\n\
+         x = 1 + # two\n\
+         3;\n\
+         SECTIONS # sections\n\
+         { .text : { *(.te#xt\n) } # end\n\
+         }",
+        expect![[r#"
+            # 1 "link.ld.S"
+            x = 1 + # two
+                3;
+            SECTIONS # sections
+                {
+                .text : {
+                    *(.te #xt
+                        )
+                } # end
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_a_byte_order_mark() {
+    let (mut an, file, _) = fixture("\u{feff}ENTRY(main)   x = 1;");
+    assert_eq!(
+        format_checked(&mut an, file),
+        "\u{feff}ENTRY(main)\nx = 1;\n"
+    );
+}
+
+#[test]
+fn format_refuses_invalid_characters() {
+    // They are trivia, which formatting would move or drop.
+    for text in ["x = 1 @ + 2;", "ENTRY(main) \u{feff}"] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(format(&an, file), None, "{text:?}");
+    }
+}
+
+#[test]
 fn format_every_block_kind() {
     check(
         "PHDRS { text PT_LOAD FILEHDR PHDRS ; data PT_LOAD FLAGS ( 6 ) ; }\n\

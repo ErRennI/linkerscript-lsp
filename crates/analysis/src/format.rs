@@ -9,7 +9,8 @@
 //! a line of its own stays so, indented like its block, and a comment after
 //! code stays on that line; their text is not changed. Where a comment ends
 //! a line inside a statement, the statement goes on one level deeper on the
-//! next line.
+//! next line. A `#` comment always ends its line, as it runs to the end of
+//! the line in the input.
 //!
 //! Spaces are never added inside names and patterns, nor removed where
 //! that would change how the text is read: `foo.o/*c*/` is one pattern, and
@@ -28,18 +29,27 @@ use SyntaxKind::*;
 
 const INDENT: &str = "    ";
 
-/// The text of `file` formatted, or `None` if it has syntax errors. Lines
-/// end with `\r\n` if all of those of `file` do, and with `\n` otherwise.
+/// The text of `file` formatted, or `None` if it has syntax errors or
+/// invalid characters (which GNU ld skips like whitespace, and which would
+/// be moved or lost), other than a byte order mark at its start, which
+/// stays there. Lines end with `\r\n` if all of those of `file` do, and
+/// with `\n` otherwise.
 pub fn format(an: &Analysis, file: FileId) -> Option<String> {
     let parse = an.parse(file);
+    let text = an.file_text(file);
     if !parse.errors().is_empty() {
         return None;
     }
+    let bom = match parse.invalid_chars() {
+        [] => "",
+        [range] if range.start() == 0.into() && &text[*range] == "\u{feff}" => &text[*range],
+        _ => return None,
+    };
     let mut collector = Collector::default();
     collector.root(&parse.syntax_node());
-    let text = an.file_text(file);
     let crlf = text.contains('\n') && text.matches('\n').count() == text.matches("\r\n").count();
-    Some(print(&collector.pieces, if crlf { "\r\n" } else { "\n" }))
+    let newline = if crlf { "\r\n" } else { "\n" };
+    Some(format!("{bom}{}", print(&collector.pieces, newline)))
 }
 
 /// Nodes written as they are: names and patterns, whose tokens are read as
@@ -265,6 +275,8 @@ impl Collector {
             SyntaxElement::Token(token) => match token.kind() {
                 WHITESPACE => self.whitespace(&token),
                 COMMENT => self.comment(token, depth + 1),
+                // A byte order mark, which `format` writes first.
+                ERROR => {}
                 _ => self.code(Code::Token(token), depth + 1),
             },
         }
@@ -337,6 +349,8 @@ impl Collector {
                 SyntaxElement::Token(token) if token.kind() == COMMENT => {
                     self.comment(token, depth)
                 }
+                // A byte order mark, which `format` writes first.
+                SyntaxElement::Token(token) if token.kind() == ERROR => {}
                 element if after_item && matches!(element.kind(), SEMICOLON | COMMA) => {
                     self.element(element, depth)
                 }

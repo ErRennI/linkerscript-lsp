@@ -341,14 +341,18 @@ fn describe(kind: SyntaxKind) -> String {
     }
 }
 
+/// A tree built by [`build_tree`], with what was found in its tokens.
+pub(crate) struct Built {
+    pub(crate) green: GreenNode,
+    pub(crate) errors: Vec<SyntaxError>,
+    /// The ranges of the `ERROR` tokens, in order.
+    pub(crate) invalid_chars: Vec<TextRange>,
+}
+
 /// Replays `events` over all of `tokens` (trivia included) into a lossless
 /// green tree. Trivia before a node is attached to its parent. Unterminated
 /// comments and strings are reported here, once per token.
-pub(crate) fn build_tree(
-    text: &str,
-    tokens: &[Token],
-    events: Vec<Event>,
-) -> (GreenNode, Vec<SyntaxError>) {
+pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Built {
     let mut sink = Sink {
         text,
         tokens,
@@ -356,6 +360,7 @@ pub(crate) fn build_tree(
         offset: TextSize::from(0),
         builder: GreenNodeBuilder::new(),
         errors: Vec::new(),
+        invalid_chars: Vec::new(),
     };
     let mut depth = 0usize;
     let mut events = events;
@@ -425,7 +430,11 @@ pub(crate) fn build_tree(
     }
     let mut errors = sink.errors;
     errors.sort_by_key(|e| e.range.start());
-    (sink.builder.finish(), errors)
+    Built {
+        green: sink.builder.finish(),
+        errors,
+        invalid_chars: sink.invalid_chars,
+    }
 }
 
 struct Sink<'a> {
@@ -435,6 +444,7 @@ struct Sink<'a> {
     offset: TextSize,
     builder: GreenNodeBuilder<'static>,
     errors: Vec<SyntaxError>,
+    invalid_chars: Vec<TextRange>,
 }
 
 impl Sink<'_> {
@@ -453,8 +463,13 @@ impl Sink<'_> {
         let range = TextRange::at(self.offset, len);
         let text = &self.text[range];
         let unterminated = match kind {
-            COMMENT => !(text.len() >= 4 && text.ends_with("*/")),
+            // A `#` comment ends at the end of the line.
+            COMMENT => text.starts_with("/*") && !(text.len() >= 4 && text.ends_with("*/")),
             STRING => !(text.len() >= 2 && text.ends_with('"')),
+            ERROR => {
+                self.invalid_chars.push(range);
+                false
+            }
             _ => false,
         };
         if unterminated {
