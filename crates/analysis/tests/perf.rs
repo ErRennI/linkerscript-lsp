@@ -70,6 +70,7 @@ fn large_script_alone_has_no_errors() {
 #[test]
 fn edit_latency_budget() {
     if cfg!(debug_assertions) {
+        eprintln!("edit_latency_budget: skipped in a debug build; run `cargo test --release`");
         return;
     }
     const RUNS: usize = 51;
