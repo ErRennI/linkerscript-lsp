@@ -87,9 +87,10 @@ pub enum SyntaxKind {
     PAREN_EXPR,
     /// `FUNC(args)`: an `IDENT` and an `ARG_LIST`.
     CALL_EXPR,
-    /// A symbol or section name used as a value or assignment target.
+    /// A symbol or section name, which may be quoted, used as a value or
+    /// assignment target.
     NAME_REF,
-    /// A `NUMBER` or `STRING`.
+    /// A `NUMBER`, or the quoted message of `ASSERT`.
     LITERAL,
     /// The location counter `.`.
     DOT_EXPR,

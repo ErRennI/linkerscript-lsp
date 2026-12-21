@@ -8,9 +8,22 @@ pub(crate) fn expr(p: &mut Parser) {
     expr_bp(p, 0);
 }
 
-/// The target of an assignment: a symbol, or `.` as a `DOT_EXPR`.
+/// The target of an assignment: a symbol, which may be quoted, or `.` as
+/// a `DOT_EXPR`.
 pub(crate) fn target(p: &mut Parser) {
     name_ref(p);
+}
+
+/// The message of `ASSERT(exp, message)`: a quoted one is a `LITERAL`,
+/// as it names no symbol.
+pub(crate) fn assert_message(p: &mut Parser) {
+    if p.at(STRING) {
+        let m = p.start();
+        p.bump(STRING);
+        m.complete(p, LITERAL);
+    } else {
+        expr(p);
+    }
 }
 
 /// Binding power of a binary operator; higher binds tighter. All of them
@@ -157,11 +170,13 @@ fn operand(p: &mut Parser) -> Option<CompletedMarker> {
 
 fn atom(p: &mut Parser) -> Option<CompletedMarker> {
     match p.current() {
-        NUMBER | STRING => {
+        NUMBER => {
             let m = p.start();
             p.bump_any();
             Some(m.complete(p, LITERAL))
         }
+        // GNU ld reads a quoted string in an expression as a name.
+        STRING => Some(name_ref(p)),
         L_PAREN => {
             let m = p.start();
             p.bump(L_PAREN);
@@ -187,7 +202,8 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
     }
 }
 
-/// `.` as a `DOT_EXPR`, any other name as a `NAME_REF`.
+/// `.` as a `DOT_EXPR`, any other name (an identifier or a quoted
+/// string) as a `NAME_REF`.
 fn name_ref(p: &mut Parser) -> CompletedMarker {
     let kind = if p.current_text() == "." {
         DOT_EXPR
@@ -195,23 +211,30 @@ fn name_ref(p: &mut Parser) -> CompletedMarker {
         NAME_REF
     };
     let m = p.start();
-    p.bump(IDENT);
+    p.bump_any();
     m.complete(p, kind)
 }
 
 /// `FUNC(arg, ...)`. Name arguments such as `.text` or `MAXPAGESIZE` come
-/// out as `NAME_REF`s.
+/// out as `NAME_REF`s, the message of `ASSERT` as a `LITERAL`.
 fn call_expr(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
+    let assert = p.current_text() == "ASSERT";
     p.bump(IDENT);
     let args = p.start();
     p.bump(L_PAREN);
     if !p.at(R_PAREN) {
+        let mut index = 0;
         loop {
-            expr(p);
+            if assert && index == 1 {
+                assert_message(p);
+            } else {
+                expr(p);
+            }
             if !p.eat(COMMA) {
                 break;
             }
+            index += 1;
         }
     }
     p.expect(R_PAREN);

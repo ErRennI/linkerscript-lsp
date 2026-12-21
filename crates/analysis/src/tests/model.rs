@@ -230,6 +230,36 @@ fn phdr_none_is_not_a_ref() {
 }
 
 #[test]
+fn quoted_symbols_are_defs_and_refs() {
+    // GNU ld reads a quoted name as a symbol, as a target and in an
+    // expression; the message of `ASSERT` is no name.
+    let (an, file, _) = fixture(
+        "\"with a space\" = 1;\n\
+         PROVIDE(\"p\" = \"with a space\" + 1);\n\
+         SECTIONS { .t : { \"b\" += DEFINED(\"p\") ? \"p\" : 0; } }\n\
+         ASSERT(\"b\", \"message\");\n",
+    );
+    assert_eq!(
+        defs(&an, file),
+        named(&[
+            (Symbol, "with a space"),
+            (Symbol, "p"),
+            (Section, ".t"),
+            (Symbol, "b"),
+        ])
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Symbol, "with a space"),
+            (Symbol, "p"),
+            (Symbol, "p"),
+            (Symbol, "b"),
+        ])
+    );
+}
+
+#[test]
 fn compound_assignment_target_is_a_def_not_a_ref() {
     let (an, file, _) = fixture("x = 1; x += y;");
     assert_eq!(defs(&an, file), named(&[(Symbol, "x"), (Symbol, "x")]));

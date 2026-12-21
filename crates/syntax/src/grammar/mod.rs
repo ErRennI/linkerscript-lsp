@@ -155,11 +155,17 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     }
 }
 
+/// Whether an assignment starts here: its target, a name or a quoted
+/// string, and the operator.
+pub(crate) fn at_assignment(p: &Parser) -> bool {
+    p.at_any(&[IDENT, STRING]) && ASSIGN_OPS.contains(&p.nth(1))
+}
+
 fn top_level_item(p: &mut Parser) {
     match p.current() {
         SEMICOLON => p.bump(SEMICOLON),
         R_CURLY => p.err_and_bump("unmatched `}`"),
-        IDENT if ASSIGN_OPS.contains(&p.nth(1)) => assignment_stmt(p),
+        _ if at_assignment(p) => assignment_stmt(p),
         _ => match top_level_cmd(p) {
             Some(Cmd::Block(kind)) => block_command(p, kind),
             Some(Cmd::Paren) => paren_command(p, COMMAND),
@@ -270,7 +276,7 @@ fn assert_cmd(p: &mut Parser) {
         p.bump(L_PAREN);
         expr::expr(p);
         if p.expect(COMMA) {
-            expr::expr(p);
+            expr::assert_message(p);
         }
         p.expect(R_PAREN);
         args.complete(p, ARG_LIST);
@@ -306,7 +312,7 @@ fn assignment_stmt(p: &mut Parser) {
 
 /// `sym op expr`; with `only_eq` (inside `PROVIDE`), the operator must be `=`.
 fn assignment(p: &mut Parser, only_eq: bool) {
-    let has_target = p.at(IDENT);
+    let has_target = p.at_any(&[IDENT, STRING]);
     if has_target {
         expr::target(p);
     }

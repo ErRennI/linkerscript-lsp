@@ -85,6 +85,16 @@ fn comments_and_invalid_characters_are_skipped() {
 }
 
 #[test]
+fn quoted_symbols() {
+    // GNU ld 2.42 gives `b` the value 2 (checked with nm).
+    assert_eq!(ev("\"a\" = 1;", "a + \"a\""), Some(2));
+    assert_eq!(
+        ev("\"with a space\" = 0x10;", "\"with a space\" + 1"),
+        Some(0x11)
+    );
+}
+
+#[test]
 fn origin_plus_length() {
     assert_eq!(ev(RAM, "ORIGIN(RAM) + LENGTH(RAM)"), Some(0x2002_0000));
 }

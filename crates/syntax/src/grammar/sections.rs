@@ -2,8 +2,8 @@
 //! descriptions, `OVERLAY`, and the statements allowed among them.
 
 use super::{
-    assert_cmd, assignment_stmt, at_command_start, expr, include_cmd, paren_command, top_level_cmd,
-    Cmd, ASSIGN_OPS,
+    assert_cmd, assignment_stmt, at_assignment, at_command_start, expr, include_cmd, paren_command,
+    top_level_cmd, Cmd, ASSIGN_OPS,
 };
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
@@ -126,7 +126,7 @@ pub(super) fn item(p: &mut Parser) -> bool {
 /// `INCLUDE`, parsed as at the top level. They may appear both directly in
 /// `SECTIONS` and in section bodies. Returns `false` if none starts here.
 fn statement(p: &mut Parser) -> bool {
-    if p.at(IDENT) && ASSIGN_OPS.contains(&p.nth(1)) {
+    if at_assignment(p) {
         assignment_stmt(p);
         return true;
     }

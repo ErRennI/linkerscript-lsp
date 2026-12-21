@@ -72,6 +72,13 @@ fn hover_symbol_value() {
 }
 
 #[test]
+fn hover_quoted_symbol() {
+    let md = md("\"a b\" = 0x10;\nx = $0\"a b\" + 1;");
+    assert!(md.contains("\"a b\" = 0x10;"), "{md}");
+    assert!(md.contains("= 0x10"), "{md}");
+}
+
+#[test]
 fn hover_symbol_definition_site() {
     let md = md(&format!("{MEM}_est$0ack = ORIGIN(RAM) + LENGTH(RAM);"));
     assert!(md.contains("= 0x20020000"), "{md}");

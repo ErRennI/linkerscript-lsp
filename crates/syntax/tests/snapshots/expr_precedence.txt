@@ -190,7 +190,7 @@ SCRIPT@0..193
       IDENT@160..173 "SEGMENT_START"
       ARG_LIST@173..191
         L_PAREN@173..174 "("
-        LITERAL@174..180
+        NAME_REF@174..180
           STRING@174..180 "\"text\""
         COMMA@180..181 ","
         WHITESPACE@181..182 " "

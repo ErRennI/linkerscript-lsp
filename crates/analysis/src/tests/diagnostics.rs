@@ -1115,3 +1115,25 @@ fn fill_expression_ends_before_discard() {
         assert_eq!(diags(text), [], "{text}");
     }
 }
+
+#[test]
+fn quoted_assignment_targets_are_fine() {
+    // From the GNU ld manual; ld 2.42 links this script.
+    let text = "\"SECTION\" = 9;\n\
+                \"with a space\" = \"also with a space\" + 10;\n\
+                \"also with a space\" = 1;\n\
+                PROVIDE(\"qux\" = 1);\n\
+                HIDDEN(\"h\" = 2);\n\
+                q = qux + \"SECTION\";\n\
+                SECTIONS {\n\
+                    \"foo\" = 1;\n\
+                    .text : { \"bar\" = .; *(.text) \"baz\" = 2; \"baz\" += 2; \
+                              PROVIDE_HIDDEN(\"p h\" = 1); }\n\
+                }\n\
+                ASSERT(q, \"q must be set\");\n";
+    assert_eq!(diags(text), []);
+    // A quoted use of an undefined symbol is one, as a bare use is.
+    let (d, covered) = only("x = \"not defined\";", "undefined-symbol");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "\"not defined\"");
+}

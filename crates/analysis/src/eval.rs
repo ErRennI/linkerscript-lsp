@@ -312,12 +312,11 @@ fn single<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(first)
 }
 
-/// The region named by an argument of `ORIGIN`/`LENGTH`: a name or a
-/// quoted string.
+/// The region named by an argument of `ORIGIN`/`LENGTH`, which may be
+/// quoted.
 fn region_name(arg: &Expr) -> Option<String> {
     match arg {
         Expr::NameRef(n) => Some(n.text()),
-        Expr::Literal(l) => l.string_value(),
         _ => None,
     }
 }

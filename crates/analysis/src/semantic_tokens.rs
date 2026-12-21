@@ -70,7 +70,7 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
                 _ => {}
             },
             NodeOrToken::Token(token) => {
-                if let Some(ty) = token_type(&token, &names) {
+                if let Some(ty) = token_type(&token) {
                     push_lines(&mut tokens, token.text_range(), token.text(), ty);
                 }
             }
@@ -106,16 +106,14 @@ fn name_type(node: &SyntaxNode, names: &HashMap<TextRange, DefKind>) -> Option<T
 }
 
 /// The type of a token outside names and patterns.
-fn token_type(token: &SyntaxToken, names: &HashMap<TextRange, DefKind>) -> Option<TokenType> {
+fn token_type(token: &SyntaxToken) -> Option<TokenType> {
     let parent = token.parent().map(|p| p.kind());
     let ty = match token.kind() {
         COMMENT => TokenType::Comment,
         NUMBER => TokenType::Number,
-        // A quoted name in an expression, as in `ORIGIN("CC RAM")`.
-        STRING => names
-            .get(&token.text_range())
-            .and_then(|&kind| def_type(kind))
-            .unwrap_or(TokenType::String),
+        // Quoted names are `NAME`s and `NAME_REF`s; this is other text,
+        // such as the message of `ASSERT`.
+        STRING => TokenType::String,
         IDENT => match parent {
             Some(CALL_EXPR) => TokenType::Function,
             Some(DOT_EXPR) => TokenType::Symbol,

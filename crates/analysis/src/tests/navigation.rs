@@ -212,6 +212,19 @@ fn rename_keeps_quotes_of_quoted_occurrences() {
 }
 
 #[test]
+fn rename_quoted_symbols() {
+    let (an, file, at) = fixture("\"a b\" = 1;\nx = $0\"a b\" + 1;\nPROVIDE(\"a b\" = 2);\n");
+    let edits = rename(&an, file, at, "c d").unwrap();
+    assert_eq!(
+        apply(&an, &edits, file),
+        "\"c d\" = 1;\nx = \"c d\" + 1;\nPROVIDE(\"c d\" = 2);\n"
+    );
+    let (an, file, at) = fixture("$0y = 1;\nx = \"y\" + y;\n");
+    let edits = rename(&an, file, at, "z").unwrap();
+    assert_eq!(apply(&an, &edits, file), "z = 1;\nx = \"z\" + z;\n");
+}
+
+#[test]
 fn rename_mixed_quoted_and_bare_keeps_both_forms() {
     let (an, file, at) =
         fixture("MEMORY { $0RAM : ORIGIN = 0, LENGTH = 1 }\nx = ORIGIN(\"RAM\");\n");

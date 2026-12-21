@@ -388,6 +388,38 @@ fn keyword_named_symbol_assignment() {
 }
 
 #[test]
+fn quoted_assignment_targets() {
+    // From the GNU ld manual; ld 2.42 links all of these.
+    for s in [
+        "\"SECTION\" = 9;",
+        "\"with a space\" = \"also with a space\" + 10;",
+        "PROVIDE(\"foo\" = 1); HIDDEN(\"h\" = 2); PROVIDE_HIDDEN(\"p h\" = 3);",
+        "SECTIONS { \"foo\" = 1; .text : { \"bar\" = .; *(.text) \"baz\" += 2; } }",
+    ] {
+        assert_no_errors(s);
+    }
+    // The target is a quoted name, and so are quoted names in expressions.
+    assert_eq!(
+        node_texts("\"a b\" = \"c\" + 1;", SyntaxKind::NAME_REF),
+        ["\"a b\"", "\"c\""]
+    );
+    assert_eq!(
+        node_texts("SECTIONS { .t : { \"x\" = 1; } }", SyntaxKind::ASSIGNMENT),
+        ["\"x\" = 1;"]
+    );
+}
+
+#[test]
+fn assert_messages_are_literals() {
+    // The message of `ASSERT` is text, not a symbol name.
+    for s in ["ASSERT(x, \"msg\");", ". = ASSERT(x, \"msg\");"] {
+        assert_no_errors(s);
+        assert_eq!(node_texts(s, SyntaxKind::LITERAL), ["\"msg\""], "{s}");
+        assert_eq!(node_texts(s, SyntaxKind::NAME_REF), ["x"], "{s}");
+    }
+}
+
+#[test]
 fn assignment_target_is_name_ref_or_dot() {
     let tree = debug_tree("a = 1; . = 2;");
     assert!(tree.contains("NAME_REF"));
