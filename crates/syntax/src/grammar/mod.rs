@@ -6,6 +6,7 @@ mod phdrs;
 mod sections;
 mod version;
 
+use crate::lexer::LexMode;
 use crate::parser::Parser;
 use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
@@ -71,6 +72,13 @@ const ASSIGN_OPS: &[SyntaxKind] = &[
 /// them, e.g. `-lc`, `/usr/lib/crt1.o`, `i386:x86-64`, `=/usr/lib`.
 const NAME_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, MINUS, PLUS, SLASH, COLON, L_BRACK, R_BRACK, TILDE, EQ,
+];
+
+/// Like [`NAME_TOKENS`], for the files of `INPUT` and `GROUP`, which
+/// [`LexMode::FileList`] lexes: there a comma written right after a name is
+/// part of it, as in `a.o,`.
+const FILE_NAME_TOKENS: &[SyntaxKind] = &[
+    IDENT, NUMBER, MINUS, PLUS, SLASH, COLON, L_BRACK, R_BRACK, TILDE, EQ, COMMA,
 ];
 
 /// Tokens that GNU ld reads on into a name where it reads names with the
@@ -235,26 +243,53 @@ fn bare_command(p: &mut Parser) {
 /// `KEYWORD(args)` as a node of `kind`.
 fn paren_command(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
+    let files = matches!(p.current_text(), "INPUT" | "GROUP");
     p.bump(IDENT);
-    if p.at(L_PAREN) {
-        arg_list(p);
-    } else {
+    if !p.at(L_PAREN) {
         p.error("expected `(`");
+    } else if files {
+        file_list(p);
+    } else {
+        arg_list(p, NAME_TOKENS);
     }
     m.complete(p, kind);
 }
 
-/// `( names )` where commas between names are optional (as in `INPUT` and
-/// `GROUP`) and `AS_NEEDED(...)` nests as a `COMMAND`.
-fn arg_list(p: &mut Parser) {
+/// The `( files )` of `INPUT` and `GROUP`, which GNU ld lexes in its
+/// INPUTLIST state ([`LexMode::FileList`]) up to the `)` that closes it.
+fn file_list(p: &mut Parser) {
     let m = p.start();
     p.bump(L_PAREN);
+    let list = p.relex_until_close(LexMode::FileList);
+    args(p, FILE_NAME_TOKENS);
+    p.expect(R_PAREN);
+    list.end(p);
+    m.complete(p, ARG_LIST);
+}
+
+/// `( names )` as an `ARG_LIST`, where a name is made of the tokens of
+/// `names` written without spaces between them.
+fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
+    let m = p.start();
+    p.bump(L_PAREN);
+    args(p, names);
+    p.expect(R_PAREN);
+    m.complete(p, ARG_LIST);
+}
+
+/// The names in parentheses, up to `)`, where commas between them are
+/// optional (as in `INPUT` and `GROUP`) and `AS_NEEDED(...)` nests as a
+/// `COMMAND`.
+fn args(p: &mut Parser, names: &[SyntaxKind]) {
     loop {
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN && p.enter() {
-            paren_command(p, COMMAND);
+            let m = p.start();
+            p.bump(IDENT);
+            arg_list(p, names);
+            m.complete(p, COMMAND);
             p.leave();
         } else if at_name_start(p) {
-            name(p);
+            name(p, names);
         } else if p.at(COMMA) {
             p.bump(COMMA);
         } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
@@ -263,21 +298,19 @@ fn arg_list(p: &mut Parser) {
             p.err_and_bump("expected a name");
         }
     }
-    p.expect(R_PAREN);
-    m.complete(p, ARG_LIST);
 }
 
 fn at_name_start(p: &Parser) -> bool {
     (p.at(STRING) || p.at_any(NAME_TOKENS)) && !at_command_start(p)
 }
 
-/// `NAME`: a quoted string, or name tokens written without spaces between
-/// them. Callers check [`at_name_start`] first.
-fn name(p: &mut Parser) {
+/// `NAME`: a quoted string, or tokens of `names` written without spaces
+/// between them. Callers check [`at_name_start`] first.
+fn name(p: &mut Parser, names: &[SyntaxKind]) {
     let m = p.start();
     if !p.eat(STRING) {
         p.bump_any();
-        while p.at_any(NAME_TOKENS) && p.at_joined() {
+        while p.at_any(names) && p.at_joined() {
             p.bump_any();
         }
     }
@@ -289,7 +322,7 @@ fn include_cmd(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
     if at_name_start(p) {
-        name(p);
+        name(p, NAME_TOKENS);
     } else {
         p.error("expected a file name");
     }
@@ -303,7 +336,7 @@ fn insert_cmd(p: &mut Parser) {
     if p.at_kw("AFTER") || p.at_kw("BEFORE") {
         p.bump(IDENT);
         if at_name_start(p) {
-            name(p);
+            name(p, NAME_TOKENS);
         } else {
             p.error("expected an output section name");
         }

@@ -5,6 +5,7 @@ use super::{
     assert_cmd, assignment_stmt, at_assignment, at_command_start, expr, include_cmd, paren_command,
     script_name, top_level_cmd, Cmd, ASSIGN_OPS,
 };
+use crate::lexer::LexMode;
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -27,9 +28,12 @@ const SORT_KWS: &[&str] = &[
 
 /// Tokens that continue a file or section name pattern when written without
 /// spaces, e.g. `foo-bar.o`, `*crt?.o`, `.text.[!a-z]*`, `libc.a:printf.o`,
-/// `o1/*.o`, `libstdc++.a`.
+/// `o1/*.o`, `libstdc++.a`, `.text,`. Patterns are lexed in
+/// [`LexMode::Wild`], whose names are made of these tokens only, so a
+/// pattern is one name of GNU ld's WILD state.
 const PATTERN_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, STAR, QUESTION, MINUS, PLUS, SLASH, L_BRACK, R_BRACK, BANG, CARET, COLON, TILDE,
+    COMMA, EQ,
 ];
 
 /// Tokens that start a pattern. A `:` starts one only when a member name
@@ -416,22 +420,35 @@ fn body_item(p: &mut Parser) -> bool {
     if at_command_start(p) || at_output_section_start(p) {
         return false;
     }
-    if at_pattern_start(p) {
-        input_section(p);
-    } else {
+    if !at_pattern_start(p) {
         p.err_recover(
             "expected an input section description or statement",
             PATTERN_START,
         );
+        return true;
+    }
+    // GNU ld reads input section descriptions in its WILD state.
+    p.relex(LexMode::Wild);
+    if at_pattern_start(p) {
+        input_section(p);
+        p.relex(LexMode::Script);
+    } else {
+        // Lexed anew, the text no longer starts a pattern (as when what
+        // looked like a pattern opens a comment). It is skipped as it was
+        // lexed before, which consumes it.
+        p.relex(LexMode::Script);
+        p.err_and_bump("expected an input section description or statement");
     }
     true
 }
 
-/// `KEEP(input section descriptions)`.
+/// `KEEP(input section descriptions)`, lexed in GNU ld's WILD state up to
+/// its `)`.
 fn keep(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
     p.bump(L_PAREN);
+    let list = p.relex_until_close(LexMode::Wild);
     loop {
         if at_list_end(p) {
             break;
@@ -443,6 +460,7 @@ fn keep(p: &mut Parser) {
         }
     }
     p.expect(R_PAREN);
+    list.end(p);
     m.complete(p, KEEP);
 }
 

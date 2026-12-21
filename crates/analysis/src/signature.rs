@@ -64,10 +64,18 @@ pub fn signature_help(an: &Analysis, file: FileId, offset: TextSize) -> Option<S
         .lines()
         .filter_map(|line| Form::parse(line, keyword.text()))
         .collect();
+    // In `INPUT` and `GROUP`, GNU ld reads a comma written right after a
+    // file name as part of the name, but it still ends an argument as
+    // written.
+    let separates = |comma: &SyntaxToken| {
+        comma.parent().is_some_and(|parent| {
+            parent == args || (parent.kind() == NAME && parent.parent().as_ref() == Some(&args))
+        })
+    };
     let commas = args
-        .children_with_tokens()
+        .descendants_with_tokens()
         .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == COMMA && t.text_range().end() <= offset)
+        .filter(|t| t.kind() == COMMA && t.text_range().end() <= offset && separates(t))
         .count();
     let form = forms
         .iter()

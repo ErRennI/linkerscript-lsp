@@ -10,8 +10,10 @@
 //! An optional first line `/* expect: <code> */` means we report at least
 //! one diagnostic with that code, of any severity. Each probe is linked
 //! with `ld -T probe.ld t.o`, where `t.o` is a small object assembled with
-//! `as`. The comparison with ld is skipped when GNU ld or `as` is not on
-//! the `PATH`.
+//! `as`. ld runs in the directory of the probes, so that a probe can name
+//! files next to it, such as those in `tests/ld_probes/inputs`, in
+//! `INPUT` and `GROUP` lists. The comparison with ld is skipped when GNU
+//! ld or `as` is not on the `PATH`.
 
 use std::fs;
 use std::io::Write;
@@ -150,6 +152,7 @@ fn ld_agrees_with_recorded_outcomes() {
     for probe in probes() {
         let kind = Kind::of(&probe);
         let status = Command::new("ld")
+            .current_dir(probe.parent().unwrap())
             .arg("-T")
             .arg(&probe)
             .arg(&object)

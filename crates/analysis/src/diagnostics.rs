@@ -50,7 +50,11 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     }
     let text = an.file_text(file);
     for &range in parse.invalid_chars() {
-        out.push(invalid_chars(&text[range], range));
+        out.push(invalid_chars(
+            &text[range],
+            range,
+            in_file_list(&root, range),
+        ));
     }
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
@@ -83,9 +87,15 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
 
 /// The warning for `chars`, characters at `range` that start no token.
 /// GNU ld (2.42) skips them, warning "ignoring invalid character" for each
-/// byte, and goes on reading the script.
-fn invalid_chars(chars: &str, range: TextRange) -> Diagnostic {
-    let message = if chars == "\u{feff}" {
+/// byte, and goes on reading the script; in the file list of `INPUT` or
+/// `GROUP` (`in_file_list`), it skips them with no warning, but prints
+/// them.
+fn invalid_chars(chars: &str, range: TextRange, in_file_list: bool) -> Diagnostic {
+    let message = if in_file_list && chars.starts_with('#') {
+        "`#` starts no comment in a file list; ld skips it, printing it, and reads the \
+         names after it as files"
+            .to_string()
+    } else if chars == "\u{feff}" {
         "byte order mark; ld ignores it with a warning (\"ignoring invalid character\" \
          for each of its bytes)"
             .to_string()
@@ -101,7 +111,11 @@ fn invalid_chars(chars: &str, range: TextRange) -> Diagnostic {
                 }
             })
             .collect();
-        format!("`{chars}` is not valid here; ld ignores it with a warning")
+        if in_file_list {
+            format!("`{chars}` is not valid in a file list; ld skips it, printing it")
+        } else {
+            format!("`{chars}` is not valid here; ld ignores it with a warning")
+        }
     };
     Diagnostic {
         range,
@@ -109,6 +123,19 @@ fn invalid_chars(chars: &str, range: TextRange) -> Diagnostic {
         code: "invalid-character",
         message,
     }
+}
+
+/// Whether `range` is in the files of an `INPUT` or `GROUP` list (which GNU
+/// ld reads in its INPUTLIST state), `AS_NEEDED(...)` in them included.
+fn in_file_list(root: &SyntaxNode, range: TextRange) -> bool {
+    node_covering(root, range).is_some_and(|node| {
+        node.ancestors().any(|n| {
+            n.kind() == SyntaxKind::ARG_LIST
+                && n.parent()
+                    .and_then(|command| command.first_token())
+                    .is_some_and(|kw| matches!(kw.text(), "INPUT" | "GROUP"))
+        })
+    })
 }
 
 /// Sorts `diags` by start and drops repeats of a code on a range.

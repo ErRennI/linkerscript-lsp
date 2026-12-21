@@ -1,10 +1,18 @@
-//! Fine-grained lexer. Every input byte belongs to a token. The only
-//! context it uses is the tokens just before, to tell `o1/*.o` from a
-//! comment.
+//! Fine-grained lexer. Every input byte belongs to a token.
 //!
-//! As in GNU ld, `#` starts a comment that runs to the end of the line,
-//! and characters that start no token (such as `@` or a byte order mark)
-//! are skipped like whitespace: they form `ERROR` tokens, which are trivia.
+//! GNU ld reads names differently depending on where they are: its lexer
+//! has states (SCRIPT, EXPRESSION, WILD for the patterns of input section
+//! descriptions, INPUTLIST for the files of `INPUT` and `GROUP`) that its
+//! parser switches. The parser here does the same with [`LexMode`]. In
+//! every mode, a name is made of the same small tokens (words, numbers and
+//! punctuation), which the parser joins into one name when they are written
+//! without spaces between them; the mode decides where a name ends, what
+//! opens a comment and which characters are invalid.
+//!
+//! As in GNU ld, `#` starts a comment that runs to the end of the line
+//! (except in [`LexMode::FileList`]), and characters that start no token
+//! (such as `@` or a byte order mark) are skipped like whitespace: they
+//! form `ERROR` tokens, which are trivia.
 
 use crate::SyntaxKind::{self, *};
 use rowan::TextSize;
@@ -13,6 +21,23 @@ use rowan::TextSize;
 pub struct Token {
     pub kind: SyntaxKind,
     pub len: TextSize,
+}
+
+/// The state of GNU ld's lexer that applies to some text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LexMode {
+    /// Commands and the names in their arguments (ld's SCRIPT state).
+    Script,
+    /// Expressions (ld's EXPRESSION state). For now the same as
+    /// [`LexMode::Script`], and not selected by the grammar yet.
+    #[allow(dead_code)]
+    Expression,
+    /// The file and section name patterns of input section descriptions,
+    /// in output section bodies and `KEEP(...)` (ld's WILD state).
+    Wild,
+    /// The files of `INPUT(...)` and `GROUP(...)`, and of `AS_NEEDED(...)`
+    /// in them (ld's INPUTLIST state).
+    FileList,
 }
 
 /// The byte order mark, which some editors write at the start of a file.
@@ -34,6 +59,25 @@ fn is_ident_start(c: char) -> bool {
 
 fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\')
+}
+
+/// The characters of a pattern in ld's WILD state.
+fn is_wild_char(c: char) -> bool {
+    is_ident_continue(c)
+        || matches!(
+            c,
+            '/' | '~' | '-' | '+' | ':' | '[' | ']' | ',' | '=' | '?' | '*' | '^' | '!'
+        )
+}
+
+/// The characters that start a file name in ld's INPUTLIST state.
+fn is_file_name_start(c: char) -> bool {
+    is_ident_start(c) || matches!(c, '/' | '~')
+}
+
+/// The characters that go on with a file name in ld's INPUTLIST state.
+fn is_file_name_char(c: char) -> bool {
+    is_ident_continue(c) || matches!(c, '/' | '~' | '-' | '+' | ':' | '[' | ']' | ',' | '=')
 }
 
 /// Operators, longest first so that e.g. `<<=` wins over `<<` and `<`.
@@ -80,102 +124,312 @@ pub(crate) const OPERATORS: &[(&str, SyntaxKind)] = &[
     (">", GT),
 ];
 
+/// The tokens of ld's WILD state other than names, longest first. Where
+/// one is as long as the name that starts at the same place, as `=` alone
+/// or `+=` followed by a space, it wins, as the earlier rule does in ld.
+const WILD_OPERATORS: &[(&str, SyntaxKind)] = &[
+    ("<<=", SHL_EQ),
+    (">>=", SHR_EQ),
+    ("+=", PLUS_EQ),
+    ("-=", MINUS_EQ),
+    ("*=", STAR_EQ),
+    ("/=", SLASH_EQ),
+    ("&=", AMP_EQ),
+    ("|=", PIPE_EQ),
+    ("^=", CARET_EQ),
+    ("=", EQ),
+    ("{", L_CURLY),
+    ("}", R_CURLY),
+    ("(", L_PAREN),
+    (")", R_PAREN),
+    (";", SEMICOLON),
+    ("[", L_BRACK),
+    ("]", R_BRACK),
+    ("&", AMP),
+];
+
 /// What the lexer knows of the tokens before the next one.
 #[derive(Clone, Copy, Default)]
-struct Before {
+pub(crate) struct Before {
     /// The kind of the last token.
     last: Option<SyntaxKind>,
-    /// Whether `/*` would continue a name after a number here: the number
-    /// comes right after a `/`, in a run of tokens written without spaces
-    /// that is a path, as in `build/2` or `*/1`.
-    path_number: bool,
-    /// Whether the tokens since the last one that cannot be part of a path
-    /// make a path so far: a name, or a wildcard right before a `/`, then
-    /// only names, numbers and `/`. An operator such as `*`, `-` or `+`
-    /// ends the run, as it ends a name for ld in an expression, so the `/*`
-    /// in `2*3/4/*c*/` still opens a comment.
-    run_is_path: bool,
+    /// Whether the last token is part of a name that the next character
+    /// goes on with if it is a character of names, as ld reads names in
+    /// [`LexMode::Wild`] and [`LexMode::FileList`].
+    in_name: bool,
 }
 
 impl Before {
-    fn push(&mut self, kind: SyntaxKind) {
-        self.path_number = kind == NUMBER && self.last == Some(SLASH) && self.run_is_path;
-        self.run_is_path = match kind {
-            IDENT => true,
-            // `*/`, `?/` and `]/` only occur in paths.
-            SLASH if matches!(self.last, Some(STAR | QUESTION | R_BRACK)) => true,
-            NUMBER | SLASH => self.run_is_path,
-            _ => false,
-        };
-        self.last = Some(kind);
+    /// Right after a token of `kind` (with no trivia in between), to go on
+    /// lexing in `mode`. A word goes on into a name of [`LexMode::Wild`] or
+    /// [`LexMode::FileList`], as `CONSTRUCTORS/*c*/` is one name for ld in
+    /// a section body; punctuation lexed in another mode may be no part of
+    /// a name, as the `,` that ends an assignment.
+    pub(crate) fn after(kind: SyntaxKind, mode: LexMode) -> Before {
+        let in_name =
+            matches!(mode, LexMode::Wild | LexMode::FileList) && matches!(kind, IDENT | NUMBER);
+        Before {
+            last: Some(kind),
+            in_name,
+        }
     }
 }
 
 /// Whether `/*` written after `before` continues a file name pattern such
-/// as `o1/*.o` or `build/2/*.o` instead of opening a comment, given the
-/// text `after` it. GNU ld reads such a pattern as one name. A comment
-/// still opens after whitespace, a number (other than one in a path after
-/// a `/`) or punctuation other than `*`, `?` and `]`, and whenever a space
-/// or `*` follows `/*`.
+/// as `o1/*.o` instead of opening a comment, given the text `after` it, in
+/// [`LexMode::Script`] and [`LexMode::Expression`]. GNU ld reads such a
+/// pattern as one name. A comment still opens after whitespace, a number
+/// or punctuation other than `*`, `?` and `]`, and whenever a space or `*`
+/// follows `/*`.
 fn continues_glob(before: Before, after: &str) -> bool {
-    (matches!(before.last, Some(IDENT | STAR | QUESTION | R_BRACK)) || before.path_number)
+    matches!(before.last, Some(IDENT | STAR | QUESTION | R_BRACK))
         && after.starts_with(|c: char| !c.is_whitespace() && c != '*')
 }
 
 /// Lexes one token at the start of `rest` (which must be non-empty), right
-/// after the tokens `before`, returning its kind and byte length.
-fn next_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
-    let prev = before.last;
+/// after the tokens `before`, in `mode`. Returns its kind and byte length,
+/// and updates `before` to include it.
+pub(crate) fn next_token(rest: &str, before: &mut Before, mode: LexMode) -> (SyntaxKind, usize) {
+    let (kind, len, in_name) = match mode {
+        LexMode::Script | LexMode::Expression => {
+            let (kind, len) = script_token(rest, *before);
+            (kind, len, false)
+        }
+        LexMode::Wild => wild_token(rest, *before),
+        LexMode::FileList => file_list_token(rest, *before),
+    };
+    *before = Before {
+        last: Some(kind),
+        in_name,
+    };
+    (kind, len)
+}
+
+/// A token of [`LexMode::Script`] and [`LexMode::Expression`].
+fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     let c = rest.chars().next().expect("non-empty input");
-    if is_whitespace(c) {
-        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
-        return (WHITESPACE, len);
+    if let Some(token) = trivia_or_string(rest, before) {
+        return token;
     }
     if let Some(body) = rest.strip_prefix("/*") {
         if !continues_glob(before, body) {
-            let len = body.find("*/").map_or(rest.len(), |i| 2 + i + 2);
-            return (COMMENT, len);
+            return comment(rest);
         }
+    }
+    if c.is_ascii_digit() || is_ident_start(c) {
+        return word(rest);
+    }
+    if let Some((op, kind)) = operator(rest) {
+        return (*kind, op.len());
+    }
+    invalid(rest, starts_token)
+}
+
+/// Whitespace, a `#` comment, a leading byte order mark or a string at the
+/// start of `rest`, which GNU ld reads alike in every state but
+/// INPUTLIST, where `#` is no comment.
+fn trivia_or_string(rest: &str, before: Before) -> Option<(SyntaxKind, usize)> {
+    let c = rest.chars().next().expect("non-empty input");
+    if is_whitespace(c) {
+        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
+        return Some((WHITESPACE, len));
     }
     if c == '#' {
         // Up to the `\n` that ends the line, as in ld; that and a `\r`
         // before it stay out of the comment.
         let end = rest.find('\n').unwrap_or(rest.len());
         let len = end - usize::from(rest[..end].ends_with('\r'));
-        return (COMMENT, len);
+        return Some((COMMENT, len));
     }
-    if c == BOM && prev.is_none() {
-        return (ERROR, BOM.len_utf8());
+    if c == BOM && before.last.is_none() {
+        return Some((ERROR, BOM.len_utf8()));
     }
     if c == '"' {
-        let len = rest[1..].find('"').map_or(rest.len(), |i| 1 + i + 1);
-        return (STRING, len);
+        return Some(string(rest));
     }
+    None
+}
+
+/// The `/* ... */` comment at the start of `rest`, unterminated if no
+/// `*/` follows.
+fn comment(rest: &str) -> (SyntaxKind, usize) {
+    let len = rest[2..].find("*/").map_or(rest.len(), |i| 2 + i + 2);
+    (COMMENT, len)
+}
+
+/// The string at the start of `rest`, unterminated if no `"` closes it.
+fn string(rest: &str) -> (SyntaxKind, usize) {
+    let len = rest[1..].find('"').map_or(rest.len(), |i| 1 + i + 1);
+    (STRING, len)
+}
+
+/// The number or identifier at the start of `rest`, which starts with a
+/// digit or a character of [`is_ident_start`].
+fn word(rest: &str) -> (SyntaxKind, usize) {
+    let c = rest.chars().next().expect("non-empty input");
     if c.is_ascii_digit() {
         let len = rest
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(rest.len());
         return (NUMBER, len);
     }
-    if is_ident_start(c) {
-        let len = rest
-            .find(|c: char| !is_ident_continue(c))
-            .unwrap_or(rest.len());
-        return (IDENT, len);
+    let len = rest
+        .find(|c: char| !is_ident_continue(c))
+        .unwrap_or(rest.len());
+    (IDENT, len)
+}
+
+/// The next small token of a name in [`LexMode::Wild`] or
+/// [`LexMode::FileList`], which starts with a character of the name: a
+/// word, a number, or one punctuation character.
+fn name_piece(rest: &str) -> (SyntaxKind, usize, bool) {
+    let c = rest.chars().next().expect("non-empty input");
+    if c.is_ascii_digit() || is_ident_start(c) {
+        let (kind, len) = word(rest);
+        return (kind, len, true);
     }
-    if let Some((op, kind)) = operator(rest) {
-        return (*kind, op.len());
+    let kind = match c {
+        '*' => STAR,
+        '?' => QUESTION,
+        '-' => MINUS,
+        '+' => PLUS,
+        '/' => SLASH,
+        '[' => L_BRACK,
+        ']' => R_BRACK,
+        '!' => BANG,
+        '^' => CARET,
+        ':' => COLON,
+        '~' => TILDE,
+        ',' => COMMA,
+        '=' => EQ,
+        _ => unreachable!("not a character of names: {c:?}"),
+    };
+    (kind, 1, true)
+}
+
+/// A token of [`LexMode::Wild`], as GNU ld's WILD state reads it: a name
+/// is the longest run of [`is_wild_char`] characters, so that `2/*.o` and
+/// `.text,` are names, except that a name never starts with `/*`, which
+/// opens a comment.
+fn wild_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
+    let c = rest.chars().next().expect("non-empty input");
+    if before.in_name && is_wild_char(c) {
+        return name_piece(rest);
     }
-    // Consecutive characters that start no valid token form one ERROR token.
-    // GNU ld ignores them (with a warning), so they are trivia.
+    if let Some((kind, len)) = trivia_or_string(rest, before) {
+        return (kind, len, false);
+    }
+    if rest.starts_with("/*") {
+        let (kind, len) = comment(rest);
+        return (kind, len, false);
+    }
+    // All characters of names are ASCII, so this counts bytes.
+    let name = rest.find(|c: char| !is_wild_char(c)).unwrap_or(rest.len());
+    if let Some((op, kind)) = wild_operator(rest) {
+        if op.len() >= name {
+            return (*kind, op.len(), false);
+        }
+    }
+    if name > 0 {
+        return name_piece(rest);
+    }
+    let (kind, len) = invalid(rest, starts_wild_token);
+    (kind, len, false)
+}
+
+fn wild_operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
+    WILD_OPERATORS.iter().find(|(op, _)| rest.starts_with(op))
+}
+
+/// Whether a valid (non-ERROR) token of [`LexMode::Wild`] starts at the
+/// beginning of `rest`.
+fn starts_wild_token(rest: &str) -> bool {
+    let c = rest.chars().next().expect("non-empty input");
+    is_whitespace(c) || matches!(c, '"' | '#') || is_wild_char(c) || wild_operator(rest).is_some()
+}
+
+/// A token of [`LexMode::FileList`], as GNU ld's INPUTLIST state reads it.
+/// A name starts with a character of [`is_file_name_start`], with `=` and
+/// one of those (a path under the sysroot) or with `-l` (a library), and
+/// goes on through [`is_file_name_char`], so that a comma written right
+/// after it is part of it. Other characters, `#` among them, start no
+/// token: ld skips them (it prints them, with no warning).
+///
+/// Unlike ld, which skips them too, `;`, `{` and `}` are tokens here, so
+/// that the parser can tell where a list left unclosed ends.
+fn file_list_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
+    let c = rest.chars().next().expect("non-empty input");
+    if before.in_name && is_file_name_char(c) {
+        return name_piece(rest);
+    }
+    if is_whitespace(c) {
+        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
+        return (WHITESPACE, len, false);
+    }
+    if c == BOM && before.last.is_none() {
+        return (ERROR, BOM.len_utf8(), false);
+    }
+    if c == '"' {
+        let (kind, len) = string(rest);
+        return (kind, len, false);
+    }
+    if rest.starts_with("/*") {
+        let (kind, len) = comment(rest);
+        return (kind, len, false);
+    }
+    let kind = match c {
+        ',' => Some(COMMA),
+        '(' => Some(L_PAREN),
+        ')' => Some(R_PAREN),
+        ';' => Some(SEMICOLON),
+        '{' => Some(L_CURLY),
+        '}' => Some(R_CURLY),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        return (kind, 1, false);
+    }
+    if starts_file_name(rest) {
+        return name_piece(rest);
+    }
+    let (kind, len) = invalid(rest, starts_file_list_token);
+    (kind, len, false)
+}
+
+/// Whether a file name starts at the beginning of `rest`; see
+/// [`file_list_token`].
+fn starts_file_name(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(c) if is_file_name_start(c) => true,
+        Some('=') => chars.next().is_some_and(is_file_name_start),
+        Some('-') => chars.next() == Some('l') && chars.next().is_some_and(is_file_name_char),
+        _ => false,
+    }
+}
+
+/// Whether a valid (non-ERROR) token of [`LexMode::FileList`] starts at
+/// the beginning of `rest`.
+fn starts_file_list_token(rest: &str) -> bool {
+    let c = rest.chars().next().expect("non-empty input");
+    is_whitespace(c)
+        || matches!(c, '"' | ',' | '(' | ')' | ';' | '{' | '}')
+        || starts_file_name(rest)
+}
+
+/// The run of characters at the start of `rest` that start no valid
+/// token, as `starts` tells, as one ERROR token. GNU ld ignores them, so
+/// they are trivia.
+fn invalid(rest: &str, starts: fn(&str) -> bool) -> (SyntaxKind, usize) {
     let len = rest
         .char_indices()
-        .find(|&(i, _)| i > 0 && starts_token(&rest[i..]))
+        .find(|&(i, _)| i > 0 && starts(&rest[i..]))
         .map_or(rest.len(), |(i, _)| i);
     (ERROR, len)
 }
 
-/// Whether a valid (non-ERROR) token starts at the beginning of `rest`.
+/// Whether a valid (non-ERROR) token of [`LexMode::Script`] starts at the
+/// beginning of `rest`.
 fn starts_token(rest: &str) -> bool {
     let c = rest.chars().next().expect("non-empty input");
     is_whitespace(c)
@@ -196,14 +450,13 @@ fn operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
         .find(|(op, _)| op.as_bytes()[0] == first && rest.starts_with(op))
 }
 
-/// Splits `text` into tokens covering every byte. Never panics.
-pub fn lex(text: &str) -> Vec<Token> {
+/// Splits `text` into tokens covering every byte, in `mode`. Never panics.
+pub(crate) fn lex_in(text: &str, mode: LexMode) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut before = Before::default();
     let mut pos = 0;
     while pos < text.len() {
-        let (kind, len) = next_token(&text[pos..], before);
-        before.push(kind);
+        let (kind, len) = next_token(&text[pos..], &mut before, mode);
         tokens.push(Token {
             kind,
             len: TextSize::try_from(len).expect("token length fits in u32"),
@@ -211,6 +464,12 @@ pub fn lex(text: &str) -> Vec<Token> {
         pos += len;
     }
     tokens
+}
+
+/// Splits `text` into tokens covering every byte, as in commands and
+/// expressions ([`LexMode::Script`]). Never panics.
+pub fn lex(text: &str) -> Vec<Token> {
+    lex_in(text, LexMode::Script)
 }
 
 #[cfg(test)]
@@ -286,22 +545,11 @@ mod tests {
         assert_eq!(kinds("512K/*c*/"), [NUMBER, COMMENT]);
         assert_eq!(kinds("/*a*//*b*/"), [COMMENT, COMMENT]);
         assert_eq!(kinds("a/*"), [IDENT, COMMENT]);
-        // After a number that follows a `/` in a path, as in `build/2/*.o`.
-        assert_eq!(
-            kinds("build/2/*.o"),
-            [IDENT, SLASH, NUMBER, SLASH, STAR, IDENT]
-        );
-        assert_eq!(
-            kinds("*/1/2/*.o"),
-            [STAR, SLASH, NUMBER, SLASH, NUMBER, SLASH, STAR, IDENT]
-        );
+        // After a number, even one in a path: file name patterns are lexed
+        // in `LexMode::Wild`, where `build/2/*.o` is one name.
+        assert_eq!(kinds("build/2/*c*/"), [IDENT, SLASH, NUMBER, COMMENT]);
         assert_eq!(kinds("4/2/*c*/"), [NUMBER, SLASH, NUMBER, COMMENT]);
-        assert_eq!(
-            kinds("lib[ab]/2/*.o"),
-            [IDENT, L_BRACK, IDENT, R_BRACK, SLASH, NUMBER, SLASH, STAR, IDENT]
-        );
-        // An operator ends a path, as it ends a name for ld in an
-        // expression: these `/*` open comments.
+        // After an operator and a number, as in an expression.
         assert_eq!(
             kinds("2*3/4/*c*/"),
             [NUMBER, STAR, NUMBER, SLASH, NUMBER, COMMENT]
@@ -331,6 +579,80 @@ mod tests {
             kinds("a /2/*c*/"),
             [IDENT, WHITESPACE, SLASH, NUMBER, COMMENT]
         );
+    }
+    fn kinds_in(mode: LexMode, s: &str) -> Vec<SyntaxKind> {
+        lex_in(s, mode).iter().map(|t| t.kind).collect()
+    }
+    #[test]
+    fn wild_names_go_on_through_slash_star() {
+        let wild = |s| kinds_in(LexMode::Wild, s);
+        // GNU ld's WILD state reads the longest run of the characters of
+        // patterns as one name, `/*` included.
+        assert_eq!(
+            wild("build/2/*.o"),
+            [IDENT, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(
+            wild("*/1/2/*.o"),
+            [STAR, SLASH, NUMBER, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(
+            wild("lib[ab]/2/*.o"),
+            [IDENT, L_BRACK, IDENT, R_BRACK, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(wild("2/*.o"), [NUMBER, SLASH, STAR, IDENT]);
+        assert_eq!(
+            wild("lib-1/*.o"),
+            [IDENT, MINUS, NUMBER, SLASH, STAR, IDENT]
+        );
+        assert_eq!(
+            wild("a/* c */"),
+            [IDENT, SLASH, STAR, WHITESPACE, IDENT, WHITESPACE, STAR, SLASH]
+        );
+        assert_eq!(wild(".text,.data"), [IDENT, COMMA, IDENT]);
+        assert_eq!(wild(".a+=b"), [IDENT, PLUS, EQ, IDENT]);
+        assert_eq!(wild("+=x"), [PLUS, EQ, IDENT]);
+        // A name never starts with `/*`, which opens a comment.
+        assert_eq!(wild("/*c*/x"), [COMMENT, IDENT]);
+        assert_eq!(wild("a /*c*/"), [IDENT, WHITESPACE, COMMENT]);
+        assert_eq!(wild("a#b\nc"), [IDENT, COMMENT, WHITESPACE, IDENT]);
+        // An operator as long as the name there wins.
+        assert_eq!(wild("+= ="), [PLUS_EQ, WHITESPACE, EQ]);
+        assert_eq!(wild("( ) { } ; & [ ]"), {
+            let mut k = Vec::new();
+            for kind in [L_PAREN, R_PAREN, L_CURLY, R_CURLY, SEMICOLON, AMP, L_BRACK] {
+                k.extend([kind, WHITESPACE]);
+            }
+            k.push(R_BRACK);
+            k
+        });
+        assert_eq!(wild("<<= >>="), [SHL_EQ, WHITESPACE, SHR_EQ]);
+        // ld ignores `<`, `>`, `|` and `%` there, with a warning.
+        assert_eq!(wild(".a>>.b"), [IDENT, ERROR, IDENT]);
+        assert_eq!(wild("<|%"), [ERROR]);
+    }
+    #[test]
+    fn file_list_names() {
+        let files = |s| kinds_in(LexMode::FileList, s);
+        // GNU ld's INPUTLIST state: no `#` comments, and a comma right
+        // after a name is part of it.
+        assert_eq!(files("e.o #)"), [IDENT, WHITESPACE, ERROR, R_PAREN]);
+        assert_eq!(files("a.o,b.o"), [IDENT, COMMA, IDENT]);
+        assert_eq!(files("a.o ,b.o"), [IDENT, WHITESPACE, COMMA, IDENT]);
+        assert_eq!(
+            files("-lc =/usr"),
+            [MINUS, IDENT, WHITESPACE, EQ, SLASH, IDENT]
+        );
+        // A name does not start with a digit, `*`, a lone `-` or `=`.
+        assert_eq!(files("2.o"), [ERROR, IDENT]);
+        assert_eq!(files("*-x =2"), [ERROR, IDENT, WHITESPACE, ERROR]);
+        // `/*` opens a comment where no name goes on with it.
+        assert_eq!(files("/*c*/x"), [COMMENT, IDENT]);
+        assert_eq!(
+            files("e.o/*c*/"),
+            [IDENT, SLASH, ERROR, IDENT, ERROR, SLASH]
+        );
+        assert_eq!(files("\"a b\";{}"), [STRING, SEMICOLON, L_CURLY, R_CURLY]);
     }
     #[test]
     fn lex_only_the_whitespace_of_ld() {

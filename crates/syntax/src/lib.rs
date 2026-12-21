@@ -73,10 +73,10 @@ pub fn parse(text: &str) -> Parse {
 /// Parses `text` as a file included in `kind`. The root is a `SCRIPT` node
 /// holding what the block would hold inside its braces. Never panics.
 pub fn parse_fragment(text: &str, kind: FragmentKind) -> Parse {
-    let tokens = lex(text);
-    let mut p = parser::Parser::new(text, &tokens);
+    let mut p = parser::Parser::new(text);
     grammar::fragment(&mut p, kind);
-    let built = parser::build_tree(text, &tokens, p.finish());
+    let (events, tokens) = p.finish();
+    let built = parser::build_tree(text, &tokens, events);
     Parse {
         green: built.green,
         errors: built.errors,

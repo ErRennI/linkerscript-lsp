@@ -1122,6 +1122,166 @@ fn patterns_glue_only_without_spaces() {
 }
 
 #[test]
+fn pattern_numbers_before_glob() {
+    // GNU ld 2.42 reads input section descriptions in its WILD state, where
+    // `/*` written right after a number or a `-` goes on with the pattern.
+    let s = "SECTIONS { .text : { 2/*.o(.text) lib-1/*.o(.text) build/2/*.o(.text) } }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::FILE_PATTERN),
+        ["2/*.o", "lib-1/*.o", "build/2/*.o"]
+    );
+}
+
+#[test]
+fn pattern_lists_follow_the_wild_state_of_ld() {
+    // GNU ld 2.42 links each of these (probe accept_pattern_list_wild_chars).
+    for (text, patterns) in [
+        // A comma is part of the names around it, unless spaces separate
+        // it from both: ld places only `.b` with the first list.
+        ("SECTIONS { .t : { *(.a, .b) } }", &[".a,", ".b"][..]),
+        (
+            "SECTIONS { .t : { *(.a,.b) *(.c , .d) } }",
+            &[".a,.b", ".c", ".d"],
+        ),
+        // `/*` right after a name goes on with it, whatever follows.
+        ("SECTIONS { .t : { *(.text/* c ) } }", &[".text/*", "c"]),
+        ("SECTIONS { .t : { *(.a/**/) } }", &[".a/**/"]),
+        // `=` and `+=` are part of a name written without spaces.
+        ("SECTIONS { .t : { *(.a=b .c+=d) } }", &[".a=b", ".c+=d"]),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(
+            node_texts(text, SyntaxKind::SECTION_PATTERN),
+            patterns,
+            "{text}"
+        );
+    }
+    // ld ignores characters such as `>`, `<`, `|` and `%` there, with a
+    // warning.
+    let text = "SECTIONS { .t : { *(.a >> .b | .c % .d < .e) } }";
+    assert_no_errors(text);
+    assert_eq!(parse(text).invalid_chars().len(), 4);
+    assert_eq!(
+        node_texts(text, SyntaxKind::SECTION_PATTERN),
+        [".a", ".b", ".c", ".d", ".e"]
+    );
+    // The same in `KEEP(...)`, and an expression after a list is read as
+    // before.
+    let text = "SECTIONS { .t : { KEEP(2/*.o(.a,)) x = 2*3/4/*c*/; } }";
+    assert_no_errors(text);
+    assert_eq!(node_texts(text, SyntaxKind::FILE_PATTERN), ["2/*.o"]);
+    assert_eq!(node_texts(text, SyntaxKind::SECTION_PATTERN), [".a,"]);
+}
+
+#[test]
+fn input_list_hash_is_a_name() {
+    // In `INPUT` and `GROUP` lists GNU ld 2.42 reads no comment after `#`:
+    // it skips the `#` (printing it) and reads the names after it as files
+    // (probe accept_input_hash).
+    for (text, names) in [
+        ("INPUT(e.o #)", &["e.o"][..]),
+        ("GROUP(a.o # b.o)", &["a.o", "b.o"]),
+        (
+            "GROUP(a.o AS_NEEDED(b.o #) c.o#d.o\n)",
+            &["a.o", "b.o", "c.o", "d.o"],
+        ),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(node_texts(text, SyntaxKind::NAME), names, "{text}");
+        let p = parse(text);
+        let list = p
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+            .unwrap();
+        assert_eq!(
+            list.last_token().map(|t| t.kind()),
+            Some(SyntaxKind::R_PAREN),
+            "{text}"
+        );
+        assert!(!p.invalid_chars().is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn file_lists_follow_the_input_list_state_of_ld() {
+    // A comma written right after a name is part of it (ld looks for the
+    // file `a.o,`), one written before a name is not.
+    for (text, names) in [
+        ("INPUT(a.o, b.o)", &["a.o,", "b.o"][..]),
+        ("INPUT(a.o,b.o -lc)", &["a.o,b.o", "-lc"]),
+        (
+            "GROUP(a.o ,b.o AS_NEEDED(c.o, d.o))",
+            &["a.o", "b.o", "c.o,", "d.o"],
+        ),
+        // A name does not start with a digit, `*` or a lone `-`: ld skips
+        // them (`INPUT(2.o)` looks for `.o`).
+        ("INPUT(2.o *.a -x)", &[".o", ".a", "x"]),
+        (
+            "INPUT(=/usr/lib/a.o \"b c.o\")",
+            &["=/usr/lib/a.o", "\"b c.o\""],
+        ),
+        // A `/*` that does not start a name opens a comment.
+        ("INPUT(a.o /* b.o */ c.o)", &["a.o", "c.o"]),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(node_texts(text, SyntaxKind::NAME), names, "{text}");
+    }
+    // `STARTUP` takes its file name as other commands do (ld's SCRIPT
+    // state), where `#` starts a comment.
+    assert_no_errors("STARTUP(crt0.o #\n)");
+    // After the list, ld reads the script as before.
+    assert_no_errors("INPUT(a.o #)\nx = 2*3/4/*c*/;");
+}
+
+#[test]
+fn lexer_modes_survive_half_typed_lists() {
+    let script = "SECTIONS { .t : { KEEP(*(.text .text.*)) lib-1/*.o(.data) } } \
+                  INPUT(a.o # b.o)";
+    for end in script.char_indices().map(|(i, _)| i).chain([script.len()]) {
+        let prefix = &script[..end];
+        let p = parse(prefix);
+        let root = p.syntax_node();
+        assert_eq!(root.text().to_string(), prefix);
+        // One error at most, where the text stops: at the end of its last
+        // token that is not trivia.
+        assert!(p.errors().len() <= 1, "{prefix:?}: {:?}", p.errors());
+        let last = root
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .last();
+        if let (Some(error), Some(last)) = (p.errors().first(), last) {
+            assert_eq!(
+                error.range.end(),
+                last.text_range().end(),
+                "{prefix:?}: {error:?}"
+            );
+        }
+    }
+}
+
+/// A list stays closed when the parser goes back to lex again what follows
+/// it: here after `GROUP(a`, left by `?` in a body, to lex the second
+/// `GROUP` in the mode of a body statement.
+#[test]
+fn lists_stay_closed_when_lexed_again() {
+    for (text, kind) in [
+        ("GROUP(a ? GROUP(", FragmentKind::OutputSectionBody),
+        ("KEEP(a ? KEEP(", FragmentKind::OutputSectionBody),
+        ("GROUP(a ? GROUP(", FragmentKind::Script),
+        (
+            "SECTIONS { .t : { KEEP(*(a) ? INPUT(b # c) } }",
+            FragmentKind::Script,
+        ),
+    ] {
+        let p = parse_fragment(text, kind);
+        assert_eq!(p.syntax_node().text().to_string(), text, "{kind:?}");
+    }
+}
+
+#[test]
 fn body_statements_reuse_top_level_nodes() {
     let s = "SECTIONS { .t : { . = ALIGN(4); _etext = .; PROVIDE(e = .); \
              ASSERT(1, \"m\") INCLUDE x.ld } }";
@@ -1246,7 +1406,9 @@ fn section_garbage_recovers() {
         ("SECTIONS { .a { *(.a) } .b : { } }", 1, 2),
         ("SECTIONS { .a : .b : { } }", 1, 2),
         ("SECTIONS { 123 .a : { } }", 1, 1),
-        ("SECTIONS { .t : { *(.a >> .b) } }", 1, 1),
+        // In a pattern list GNU ld ignores `>` (with a warning).
+        ("SECTIONS { .t : { *(.a >> .b) } }", 0, 1),
+        ("SECTIONS { .t : { *(.a = .b) } }", 1, 1),
     ] {
         let p = parse(s);
         assert_eq!(p.errors().len(), errors, "{}", debug_tree(s));
@@ -1355,8 +1517,17 @@ const FUZZ_WORDS: &[&str] = &[
     "\"s\"",
     ".",
     "a.o",
+    "a.o,",
     "libc.a:x.o",
     "o1/*.o",
+    "2/*.o",
+    "lib-1/*",
+    "INPUT",
+    "GROUP",
+    "AS_NEEDED",
+    "-lc",
+    "#",
+    "# c\n",
     " ",
     "\n",
     "/* c */",
@@ -1403,6 +1574,8 @@ fn random_section_input_never_panics() {
         "SECTIONS { .t (",
         "SECTIONS { .t : ",
         "SECTIONS { .t : { } ",
+        "INPUT(",
+        "GROUP(AS_NEEDED(",
     ];
     let mut next = xorshift();
     for i in 0..24_000 {
@@ -1686,6 +1859,8 @@ fn random_fragment_input_never_panics() {
         (OutputSectionBody, ""),
         (OutputSectionBody, "*("),
         (OutputSectionBody, "KEEP("),
+        (OutputSectionBody, "GROUP("),
+        (SectionsBody, ".t : { KEEP("),
     ];
     let memory_words = [
         "FLASH",

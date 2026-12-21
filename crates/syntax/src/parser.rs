@@ -3,12 +3,16 @@
 //! The grammar drives a [`Parser`] over the non-trivia tokens and records
 //! [`Event`]s; [`build_tree`] then replays them into a lossless `rowan` tree,
 //! attaching whitespace and comments automatically.
+//!
+//! The parser lexes the text as it goes, in the [`LexMode`] the grammar
+//! selects for what comes next, as GNU ld's parser switches the state of its
+//! lexer; see [`Parser::relex`] and [`Parser::relex_until_close`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
 
-use crate::lexer::{Token, OPERATORS};
+use crate::lexer::{next_token, Before, LexMode, Token, OPERATORS};
 use crate::SyntaxKind::{self, *};
 use crate::{grammar, SyntaxError};
 
@@ -35,10 +39,128 @@ const STEP_LIMIT: u32 = 10_000;
 /// Maximum nesting of parentheses, calls and similar recursive constructs.
 const MAX_DEPTH: u32 = 256;
 
+/// A non-trivia token, with the modes the lexer goes on in after it.
+#[derive(Clone, Copy)]
+struct Lexeme {
+    kind: SyntaxKind,
+    /// The mode outside of a list lexed in a mode of its own.
+    mode: LexMode,
+    /// The mode of the list being lexed up to the `)` that closes it, if
+    /// the token is in one (and is not that `)`).
+    list: Option<LexMode>,
+    /// The `(` of that list still open after the token.
+    list_depth: u32,
+    range: TextRange,
+}
+
+/// The tokens of the text, lexed on demand in the modes the parser asks for.
+struct Lexer<'t> {
+    text: &'t str,
+    /// Every token lexed so far, trivia included: the leaves of the tree.
+    all: Vec<Token>,
+    /// Where the next token starts: the end of the last one of `all`.
+    end: usize,
+    /// The non-trivia tokens of `all`.
+    tokens: Vec<Lexeme>,
+    before: Before,
+    /// The mode outside of `list`.
+    mode: LexMode,
+    /// The mode of a list lexed up to the `)` that closes it, and the `(`
+    /// of the list still open; see [`Parser::relex_until_close`].
+    list: Option<(LexMode, u32)>,
+}
+
+impl Lexer<'_> {
+    /// Lexes the next token; `false` at the end of the text.
+    fn lex_next(&mut self) -> bool {
+        if self.end >= self.text.len() {
+            return false;
+        }
+        let mode = self.list.map_or(self.mode, |(mode, _)| mode);
+        let (kind, len) = next_token(&self.text[self.end..], &mut self.before, mode);
+        let len = TextSize::try_from(len).expect("token length fits in u32");
+        let range = TextRange::at(
+            TextSize::try_from(self.end).expect("offset fits in u32"),
+            len,
+        );
+        self.all.push(Token { kind, len });
+        self.end = usize::from(range.end());
+        if kind.is_trivia() {
+            return true;
+        }
+        if let Some((_, depth)) = &mut self.list {
+            match kind {
+                L_PAREN => *depth += 1,
+                R_PAREN if *depth == 0 => self.list = None,
+                R_PAREN => *depth -= 1,
+                _ => {}
+            }
+        }
+        self.tokens.push(Lexeme {
+            kind,
+            mode: self.mode,
+            list: self.list.map(|(mode, _)| mode),
+            list_depth: self.list.map_or(0, |(_, depth)| depth),
+            range,
+        });
+        true
+    }
+
+    /// The `i`-th non-trivia token, lexing up to it if need be.
+    fn get(&mut self, i: usize) -> Option<Lexeme> {
+        while self.tokens.len() <= i {
+            if !self.lex_next() {
+                return None;
+            }
+        }
+        Some(self.tokens[i])
+    }
+
+    /// Forgets every token after the first `pos` non-trivia tokens, trivia
+    /// included, and goes back to the modes the lexer was in right after
+    /// them, so that what follows them is lexed again. The caller may
+    /// change the modes, then calls [`Lexer::resume`].
+    fn rewind(&mut self, pos: usize) {
+        self.tokens.truncate(pos);
+        let end = match self.tokens.last() {
+            Some(last) => {
+                self.mode = last.mode;
+                self.list = last.list.map(|mode| (mode, last.list_depth));
+                usize::from(last.range.end())
+            }
+            None => {
+                self.list = None;
+                0
+            }
+        };
+        while self.end > end {
+            let token = self.all.pop().expect("tokens cover the text lexed");
+            self.end -= usize::from(token.len);
+        }
+    }
+
+    /// Gets ready to lex on after [`Lexer::rewind`], in the modes set now,
+    /// which become the modes recorded after the last token kept, so that
+    /// rewinding to it again goes on in them. A name that token is part of
+    /// goes on in the mode that applies.
+    fn resume(&mut self) {
+        let mode = self.list.map_or(self.mode, |(mode, _)| mode);
+        self.before = match self.tokens.last_mut() {
+            Some(last) => {
+                last.mode = self.mode;
+                last.list = self.list.map(|(mode, _)| mode);
+                last.list_depth = self.list.map_or(0, |(_, depth)| depth);
+                Before::after(last.kind, mode)
+            }
+            None => Before::default(),
+        };
+    }
+}
+
 pub(crate) struct Parser<'t> {
     text: &'t str,
-    /// Non-trivia tokens with their ranges in `text`.
-    tokens: Vec<(SyntaxKind, TextRange)>,
+    lexer: RefCell<Lexer<'t>>,
+    /// The number of non-trivia tokens consumed.
     pos: usize,
     events: Vec<Event>,
     steps: Cell<u32>,
@@ -53,19 +175,19 @@ pub(crate) struct Parser<'t> {
 }
 
 impl<'t> Parser<'t> {
-    pub(crate) fn new(text: &'t str, lexed: &[Token]) -> Self {
-        let mut tokens = Vec::new();
-        let mut offset = TextSize::from(0);
-        for token in lexed {
-            let range = TextRange::at(offset, token.len);
-            offset = range.end();
-            if !token.kind.is_trivia() {
-                tokens.push((token.kind, range));
-            }
-        }
+    /// A parser at the start of `text`, lexing it in [`LexMode::Script`].
+    pub(crate) fn new(text: &'t str) -> Self {
         Parser {
             text,
-            tokens,
+            lexer: RefCell::new(Lexer {
+                text,
+                all: Vec::new(),
+                end: 0,
+                tokens: Vec::new(),
+                before: Before::default(),
+                mode: LexMode::Script,
+                list: None,
+            }),
             pos: 0,
             events: Vec::new(),
             steps: Cell::new(0),
@@ -74,6 +196,34 @@ impl<'t> Parser<'t> {
             eof_error_reported: false,
             last_error: None,
         }
+    }
+
+    /// Lexes the text from the current token onwards (the trivia before it
+    /// included) in `mode`, forgetting how it was lexed before. A list
+    /// being lexed up to its `)` (see [`Parser::relex_until_close`]) still
+    /// ends there.
+    pub(crate) fn relex(&mut self, mode: LexMode) {
+        let lexer = self.lexer.get_mut();
+        lexer.rewind(self.pos);
+        match &mut lexer.list {
+            Some((list_mode, _)) => *list_mode = mode,
+            None => lexer.mode = mode,
+        }
+        lexer.resume();
+    }
+
+    /// Like [`Parser::relex`], up to and including the `)` that closes the
+    /// list the parser is in, right after its `(`: after that `)`, the
+    /// text is lexed in the mode of the enclosing context again. Such lists
+    /// do not nest. The list must be ended with [`ListLexing::end`], also
+    /// when it is left unclosed.
+    pub(crate) fn relex_until_close(&mut self, mode: LexMode) -> ListLexing {
+        let lexer = self.lexer.get_mut();
+        lexer.rewind(self.pos);
+        debug_assert!(lexer.list.is_none(), "lists lexed in a mode do not nest");
+        lexer.list = Some((mode, 0));
+        lexer.resume();
+        ListLexing { start: self.pos }
     }
 
     /// Enters one level of a recursive construct. Returns `false` (after
@@ -96,8 +246,19 @@ impl<'t> Parser<'t> {
         self.depth -= 1;
     }
 
-    pub(crate) fn finish(self) -> Vec<Event> {
-        self.events
+    /// The events of the parse, and every token of the text.
+    pub(crate) fn finish(self) -> (Vec<Event>, Vec<Token>) {
+        let mut lexer = self.lexer.into_inner();
+        while lexer.lex_next() {}
+        (self.events, lexer.all)
+    }
+
+    /// The kind and range of the `i`-th non-trivia token.
+    fn token(&self, i: usize) -> Option<(SyntaxKind, TextRange)> {
+        self.lexer
+            .borrow_mut()
+            .get(i)
+            .map(|token| (token.kind, token.range))
     }
 
     /// Kind of the `n`-th token ahead (`EOF` past the end).
@@ -105,7 +266,7 @@ impl<'t> Parser<'t> {
         let steps = self.steps.get();
         debug_assert!(steps < STEP_LIMIT, "the parser seems stuck");
         self.steps.set(steps + 1);
-        self.tokens.get(self.pos + n).map_or(EOF, |&(kind, _)| kind)
+        self.token(self.pos + n).map_or(EOF, |(kind, _)| kind)
     }
 
     pub(crate) fn current(&self) -> SyntaxKind {
@@ -127,9 +288,8 @@ impl<'t> Parser<'t> {
 
     /// Text of the `n`-th token ahead (empty past the end).
     pub(crate) fn nth_text(&self, n: usize) -> &'t str {
-        self.tokens
-            .get(self.pos + n)
-            .map_or("", |&(_, range)| &self.text[range])
+        self.token(self.pos + n)
+            .map_or("", |(_, range)| &self.text[range])
     }
 
     /// Whether the current token is the identifier `kw`. Keywords are
@@ -148,7 +308,10 @@ impl<'t> Parser<'t> {
     /// with no whitespace or comment in between.
     pub(crate) fn nth_joined(&self, n: usize) -> bool {
         let i = self.pos + n;
-        match (self.tokens.get(i.wrapping_sub(1)), self.tokens.get(i)) {
+        if i == 0 {
+            return false;
+        }
+        match (self.token(i - 1), self.token(i)) {
             (Some((_, prev)), Some((_, cur))) => prev.end() == cur.start(),
             _ => false,
         }
@@ -203,16 +366,17 @@ impl<'t> Parser<'t> {
             self.eof_error_reported = true;
         }
         let offset = self
-            .tokens
-            .get(self.pos.wrapping_sub(1))
-            .map_or(TextSize::from(0), |&(_, range)| range.end());
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.token(i))
+            .map_or(TextSize::from(0), |(_, range)| range.end());
         self.push_error(message, TextRange::empty(offset));
     }
 
     /// Reports `message` at the current token, without consuming it.
     pub(crate) fn error_at_current(&mut self, message: &str) {
-        match self.tokens.get(self.pos) {
-            Some(&(_, range)) => self.push_error(message, range),
+        match self.token(self.pos) {
+            Some((_, range)) => self.push_error(message, range),
             None => self.error(message),
         }
     }
@@ -223,7 +387,7 @@ impl<'t> Parser<'t> {
             self.error(message);
             return;
         }
-        let range = self.tokens[self.pos].1;
+        let range = self.range(self.pos);
         let m = self.start();
         self.push_error(message, range);
         self.bump_any();
@@ -270,13 +434,15 @@ impl<'t> Parser<'t> {
             self.bump_any();
         }
         if let Some(message) = message {
-            let range = TextRange::new(
-                self.tokens[first].1.start(),
-                self.tokens[self.pos - 1].1.end(),
-            );
+            let range = TextRange::new(self.range(first).start(), self.range(self.pos - 1).end());
             self.push_error(message, range);
         }
         m.complete(self, ERROR_NODE);
+    }
+
+    /// The range of the `i`-th non-trivia token, which has been lexed.
+    fn range(&self, i: usize) -> TextRange {
+        self.token(i).expect("the token has been lexed").1
     }
 
     /// Records an error, unless it repeats the previous one: nested blocks
@@ -302,6 +468,30 @@ impl<'t> Parser<'t> {
             forward_parent: None,
         });
         Marker { pos }
+    }
+}
+
+/// A list lexed in a mode of its own, from [`Parser::relex_until_close`].
+#[must_use = "a list lexed in a mode must be ended"]
+pub(crate) struct ListLexing {
+    /// The number of tokens consumed before the list's contents.
+    start: usize,
+}
+
+impl ListLexing {
+    /// Ends the list where the parser is, after its `)` or where the list
+    /// was left unclosed: if the lexer has not left the list's mode right
+    /// after the last token consumed, the text from there on is lexed in
+    /// the mode of the enclosing context.
+    pub(crate) fn end(self, p: &mut Parser) {
+        let lexer = p.lexer.get_mut();
+        // The `(` before the list was lexed before the list's mode applied.
+        let in_list = p.pos == self.start || lexer.tokens[p.pos - 1].list.is_some();
+        if in_list {
+            lexer.rewind(p.pos);
+            lexer.list = None;
+            lexer.resume();
+        }
     }
 }
 

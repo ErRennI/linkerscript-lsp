@@ -17,9 +17,9 @@ SCRIPT@0..409
         MINUS@34..35 "-"
         IDENT@35..37 "lc"
       WHITESPACE@37..38 " "
-      NAME@38..44
+      NAME@38..45
         IDENT@38..44 "crt0.o"
-      COMMA@44..45 ","
+        COMMA@44..45 ","
       WHITESPACE@45..46 " "
       NAME@46..61
         SLASH@46..47 "/"

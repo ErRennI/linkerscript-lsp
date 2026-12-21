@@ -1091,6 +1091,33 @@ fn invalid_characters_are_warnings() {
 }
 
 #[test]
+fn skipped_characters_in_file_lists_are_warnings() {
+    // In `INPUT` and `GROUP` lists GNU ld 2.42 skips the characters that
+    // start no file name, `#` among them: it prints them, with no warning
+    // (probes accept_input_hash and linkfail_input_list_skipped_chars).
+    let text = "INPUT(a.o # b.o)\nGROUP(AS_NEEDED(2.o))\nx = 1 @ + 2;\n";
+    let d = diags(text);
+    assert_eq!(errors(d.clone()), []);
+    let invalid: Vec<&Diagnostic> = d.iter().filter(|d| d.code == "invalid-character").collect();
+    let covered: Vec<&str> = invalid.iter().map(|d| &text[d.range]).collect();
+    assert_eq!(covered, ["#", "2", "@"]);
+    assert!(invalid.iter().all(|d| d.severity == Severity::Warning));
+    assert_eq!(
+        invalid[0].message,
+        "`#` starts no comment in a file list; ld skips it, printing it, and reads \
+         the names after it as files"
+    );
+    assert_eq!(
+        invalid[1].message,
+        "`2` is not valid in a file list; ld skips it, printing it"
+    );
+    assert_eq!(
+        invalid[2].message,
+        "`@` is not valid here; ld ignores it with a warning"
+    );
+}
+
+#[test]
 fn spacing_that_ld_does_not_take_is_a_warning() {
     // GNU ld 2.42 reads only spaces, tabs and line breaks as whitespace;
     // it links this, warning "ignoring invalid character `\014'".
