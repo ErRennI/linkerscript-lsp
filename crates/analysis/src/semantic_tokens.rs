@@ -40,13 +40,13 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
     let model = an.model(file);
     // What the name at each range of `file` is, as the model knows it.
     let names: HashMap<TextRange, DefKind> = model
-        .defs
+        .defs()
         .iter()
         .filter(|d| d.file == file)
         .map(|d| (d.name_range, d.kind))
         .chain(
             model
-                .refs
+                .refs()
                 .iter()
                 .filter(|r| r.file == file)
                 .map(|r| (r.range, r.kind)),

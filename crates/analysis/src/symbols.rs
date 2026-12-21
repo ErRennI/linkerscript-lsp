@@ -180,7 +180,7 @@ pub fn workspace_symbols(an: &Analysis, query: &str) -> Vec<(String, SymbolKind,
         let model = Model::build([(file, an.parse(file))]);
         found.extend(
             model
-                .defs
+                .into_defs()
                 .into_iter()
                 .filter(|d| d.name.to_lowercase().contains(&query))
                 .map(|d| {

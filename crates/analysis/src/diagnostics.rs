@@ -16,13 +16,13 @@ use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
+use crate::model::defining_node;
 use crate::{eval, parse_number, Analysis, Def, DefKind, FileId, FragmentKind, Model, Ref};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
     Warning,
-    Hint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +116,7 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
         Some(reason) => (Severity::Warning, reason),
         None => (Severity::Error, String::new()),
     };
-    for r in model.refs.iter().filter(|r| r.file == file) {
+    for r in model.refs().iter().filter(|r| r.file == file) {
         if model.defs_named(r.kind, &r.name).next().is_some() {
             continue;
         }
@@ -368,23 +368,24 @@ fn duplicates(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnosti
 /// before; see [`duplicates`].
 fn duplicate_region(an: &Analysis, def: &Def) -> Diagnostic {
     let name = &def.name;
-    let (severity, message) = if defining_node(an, def, SyntaxKind::REGION_ALIAS_CMD).is_some() {
-        (
-            Severity::Error,
-            format!(
-                "memory region `{name}` is already defined; ld stops with an error at \
+    let (severity, message) =
+        if defining_node(an, def).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD) {
+            (
+                Severity::Error,
+                format!(
+                    "memory region `{name}` is already defined; ld stops with an error at \
                  this `REGION_ALIAS`"
-            ),
-        )
-    } else {
-        (
-            Severity::Warning,
-            format!(
-                "memory region `{name}` is already defined (ld will warn and use this \
+                ),
+            )
+        } else {
+            (
+                Severity::Warning,
+                format!(
+                    "memory region `{name}` is already defined (ld will warn and use this \
                  ORIGIN and LENGTH for it)"
-            ),
-        )
-    };
+                ),
+            )
+        };
     Diagnostic {
         range: def.name_range,
         severity,
@@ -403,7 +404,7 @@ fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> Vec<&'m Def>
     let mut by_file: HashMap<FileId, Vec<&Def>> = HashMap::new();
     // The model holds the files in id order.
     let mut files = vec![root];
-    for def in &model.defs {
+    for def in model.defs() {
         let defs = by_file.entry(def.file).or_default();
         if defs.is_empty() {
             files.push(def.file);
@@ -411,7 +412,7 @@ fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> Vec<&'m Def>
         defs.push(def);
     }
     let mut read = HashSet::new();
-    let mut out = Vec::with_capacity(model.defs.len());
+    let mut out = Vec::with_capacity(model.defs().len());
     for file in files {
         if read.insert(file) {
             read_file(an, file, &by_file, &mut read, &mut out);
@@ -445,10 +446,11 @@ fn read_file<'m>(
 /// Whether the output section of `def` has a constraint (`ONLY_IF_RO`,
 /// `ONLY_IF_RW` or `SPECIAL`).
 fn has_constraint(an: &Analysis, def: &Def) -> bool {
-    defining_node(an, def, SyntaxKind::OUTPUT_SECTION).is_some_and(|section| {
-        section
-            .children()
-            .any(|n| n.kind() == SyntaxKind::SECTION_CONSTRAINT)
+    defining_node(an, def).is_some_and(|section| {
+        section.kind() == SyntaxKind::OUTPUT_SECTION
+            && section
+                .children()
+                .any(|n| n.kind() == SyntaxKind::SECTION_CONSTRAINT)
     })
 }
 
@@ -458,11 +460,11 @@ fn has_constraint(an: &Analysis, def: &Def) -> bool {
 fn overlaps(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>) {
     let model = an.model(root);
     let regions: Vec<(&Def, u128, u128)> = model
-        .defs
+        .defs()
         .iter()
         .filter(|d| d.kind == DefKind::Region)
         .filter_map(|def| {
-            let region = MemoryRegion::cast(defining_node(an, def, SyntaxKind::MEMORY_REGION)?)?;
+            let region = MemoryRegion::cast(defining_node(an, def)?)?;
             let origin = u128::from(eval(an, root, &region.origin()?)?);
             let length = u128::from(eval(an, root, &region.length()?)?);
             Some((def, origin, origin + length))
@@ -656,14 +658,6 @@ fn strtoul(text: &str, base: u32) -> u64 {
             .unwrap_or(u64::MAX);
     }
     value
-}
-
-/// The node of `kind` whose range is the full range of `def`.
-fn defining_node(an: &Analysis, def: &Def, kind: SyntaxKind) -> Option<SyntaxNode> {
-    let root = an.parse(def.file).syntax_node();
-    node_covering(&root, def.full_range)?
-        .ancestors()
-        .find(|n| n.kind() == kind && n.text_range() == def.full_range)
 }
 
 /// The innermost node covering `range`.

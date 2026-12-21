@@ -2,7 +2,6 @@
 //! segments and version nodes are defined and used.
 
 use std::fmt;
-use std::sync::OnceLock;
 
 use syntax::ast::{
     Assignment, AstNode, CallExpr, Expr, MemoryRegion, Name, NameRef, OutputSection,
@@ -10,7 +9,7 @@ use syntax::ast::{
 };
 use syntax::{Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
-use crate::FileId;
+use crate::{Analysis, FileId};
 
 /// What a name stands for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -52,14 +51,14 @@ pub struct Ref {
 }
 
 /// The definitions and uses of names in a set of files, each in document
-/// order, file after file.
-#[derive(Default)]
+/// order, file after file. Only [`Analysis::model`](crate::Analysis::model)
+/// makes one, and none changes once made.
 pub struct Model {
-    pub defs: Vec<Def>,
-    pub refs: Vec<Ref>,
+    defs: Vec<Def>,
+    refs: Vec<Ref>,
     /// The indices of `defs`, sorted by kind and name, and those of one
-    /// name in the order of `defs`; made when first needed.
-    by_name: OnceLock<Vec<usize>>,
+    /// name in the order of `defs`.
+    by_name: Vec<usize>,
 }
 
 impl fmt::Debug for Model {
@@ -73,7 +72,11 @@ impl fmt::Debug for Model {
 
 impl Model {
     pub(crate) fn build<'a>(files: impl IntoIterator<Item = (FileId, &'a Parse)>) -> Model {
-        let mut model = Model::default();
+        let mut model = Model {
+            defs: Vec::new(),
+            refs: Vec::new(),
+            by_name: Vec::new(),
+        };
         for (file, parse) in files {
             Collector {
                 file,
@@ -81,7 +84,30 @@ impl Model {
             }
             .collect(&parse.syntax_node());
         }
+        let mut by_name: Vec<usize> = (0..model.defs.len()).collect();
+        // Stable, so that the indices of one name stay in order.
+        by_name.sort_by_key(|&i| model.key(i));
+        model.by_name = by_name;
         model
+    }
+
+    /// What `by_name` is sorted by.
+    fn key(&self, i: usize) -> (u8, &str) {
+        (self.defs[i].kind as u8, self.defs[i].name.as_str())
+    }
+
+    /// The definitions, in document order, file after file.
+    pub fn defs(&self) -> &[Def] {
+        &self.defs
+    }
+
+    /// The uses of names, in document order, file after file.
+    pub fn refs(&self) -> &[Ref] {
+        &self.refs
+    }
+
+    pub(crate) fn into_defs(self) -> Vec<Def> {
+        self.defs
     }
 
     /// The definitions of `name` as a `kind`, in the order of `defs`.
@@ -90,16 +116,10 @@ impl Model {
         kind: DefKind,
         name: &'a str,
     ) -> impl Iterator<Item = &'a Def> + 'a {
-        let key = |i: usize| (self.defs[i].kind as u8, self.defs[i].name.as_str());
-        let by_name = self.by_name.get_or_init(|| {
-            let mut by_name: Vec<usize> = (0..self.defs.len()).collect();
-            // Stable, so that the indices of one name stay in order.
-            by_name.sort_by(|&a, &b| key(a).cmp(&key(b)));
-            by_name
-        });
         let wanted = (kind as u8, name);
-        let start = by_name.partition_point(|&i| key(i) < wanted);
-        let len = by_name[start..].partition_point(|&i| key(i) == wanted);
+        let by_name = &self.by_name;
+        let start = by_name.partition_point(|&i| self.key(i) < wanted);
+        let len = by_name[start..].partition_point(|&i| self.key(i) == wanted);
         by_name[start..start + len]
             .iter()
             .map(move |&i| &self.defs[i])
@@ -133,6 +153,35 @@ pub(crate) fn command_args(node: &SyntaxNode, keyword: &str) -> Vec<Name> {
         .filter(|n| n.kind() == SyntaxKind::ARG_LIST)
         .flat_map(|list| list.children().filter_map(Name::cast))
         .collect()
+}
+
+/// The node that defines `def`: the innermost one around its name that
+/// defines a name, such as the `ASSIGNMENT` of a symbol, the
+/// `MEMORY_REGION` or `REGION_ALIAS_CMD` of a region and the
+/// `OUTPUT_SECTION` or `OVERLAY_SECTION` of a section.
+pub(crate) fn defining_node(an: &Analysis, def: &Def) -> Option<SyntaxNode> {
+    use SyntaxKind::*;
+    let root = an.parse(def.file).syntax_node();
+    let token = root
+        .token_at_offset(def.name_range.start())
+        .right_biased()?;
+    token.parent_ancestors().find(|n| {
+        matches!(
+            n.kind(),
+            ASSIGNMENT
+                | MEMORY_REGION
+                | REGION_ALIAS_CMD
+                | OUTPUT_SECTION
+                | OVERLAY_SECTION
+                | PHDR
+                | VERSION_NODE
+        )
+    })
+}
+
+/// The assignment that defines the symbol `def`.
+pub(crate) fn assignment_of(an: &Analysis, def: &Def) -> Option<Assignment> {
+    defining_node(an, def).and_then(Assignment::cast)
 }
 
 struct Collector<'a> {
@@ -317,8 +366,9 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
         }
         _ => {}
     }
+    // `.` alone is a `DOT_EXPR`, no `NAME_REF`.
     let text = name_ref.text();
-    if text == "." || text == "SIZEOF_HEADERS" || text == "sizeof_headers" {
+    if text == "SIZEOF_HEADERS" || text == "sizeof_headers" {
         return None;
     }
     if name_ref.ancestors().any(|n| n.kind() == SECTION_TYPE) {

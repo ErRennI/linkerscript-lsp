@@ -13,6 +13,7 @@ use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::docs::{self, DocKind};
 use crate::model::name_arg_kind;
+use crate::workspace::BLOCK_STATEMENTS;
 use crate::{Analysis, DefKind, FileId, FragmentKind, TextSize};
 
 use SyntaxKind::*;
@@ -77,9 +78,6 @@ const TOP_LEVEL_KEYWORDS: &[&str] = &[
     "HIDDEN",
     "ASSERT",
 ];
-
-/// Statements allowed both directly in `SECTIONS` and in section bodies.
-const STATEMENT_KEYWORDS: &[&str] = &["PROVIDE", "PROVIDE_HIDDEN", "HIDDEN", "ASSERT", "INCLUDE"];
 
 /// Keywords directly in `SECTIONS`, besides the statements.
 const SECTIONS_KEYWORDS: &[&str] = &["OVERLAY", "/DISCARD/", "ENTRY"];
@@ -151,7 +149,7 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
     };
     let names = |kind: DefKind, item_kind: CompletionKind| -> Vec<CompletionItem> {
         an.model(file)
-            .defs
+            .defs()
             .iter()
             .filter(|d| d.kind == kind && !(kind == DefKind::Section && d.name == "/DISCARD/"))
             .map(|d| name_item(item_kind, &d.name))
@@ -164,11 +162,9 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
             items.push(snippet("SECTIONS", SECTIONS_SNIPPET));
             items
         }
-        Context::SectionsItem => {
-            [keywords(SECTIONS_KEYWORDS), keywords(STATEMENT_KEYWORDS)].concat()
-        }
+        Context::SectionsItem => [keywords(SECTIONS_KEYWORDS), keywords(BLOCK_STATEMENTS)].concat(),
         Context::BodyItem => {
-            let mut items = [keywords(BODY_KEYWORDS), keywords(STATEMENT_KEYWORDS)].concat();
+            let mut items = [keywords(BODY_KEYWORDS), keywords(BLOCK_STATEMENTS)].concat();
             items.push(CompletionItem {
                 label: "*(...)".to_string(),
                 kind: CompletionKind::Snippet,

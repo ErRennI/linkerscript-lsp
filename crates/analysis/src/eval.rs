@@ -8,10 +8,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use syntax::ast::{Assignment, AstNode, BinExpr, CallExpr, Expr, MemoryRegion, RegionAlias};
-use syntax::{SyntaxKind, SyntaxNode};
+use syntax::ast::{AstNode, BinExpr, CallExpr, Expr, MemoryRegion, RegionAlias};
+use syntax::SyntaxKind;
 
-use crate::{Analysis, Def, DefKind, FileId, Model};
+use crate::model::{assignment_of, defining_node};
+use crate::{Analysis, DefKind, FileId, Model};
 
 /// How many symbols and regions may be followed one after the other.
 const MAX_DEPTH: u32 = 32;
@@ -92,6 +93,12 @@ fn split_scale(text: &str) -> (&str, u64) {
 /// running the linker.
 pub fn eval(analysis: &Analysis, file: FileId, expr: &Expr) -> Option<u64> {
     Evaluator::new(analysis, file).eval(expr)
+}
+
+/// The value of the symbol `name` as seen from `file`, if it has a single,
+/// plain definition `name = expr` whose value can be known.
+pub(crate) fn symbol_value(analysis: &Analysis, file: FileId, name: &str) -> Option<u64> {
+    Evaluator::new(analysis, file).symbol(name)
 }
 
 /// The origin and length of the memory region (or region alias) `name`
@@ -246,8 +253,7 @@ impl<'a> Evaluator<'a> {
         let model = Arc::clone(&self.model);
         let value = (|| {
             let def = single(model.defs_named(DefKind::Symbol, name))?;
-            let node = self.defining_node(def, |n| n.kind() == SyntaxKind::ASSIGNMENT)?;
-            let assignment = Assignment::cast(node)?;
+            let assignment = assignment_of(self.analysis, def)?;
             if assignment.op()?.kind() != SyntaxKind::EQ {
                 return None;
             }
@@ -279,12 +285,7 @@ impl<'a> Evaluator<'a> {
         let mut name = name.to_string();
         for _ in 0..=MAX_ALIAS_HOPS {
             let def = single(model.defs_named(DefKind::Region, &name))?;
-            let node = self.defining_node(def, |n| {
-                matches!(
-                    n.kind(),
-                    SyntaxKind::MEMORY_REGION | SyntaxKind::REGION_ALIAS_CMD
-                )
-            })?;
+            let node = defining_node(self.analysis, def)?;
             if let Some(region) = MemoryRegion::cast(node.clone()) {
                 let expr = match bound {
                     Bound::Origin => region.origin(),
@@ -295,15 +296,6 @@ impl<'a> Evaluator<'a> {
             name = RegionAlias::cast(node)?.region()?.text();
         }
         None
-    }
-
-    /// The innermost node around the name of `def` that satisfies `pred`.
-    fn defining_node(&self, def: &Def, pred: impl Fn(&SyntaxNode) -> bool) -> Option<SyntaxNode> {
-        let root = self.analysis.parse(def.file).syntax_node();
-        let token = root
-            .token_at_offset(def.name_range.start())
-            .right_biased()?;
-        token.parent_ancestors().find(|n| pred(n))
     }
 
     /// Runs `f` one level deeper; `None` beyond [`MAX_DEPTH`].

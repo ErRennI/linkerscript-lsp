@@ -27,7 +27,6 @@ pub fn diagnostic(index: &LineIndex, diagnostic: analysis::Diagnostic) -> lsp::D
     let severity = match diagnostic.severity {
         Severity::Error => lsp::DiagnosticSeverity::ERROR,
         Severity::Warning => lsp::DiagnosticSeverity::WARNING,
-        Severity::Hint => lsp::DiagnosticSeverity::HINT,
     };
     lsp::Diagnostic {
         range: index.range(diagnostic.range),
@@ -328,7 +327,6 @@ mod tests {
         let cases = [
             (Severity::Error, lsp::DiagnosticSeverity::ERROR),
             (Severity::Warning, lsp::DiagnosticSeverity::WARNING),
-            (Severity::Hint, lsp::DiagnosticSeverity::HINT),
         ];
         for (severity, expected) in cases {
             let converted = diagnostic(

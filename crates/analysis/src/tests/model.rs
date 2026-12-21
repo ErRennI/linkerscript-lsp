@@ -11,7 +11,7 @@ use DefKind::*;
 
 fn defs(an: &Analysis, file: FileId) -> Vec<(DefKind, String)> {
     an.model(file)
-        .defs
+        .defs()
         .iter()
         .map(|d| (d.kind, d.name.clone()))
         .collect()
@@ -19,7 +19,7 @@ fn defs(an: &Analysis, file: FileId) -> Vec<(DefKind, String)> {
 
 fn refs(an: &Analysis, file: FileId) -> Vec<(DefKind, String)> {
     an.model(file)
-        .refs
+        .refs()
         .iter()
         .map(|r| (r.kind, r.name.clone()))
         .collect()
@@ -192,7 +192,7 @@ fn ref_ranges() {
     let text = "REGION_ALIAS(\"R\", ROM);\nENTRY(start)\nx = y;\n";
     let (an, file, _) = fixture(text);
     let model = an.model(file);
-    let ranges: Vec<_> = model.refs.iter().map(|r| (r.file, r.range)).collect();
+    let ranges: Vec<_> = model.refs().iter().map(|r| (r.file, r.range)).collect();
     assert_eq!(
         ranges,
         vec![
@@ -308,14 +308,14 @@ fn defs_named_is_a_filter_of_defs() {
     );
     let model = an.model(main);
     let mut names: Vec<(DefKind, &str)> = model
-        .defs
+        .defs()
         .iter()
         .map(|d| (d.kind, d.name.as_str()))
         .collect();
     names.extend([(Symbol, "missing"), (Phdr, "a")]);
     for (kind, name) in names {
         let filtered: Vec<_> = model
-            .defs
+            .defs()
             .iter()
             .filter(|d| d.kind == kind && d.name == name)
             .collect();
@@ -693,8 +693,18 @@ fn cached_models_match_fresh_ones_after_random_edits() {
                 closure.sort_by_key(|f| f.0);
                 let fresh = Model::build(closure.iter().map(|&f| (f, an.parse(f))));
                 let model = an.model(file);
-                assert_eq!(model.defs, fresh.defs, "{}", an.file_path(file).display());
-                assert_eq!(model.refs, fresh.refs, "{}", an.file_path(file).display());
+                assert_eq!(
+                    model.defs(),
+                    fresh.defs(),
+                    "{}",
+                    an.file_path(file).display()
+                );
+                assert_eq!(
+                    model.refs(),
+                    fresh.refs(),
+                    "{}",
+                    an.file_path(file).display()
+                );
             }
         }
     }
@@ -1254,6 +1264,6 @@ fn quoted_builtin_arguments_are_refs() {
         refs(&an, file),
         named(&[(Region, "CC RAM"), (Section, ".note.gnu.build-id")])
     );
-    assert_eq!(&text[model.refs[0].range], "\"CC RAM\"");
-    assert_eq!(&text[model.refs[1].range], "\".note.gnu.build-id\"");
+    assert_eq!(&text[model.refs()[0].range], "\"CC RAM\"");
+    assert_eq!(&text[model.refs()[1].range], "\".note.gnu.build-id\"");
 }

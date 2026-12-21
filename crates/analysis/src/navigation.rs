@@ -114,7 +114,7 @@ fn occurrences(
             pending.push(def.file);
         }
         for r in model
-            .refs
+            .refs()
             .iter()
             .filter(|r| r.kind == at.kind && r.name == at.name)
         {

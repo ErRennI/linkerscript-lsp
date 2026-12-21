@@ -1,11 +1,13 @@
 //! Hover: documentation of keywords, definitions and values of names, and
 //! computed values of expressions.
 
-use syntax::ast::{Assignment, AstNode, Expr, MemoryRegion, OutputSection, RegionAlias};
+use syntax::ast::{AstNode, Expr, MemoryRegion, OutputSection, RegionAlias};
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::docs::{self, DocKind};
+use crate::eval::symbol_value;
 use crate::known_symbols::lookup_known;
+use crate::model::{assignment_of, defining_node};
 use crate::{eval, region_bounds, Analysis, Def, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -176,7 +178,7 @@ fn symbol_hover(an: &Analysis, file: FileId, name: &str, defs: &[&Def]) -> Strin
         .collect();
     parts.push(code_block(&lines.join("\n")));
     if let [def] = defs {
-        if let Some(value) = symbol_value(an, file, def) {
+        if let Some(value) = symbol_value(an, file, &def.name) {
             let note = if is_provide(an, def) {
                 " (PROVIDE default (an object file may override it))"
             } else {
@@ -196,18 +198,6 @@ fn symbol_hover(an: &Analysis, file: FileId, name: &str, defs: &[&Def]) -> Strin
     parts.join("\n\n")
 }
 
-/// The assignment that defines `def`.
-fn assignment_of(an: &Analysis, def: &Def) -> Option<Assignment> {
-    let root = an.parse(def.file).syntax_node();
-    let token = root
-        .token_at_offset(def.name_range.start())
-        .right_biased()?;
-    token
-        .parent_ancestors()
-        .find(|n| n.kind() == ASSIGNMENT)
-        .and_then(Assignment::cast)
-}
-
 fn is_provide(an: &Analysis, def: &Def) -> bool {
     assignment_of(an, def)
         .and_then(|a| a.syntax().parent())
@@ -216,16 +206,8 @@ fn is_provide(an: &Analysis, def: &Def) -> bool {
         .is_some_and(|t| matches!(t.text(), "PROVIDE" | "PROVIDE_HIDDEN"))
 }
 
-fn symbol_value(an: &Analysis, file: FileId, def: &Def) -> Option<u64> {
-    let assignment = assignment_of(an, def)?;
-    if assignment.op()?.kind() != EQ {
-        return None;
-    }
-    eval(an, file, &assignment.value()?)
-}
-
 fn region_hover(an: &Analysis, file: FileId, def: &Def) -> String {
-    let node = defining_node(an, def, |k| matches!(k, MEMORY_REGION | REGION_ALIAS_CMD));
+    let node = defining_node(an, def);
     let mut parts = vec![code_block(&first_line(&def_text(an, def)))];
     if let Some(node) = node {
         if let Some(region) = MemoryRegion::cast(node.clone()) {
@@ -251,7 +233,7 @@ fn section_hover(an: &Analysis, def: &Def) -> String {
     let header_end = text.find([':', '{']).unwrap_or(text.len());
     let header = first_line(text[..header_end].trim());
     let mut parts = vec![code_block(&header)];
-    let section = defining_node(an, def, |k| k == OUTPUT_SECTION).and_then(OutputSection::cast);
+    let section = defining_node(an, def).and_then(OutputSection::cast);
     if let Some(section) = section {
         if let Some(region) = section.region() {
             parts.push(format!("region `>{}`", region.text()));
@@ -261,19 +243,6 @@ fn section_hover(an: &Analysis, def: &Def) -> String {
         }
     }
     parts.join("\n\n")
-}
-
-/// The innermost node around the name of `def` whose kind satisfies `pred`.
-fn defining_node(
-    an: &Analysis,
-    def: &Def,
-    pred: impl Fn(SyntaxKind) -> bool,
-) -> Option<SyntaxNode> {
-    let root = an.parse(def.file).syntax_node();
-    let token = root
-        .token_at_offset(def.name_range.start())
-        .right_biased()?;
-    token.parent_ancestors().find(|n| pred(n.kind()))
 }
 
 fn def_text(an: &Analysis, def: &Def) -> String {

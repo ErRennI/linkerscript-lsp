@@ -210,7 +210,7 @@ fn division_is_signed() {
 fn symbol_cycle_is_none() {
     let (an, file, _) = fixture("a = b;\nb = a;\n");
     let model = an.model(file);
-    assert_eq!(model.defs.len(), 2);
+    assert_eq!(model.defs().len(), 2);
     assert_eq!(ev("a = b;\nb = a;\n", "a"), None);
     assert_eq!(ev("a = a + 1;\n", "a"), None);
 }

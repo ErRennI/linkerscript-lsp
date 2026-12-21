@@ -160,9 +160,10 @@ impl File {
     }
 }
 
-/// Statements written the same at the top level and inside blocks, which
-/// a fragment may start with.
-const BLOCK_STATEMENTS: &[&str] = &["INCLUDE", "PROVIDE", "PROVIDE_HIDDEN", "HIDDEN", "ASSERT"];
+/// Statements written the same at the top level, directly in `SECTIONS`
+/// and in output section bodies, which a fragment may start with.
+pub(crate) const BLOCK_STATEMENTS: &[&str] =
+    &["PROVIDE", "PROVIDE_HIDDEN", "HIDDEN", "ASSERT", "INCLUDE"];
 
 /// Whether the first token of `root`, comments aside, is the keyword of a
 /// top-level command, such as `SECTIONS` or `ENTRY`, other than one of
