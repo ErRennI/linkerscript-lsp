@@ -214,7 +214,14 @@ fn undefined_phdr() {
     let (d, covered) = only(text, "undefined-phdr");
     assert_eq!(d.severity, Severity::Error);
     assert_eq!(covered, "data");
-    assert_eq!(d.message, "segment `data` is not defined in `PHDRS`");
+    // GNU ld 2.42 links such a script only if every section placed in the
+    // segment ends up empty: `section `.data' assigned to non-existent phdr
+    // `data'` otherwise.
+    assert_eq!(
+        d.message,
+        "segment `data` is not defined in `PHDRS`; ld stops with an error unless every \
+         section placed in it ends up empty"
+    );
     // GNU ld rejects a segment name also without any `PHDRS`.
     assert_codes("SECTIONS { .t : {} :text }", &["undefined-phdr"]);
 }
@@ -322,6 +329,13 @@ fn overlap() {
 fn touching_not_overlap() {
     assert_codes("MEMORY{A:o=0,l=0x100 B:o=0x100,l=0x100}", &[]);
     assert_codes("MEMORY{A:o=0,l=0 B:o=0,l=0x100}", &[]);
+}
+
+#[test]
+fn an_empty_region_overlaps_nothing() {
+    // An empty region holds no address, wherever it is.
+    let text = "MEMORY { Z : ORIGIN = 0x80, LENGTH = 0\n A : ORIGIN = 0, LENGTH = 0x100 }\n";
+    assert_codes(text, &[]);
 }
 
 #[test]
@@ -748,7 +762,6 @@ fn invalid_number_that_ld_reads() {
         ("08", "0"),
         ("019", "1"),
         ("0x", "0"),
-        ("12x", "0x12"),
         ("8o", "0"),
         ("1Ad", "1"),
         ("2b", "0"),
@@ -786,7 +799,7 @@ fn invalid_number_that_ld_rejects() {
 #[test]
 fn valid_numbers_and_names_with_digits() {
     assert_codes(
-        "x = 0x10K + 1Fh + 101b + 017 + 4M + 0;\n\
+        "x = 0x10K + 1Fh + 101b + 017 + 4M + 0 + 12x + 1FX;\n\
          OUTPUT_ARCH(i386:x86-64)\n\
          SECTIONS { .t : { 2ndfile.o(.text) *(.text.1x) } }\n",
         &[],

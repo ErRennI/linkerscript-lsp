@@ -27,8 +27,8 @@ const MAX_ALIAS_HOPS: u32 = 8;
 /// - a leading `0` and octal digits (`0`, `00`, `017`), optionally
 ///   followed by `K`/`M`;
 /// - decimal digits (not starting with `0`), optionally followed by `K`/`M`;
-/// - digits and a base suffix: `h` hexadecimal (`1Fh`), `o` octal, `b`
-///   binary, `d` decimal; no `K`/`M` after it.
+/// - digits and a base suffix: `h` or `x` hexadecimal (`1Fh`, `1Fx`), `o`
+///   octal, `b` binary, `d` decimal; no `K`/`M` after it.
 ///
 /// Nothing else is accepted: no sign, `_`, `0b` prefix or fractions.
 pub fn parse_number(text: &str) -> Option<u64> {
@@ -59,9 +59,19 @@ pub fn parse_number(text: &str) -> Option<u64> {
     value.checked_mul(scale)
 }
 
+/// `value` read as a signed number, as ld reads both sides of `/` and
+/// `%`. Comparisons and `>>` are unsigned in ld.
+fn signed(value: u64) -> i64 {
+    value as i64
+}
+
+fn unsigned(value: i64) -> u64 {
+    value as u64
+}
+
 fn suffix_radix(c: u8) -> Option<u32> {
     match c {
-        b'h' | b'H' => Some(16),
+        b'h' | b'H' | b'x' | b'X' => Some(16),
         b'o' | b'O' => Some(8),
         b'b' | b'B' => Some(2),
         b'd' | b'D' => Some(10),
@@ -177,8 +187,10 @@ impl<'a> Evaluator<'a> {
             PLUS => lhs.checked_add(rhs),
             MINUS => lhs.checked_sub(rhs),
             STAR => lhs.checked_mul(rhs),
-            SLASH => lhs.checked_div(rhs),
-            PERCENT => lhs.checked_rem(rhs),
+            // Signed, as in ld; the quotient of the smallest value by -1
+            // does not fit (ld itself crashes on it).
+            SLASH => signed(lhs).checked_div(signed(rhs)).map(unsigned),
+            PERCENT => signed(lhs).checked_rem(signed(rhs)).map(unsigned),
             SHL => {
                 let shifted = lhs.checked_shl(u32::try_from(rhs).ok()?)?;
                 // Bits shifted out would be a silent overflow.

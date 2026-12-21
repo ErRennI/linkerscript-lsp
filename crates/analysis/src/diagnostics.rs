@@ -129,7 +129,11 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
                 severity,
                 "undefined-phdr",
                 if maybe.is_empty() {
-                    format!("segment `{}` is not defined in `PHDRS`", r.name)
+                    format!(
+                        "segment `{}` is not defined in `PHDRS`; ld stops with an error \
+                         unless every section placed in it ends up empty",
+                        r.name
+                    )
                 } else {
                     format!("segment `{}` is not defined{maybe}", r.name)
                 },
@@ -470,7 +474,7 @@ fn overlaps(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>
         }
         let overlapped: Vec<String> = regions[..i]
             .iter()
-            .filter(|&&(other, s, e)| other.name != def.name && s < end && start < e)
+            .filter(|&&(other, s, e)| other.name != def.name && s != e && s < end && start < e)
             .map(|&(other, s, e)| format!("`{}` ({s:#x}..{e:#x})", other.name))
             .collect();
         if !overlapped.is_empty() {

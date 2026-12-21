@@ -30,6 +30,11 @@ fn numbers() {
     assert_eq!(parse_number("101b"), Some(5));
     assert_eq!(parse_number("17o"), Some(15));
     assert_eq!(parse_number("10d"), Some(10));
+    // GNU ld 2.42 gives `1Fx` the value 0x1f and `12x` 0x12 (checked
+    // with nm): `x` is a base suffix as `h` is.
+    assert_eq!(parse_number("1Fx"), Some(0x1f));
+    assert_eq!(parse_number("1FX"), Some(0x1f));
+    assert_eq!(parse_number("12x"), Some(0x12));
     assert_eq!(parse_number("512K"), Some(524288));
     assert_eq!(parse_number("2M"), Some(2097152));
     assert_eq!(parse_number("0x10K"), Some(16384));
@@ -42,8 +47,8 @@ fn numbers() {
 #[test]
 fn invalid_numbers() {
     for text in [
-        "", "0x", "08", "09", "0b101", "1_000", "12x", "8o", "2b", "1Fhk", "Fh", "K", "0xGG",
-        "10hK", "-1", "1.5", "0x1h",
+        "", "0x", "08", "09", "0b101", "1_000", "8o", "2b", "1Fhk", "Fh", "K", "0xGG", "10hK",
+        "-1", "1.5", "0x1h", "0x1x", "1FxK",
     ] {
         assert_eq!(parse_number(text), None, "{text:?}");
     }
@@ -182,6 +187,23 @@ fn div_by_zero_is_none() {
     assert_eq!(ev("", "10 % 0"), None);
     assert_eq!(ev("", "10 / 3"), Some(3));
     assert_eq!(ev("", "10 % 3"), Some(1));
+}
+
+#[test]
+fn division_is_signed() {
+    // The values GNU ld 2.42 gives these (checked with nm): `/` and `%`
+    // are signed, comparisons and `>>` unsigned.
+    let neg = |v: i64| Some(v as u64);
+    assert_eq!(ev("", "-1 / 2"), Some(0));
+    assert_eq!(ev("", "-7 / 2"), neg(-3));
+    assert_eq!(ev("", "7 / -2"), neg(-3));
+    assert_eq!(ev("", "-7 % 3"), neg(-1));
+    assert_eq!(ev("", "7 % -3"), Some(1));
+    assert_eq!(ev("", "-7 % -3"), neg(-1));
+    assert_eq!(ev("", "-8 >> 1"), Some(0x7fff_ffff_ffff_fffc));
+    assert_eq!(ev("", "-1 < 1"), Some(0));
+    // ld crashes on this one.
+    assert_eq!(ev("", "0x8000000000000000 / -1"), None);
 }
 
 #[test]
