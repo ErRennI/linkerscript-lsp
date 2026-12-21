@@ -18,9 +18,6 @@ pub struct Token {
 /// The byte order mark, which some editors write at the start of a file.
 const BOM: char = '\u{feff}';
 
-/// GNU ld reads `\\` as part of a name everywhere, as it does `_`, `.`
-/// and `$`: in symbols, file names and patterns (where it escapes the
-/// next character).
 /// Whitespace as GNU ld reads it. Other spacing characters, such as a form
 /// feed or a no-break space, start no token: ld ignores them with a
 /// warning, as it does `@`.
@@ -28,6 +25,9 @@ fn is_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
+/// GNU ld reads `\\` as part of a name everywhere, as it does `_`, `.`
+/// and `$`: in symbols, file names and patterns (where it escapes the
+/// next character).
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || matches!(c, '_' | '.' | '$' | '\\')
 }
@@ -87,23 +87,26 @@ struct Before {
     last: Option<SyntaxKind>,
     /// Whether `/*` would continue a name after a number here: the number
     /// comes right after a `/`, in a run of tokens written without spaces
-    /// that has a name or a wildcard, as in `build/2`.
+    /// that is a path, as in `build/2` or `*/1`.
     path_number: bool,
     /// Whether the tokens since the last one that cannot be part of a path
-    /// (whitespace, say) include a name or a wildcard, as `build/` does.
-    run_has_word: bool,
+    /// make a path so far: a name, or a wildcard right before a `/`, then
+    /// only names, numbers and `/`. An operator such as `*`, `-` or `+`
+    /// ends the run, as it ends a name for ld in an expression, so the `/*`
+    /// in `2*3/4/*c*/` still opens a comment.
+    run_is_path: bool,
 }
-
-/// Tokens that can be part of a path such as `out/1/2` or `*/lib[ab]`.
-const PATH_KINDS: &[SyntaxKind] = &[
-    IDENT, NUMBER, SLASH, STAR, QUESTION, L_BRACK, R_BRACK, MINUS, PLUS, TILDE,
-];
 
 impl Before {
     fn push(&mut self, kind: SyntaxKind) {
-        self.path_number = kind == NUMBER && self.last == Some(SLASH) && self.run_has_word;
-        self.run_has_word = PATH_KINDS.contains(&kind)
-            && (self.run_has_word || matches!(kind, IDENT | STAR | QUESTION | R_BRACK));
+        self.path_number = kind == NUMBER && self.last == Some(SLASH) && self.run_is_path;
+        self.run_is_path = match kind {
+            IDENT => true,
+            // `*/`, `?/` and `]/` only occur in paths.
+            SLASH if matches!(self.last, Some(STAR | QUESTION | R_BRACK)) => true,
+            NUMBER | SLASH => self.run_is_path,
+            _ => false,
+        };
         self.last = Some(kind);
     }
 }
@@ -293,6 +296,32 @@ mod tests {
             [STAR, SLASH, NUMBER, SLASH, NUMBER, SLASH, STAR, IDENT]
         );
         assert_eq!(kinds("4/2/*c*/"), [NUMBER, SLASH, NUMBER, COMMENT]);
+        assert_eq!(
+            kinds("lib[ab]/2/*.o"),
+            [IDENT, L_BRACK, IDENT, R_BRACK, SLASH, NUMBER, SLASH, STAR, IDENT]
+        );
+        // An operator ends a path, as it ends a name for ld in an
+        // expression: these `/*` open comments.
+        assert_eq!(
+            kinds("2*3/4/*c*/"),
+            [NUMBER, STAR, NUMBER, SLASH, NUMBER, COMMENT]
+        );
+        assert_eq!(
+            kinds("a*8/2/*c*/"),
+            [IDENT, STAR, NUMBER, SLASH, NUMBER, COMMENT]
+        );
+        assert_eq!(
+            kinds("a-1/2/*c*/"),
+            [IDENT, MINUS, NUMBER, SLASH, NUMBER, COMMENT]
+        );
+        assert_eq!(
+            kinds("1+a+4/2/*c*/"),
+            [NUMBER, PLUS, IDENT, PLUS, NUMBER, SLASH, NUMBER, COMMENT]
+        );
+        assert_eq!(
+            kinds("2 *3/4/*c*/"),
+            [NUMBER, WHITESPACE, STAR, NUMBER, SLASH, NUMBER, COMMENT]
+        );
         assert_eq!(kinds("a-2/*c*/"), [IDENT, MINUS, NUMBER, COMMENT]);
         assert_eq!(
             kinds("(a)/2/*c*/"),
