@@ -40,6 +40,13 @@ pub struct LineIndex<'a> {
     encoding: PositionEncoding,
     /// The offset of the start of each line; the first is 0.
     line_starts: Vec<TextSize>,
+    /// With UTF-16, where each character starts that takes fewer units
+    /// than bytes (each non-ASCII one), in order; empty with UTF-8.
+    wide_chars: Vec<TextSize>,
+    /// How many units fewer than bytes the characters of `wide_chars`
+    /// before each index take together; one more entry than `wide_chars`.
+    /// So a position costs no count over a long line.
+    fewer_units: Vec<u32>,
 }
 
 impl<'a> LineIndex<'a> {
@@ -52,11 +59,31 @@ impl<'a> LineIndex<'a> {
                 line_starts.push(TextSize::from(i as u32 + 1));
             }
         }
+        let mut wide_chars = Vec::new();
+        let mut fewer_units = vec![0];
+        if encoding == PositionEncoding::Utf16 && !text.is_ascii() {
+            let mut total = 0;
+            for (i, c) in text.char_indices().filter(|(_, c)| !c.is_ascii()) {
+                wide_chars.push(TextSize::from(i as u32));
+                total += (c.len_utf8() - c.len_utf16()) as u32;
+                fewer_units.push(total);
+            }
+        }
         LineIndex {
             text,
             encoding,
             line_starts,
+            wide_chars,
+            fewer_units,
         }
+    }
+
+    /// How many units of the encoding the text from `start` to `end`, both
+    /// at the start of a character, takes.
+    fn units_between(&self, start: TextSize, end: TextSize) -> u32 {
+        let fewer_before =
+            |offset: TextSize| self.fewer_units[self.wide_chars.partition_point(|&c| c < offset)];
+        u32::from(end - start) - (fewer_before(end) - fewer_before(start))
     }
 
     pub fn text(&self) -> &'a str {
@@ -69,10 +96,7 @@ impl<'a> LineIndex<'a> {
         let offset = self.char_start(offset);
         let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
         let start = self.line_starts[line];
-        let character = self
-            .encoding
-            .width(&self.text[TextRange::new(start, offset)]);
-        Position::new(line as u32, character)
+        Position::new(line as u32, self.units_between(start, offset))
     }
 
     /// The offset of `position`, never failing on positions a stale client
@@ -106,8 +130,7 @@ impl<'a> LineIndex<'a> {
 
     /// How many units of the encoding `range` takes.
     pub fn width(&self, range: TextRange) -> u32 {
-        let range = TextRange::new(self.char_start(range.start()), self.char_start(range.end()));
-        self.encoding.width(&self.text[range])
+        self.units_between(self.char_start(range.start()), self.char_start(range.end()))
     }
 
     /// `offset` within the text, moved back to the start of the character
@@ -193,6 +216,32 @@ mod tests {
         }
         // `\r\n` is one line break: its `\n` is still on the line of `b`.
         assert_eq!(index.position(TextSize::from(4)), Position::new(1, 2));
+    }
+
+    #[test]
+    fn positions_count_the_units_from_the_line_start() {
+        let text = "a ğ\r\n🙂 b\ncç🙂d\re\u{feff}\n\nü";
+        for encoding in [PositionEncoding::Utf16, PositionEncoding::Utf8] {
+            let index = LineIndex::new(text, encoding);
+            for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                // The breaks before `offset`; a `\r` of `\r\n` is none.
+                let breaks: Vec<usize> = text[..offset]
+                    .match_indices(['\n', '\r'])
+                    .filter(|&(i, m)| !(m == "\r" && text[i + 1..].starts_with('\n')))
+                    .map(|(i, _)| i)
+                    .collect();
+                let line_start = breaks.last().map_or(0, |i| i + 1);
+                let width = encoding.width(&text[line_start..offset]);
+                let expected = Position::new(breaks.len() as u32, width);
+                let offset = TextSize::from(offset as u32);
+                assert_eq!(index.position(offset), expected, "{offset:?} {encoding:?}");
+                // Between the `\r` and `\n` of a line break, the position
+                // is that of the `\r`.
+                if !text[..usize::from(offset)].ends_with('\r') {
+                    assert_eq!(index.offset(expected), offset, "{expected:?} {encoding:?}");
+                }
+            }
+        }
     }
 
     #[test]

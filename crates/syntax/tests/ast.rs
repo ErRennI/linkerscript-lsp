@@ -187,6 +187,41 @@ fn ast_exprs() {
 }
 
 #[test]
+fn ast_operator_chains() {
+    let s = script("x = a - b + c;");
+    let Item::Assignment(a) = s.items().next().unwrap() else {
+        panic!()
+    };
+    let Some(Expr::Bin(bin)) = a.value() else {
+        panic!()
+    };
+    let Some(Expr::NameRef(first)) = bin.lhs() else {
+        panic!()
+    };
+    assert_eq!(first.text(), "a");
+    let ops: Vec<(SyntaxKind, String)> = bin
+        .ops()
+        .into_iter()
+        .map(|(op, operand)| (op.kind(), operand.unwrap().syntax().text().to_string()))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            (SyntaxKind::MINUS, "b".to_string()),
+            (SyntaxKind::PLUS, "c".to_string())
+        ]
+    );
+    // A missing operand is `None`.
+    let bin = parse("x = a + b - ;")
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::BinExpr::cast)
+        .unwrap();
+    let missing: Vec<bool> = bin.ops().iter().map(|(_, e)| e.is_none()).collect();
+    assert_eq!(missing, [false, true]);
+}
+
+#[test]
 fn ast_include_and_region_alias() {
     let s = script("INCLUDE ../x/mem.ld\nINCLUDE \"quoted.ld\"\nREGION_ALIAS(\"TEXT\", ROM)");
     let items: Vec<_> = s.items().collect();

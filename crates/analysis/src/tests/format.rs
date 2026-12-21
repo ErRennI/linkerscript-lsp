@@ -197,6 +197,29 @@ fn format_keeps_hash_comments_ending_their_lines() {
 }
 
 #[test]
+fn format_unary_plus_and_operator_chains() {
+    check(
+        "x = + 1;y = 3+ +4;z = -+5;v = + (1+2)*3;w = 1+2-3*4*5+6;\n\
+         SECTIONS{.text +0x10:{*(.text)}=+0x90 /DISCARD/ : { *(.comment) }}",
+        expect![[r#"
+            x = +1;
+            y = 3 + +4;
+            z = -+5;
+            v = +(1 + 2) * 3;
+            w = 1 + 2 - 3 * 4 * 5 + 6;
+            SECTIONS {
+                .text +0x10 : {
+                    *(.text)
+                } = +0x90
+                /DISCARD/ : {
+                    *(.comment)
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
 fn format_keeps_a_byte_order_mark() {
     let (mut an, file, _) = fixture("\u{feff}ENTRY(main)   x = 1;");
     assert_eq!(

@@ -476,6 +476,76 @@ fn long_left_assoc_chain_does_not_overflow() {
 }
 
 #[test]
+fn left_assoc_chains_are_one_node() {
+    // GNU ld 2.42 links scripts with chains of 100 000 terms; a chain of
+    // operators of the same precedence is one node, which costs no depth.
+    let chain = format!("a = 1{};", " + 1".repeat(20_000));
+    assert_no_errors(&chain);
+    let root = parse(&chain).syntax_node();
+    let bins = root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::BIN_EXPR)
+        .count();
+    assert_eq!(bins, 1);
+    assert_no_errors(&format!("a = 1{};", " - 2 * 3 + x / 4".repeat(20_000)));
+    // Each precedence level is a node of its own.
+    assert_eq!(
+        node_texts("a = 1 + 2 * 3 * 4 - 5 << 6;", SyntaxKind::BIN_EXPR),
+        ["1 + 2 * 3 * 4 - 5 << 6", "1 + 2 * 3 * 4 - 5", "2 * 3 * 4"]
+    );
+}
+
+#[test]
+fn unary_plus() {
+    // In GNU ld's grammar; ld 2.42 links all of these.
+    for s in [
+        "x = +1;",
+        "y = + + 2;",
+        "z = 3 + + 4;",
+        "w = -+5;",
+        "v = +(1 + 2) * 3;",
+        "SECTIONS { .text +0x10 : { *(.text) } =+0x90 }",
+    ] {
+        assert_no_errors(s);
+    }
+    assert_eq!(node_texts("x = +1;", SyntaxKind::PREFIX_EXPR), ["+1"]);
+    assert_eq!(
+        node_texts("SECTIONS { .text +0x10 : { } }", SyntaxKind::SECTION_ADDR),
+        ["+0x10"]
+    );
+}
+
+#[test]
+fn fill_expression_ends_before_discard() {
+    // GNU ld reads `/DISCARD/` as one token even in an expression, so a
+    // fill expression ends before it; ld 2.42 links these.
+    for s in [
+        "SECTIONS { .text : { *(.text) } =0x90 /DISCARD/ : { *(.comment) } }",
+        "SECTIONS { .text : { *(.text) } =0x90/DISCARD/ : { *(.comment) } }",
+        "SECTIONS { .text : { } :text = 0x90 /DISCARD/ : { } }",
+    ] {
+        assert_no_errors(s);
+        assert_eq!(
+            node_texts(s, SyntaxKind::OUTPUT_SECTION).len(),
+            2,
+            "{}",
+            debug_tree(s)
+        );
+    }
+    assert_eq!(
+        node_texts(
+            "SECTIONS { .text : { } =0x90 /DISCARD/ : { } }",
+            SyntaxKind::FILL_EXPR
+        ),
+        ["=0x90"]
+    );
+    // `x = 4 /DISCARD/ 2;` is a syntax error for ld too.
+    assert!(!parse("x = 4 /DISCARD/ 2;").errors().is_empty());
+    // Division goes on as before.
+    assert_no_errors("x = a /DISCARDED/ 2; y = 4 / DISCARD / 2;");
+}
+
+#[test]
 fn moderate_nesting_is_fine() {
     let text = format!("a = {}1{};", "(".repeat(200), ")".repeat(200));
     assert_no_errors(&text);

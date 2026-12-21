@@ -132,6 +132,12 @@ fn hover_expression_value() {
     assert_eq!(shown, "+");
     assert!(md.contains("= 0x1004"), "{md}");
     assert_eq!(at("x = . $0+ 4;"), None);
+    // An operator of a chain shows the value of the whole chain.
+    let (shown, md) = at("x = 1 $0+ 2 - 3 + 4;").unwrap();
+    assert_eq!(shown, "+");
+    assert!(md.contains("= 0x4"), "{md}");
+    let (_, md) = at("x = $0+5;").unwrap();
+    assert!(md.contains("= 0x5"), "{md}");
 }
 
 #[test]

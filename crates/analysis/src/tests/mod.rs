@@ -1,4 +1,5 @@
 mod completion;
+mod deep;
 mod diagnostics;
 mod eval;
 mod folding;

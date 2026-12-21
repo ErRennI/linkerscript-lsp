@@ -698,6 +698,59 @@ fn every_feature_answers() {
 }
 
 #[test]
+fn long_operator_chain_on_the_server_thread() {
+    // GNU ld 2.42 links scripts with chains of 100 000 terms. Every request
+    // runs where the server runs the analysis, in this (debug) build.
+    let (mut client, _) = Client::start(json!({}));
+    let terms = 20_000;
+    let text = format!(
+        "x = 1{};\ny = x;\nSECTIONS {{\n    .text : {{\n        *(.text)\n    }}\n}}\n",
+        " + 1".repeat(terms - 1)
+    );
+    client.open(URI, &text);
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    let document = json!({ "textDocument": { "uri": URI } });
+    let middle = 4 * (terms as u32 / 2) + 2;
+    let hover = client.request("textDocument/hover", at(URI, 0, middle));
+    let value = hover["contents"]["value"].as_str().unwrap();
+    assert!(value.contains(&format!("= {terms:#x}")), "{value}");
+    let edits = client.request("textDocument/formatting", {
+        let mut params = document.clone();
+        params["options"] = json!({ "tabSize": 4, "insertSpaces": true });
+        params
+    });
+    assert_eq!(edits, json!([]));
+    let tokens = client.request("textDocument/semanticTokens/full", document.clone());
+    // Every term and operator, five numbers each.
+    assert!(tokens["data"].as_array().unwrap().len() > 5 * (2 * terms - 1));
+    for method in ["textDocument/foldingRange", "textDocument/documentSymbol"] {
+        client.request(method, document.clone());
+    }
+    client.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": { "start": position(0, 0), "end": position(8, 0) }
+        }),
+    );
+    for (line, character) in [(0, middle), (0, middle + 2), (1, 4), (8, 0)] {
+        for method in [
+            "textDocument/completion",
+            "textDocument/signatureHelp",
+            "textDocument/definition",
+            "textDocument/prepareRename",
+        ] {
+            client.request(method, at(URI, line, character));
+        }
+    }
+    let mut params = at(URI, 1, 4);
+    params["context"] = json!({ "includeDeclaration": true });
+    let references = client.request("textDocument/references", params);
+    assert_eq!(references.as_array().unwrap().len(), 2);
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
+}
+
+#[test]
 fn stale_positions_do_not_crash() {
     let (mut client, _) = Client::start(json!({}));
     client.open(URI, FEATURES);

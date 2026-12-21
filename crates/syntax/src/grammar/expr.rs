@@ -97,29 +97,39 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
     Some(lhs)
 }
 
-/// Binary operators binding at least as tightly as `min_bp`.
+/// Binary operators binding at least as tightly as `min_bp`. A run of
+/// operators of one binding power, such as `a - b + c`, is one `BIN_EXPR`
+/// holding all of their operands, applied from left to right: a long chain
+/// costs neither stack nor depth in the tree. The loop takes each binding
+/// power at most once, from the highest down, as an operator binding more
+/// tightly than the run is taken by the operand before it.
 fn binary(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
     let mut lhs = operand(p)?;
-    // Each link of a left-associative chain nests one level in the tree.
-    let mut entered = 0;
-    while let Some(bp) = infix_bp(p.current()) {
-        if bp < min_bp {
-            break;
-        }
-        if !p.enter() {
-            skip_too_deep(p);
-            break;
-        }
+    while let Some(bp) = infix_here(p).filter(|&bp| bp >= min_bp) {
         let m = lhs.precede(p);
-        p.bump_any();
-        expr_bp(p, bp + 1);
+        while infix_here(p) == Some(bp) {
+            p.bump_any();
+            expr_bp(p, bp + 1);
+        }
         lhs = m.complete(p, BIN_EXPR);
-        entered += 1;
-    }
-    for _ in 0..entered {
-        p.leave();
     }
     Some(lhs)
+}
+
+/// The binding power of the binary operator here, if one is here. GNU ld
+/// reads `/DISCARD/` as one token even in an expression, which it ends, as
+/// in `=0x90 /DISCARD/ : { ... }` after the fill pattern of a section.
+fn infix_here(p: &Parser) -> Option<u8> {
+    let discard = p.at(SLASH)
+        && p.nth(1) == IDENT
+        && p.nth_text(1) == "DISCARD"
+        && p.nth_joined(1)
+        && p.nth(2) == SLASH
+        && p.nth_joined(2);
+    if discard {
+        return None;
+    }
+    infix_bp(p.current())
 }
 
 /// Prefix operators and an atom; `None` after reporting a missing operand.
@@ -128,7 +138,7 @@ fn operand(p: &mut Parser) -> Option<CompletedMarker> {
     // costs no stack.
     let mut prefixes = Vec::new();
     let mut too_deep = false;
-    while p.at_any(&[MINUS, BANG, TILDE]) {
+    while p.at_any(&[MINUS, PLUS, BANG, TILDE]) {
         if !p.enter() {
             too_deep = true;
             skip_too_deep(p);

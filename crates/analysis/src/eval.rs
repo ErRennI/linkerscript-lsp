@@ -131,6 +131,7 @@ impl<'a> Evaluator<'a> {
             Expr::Prefix(p) => {
                 let value = self.eval(&p.operand()?)?;
                 match p.op()?.kind() {
+                    SyntaxKind::PLUS => Some(value),
                     SyntaxKind::MINUS => Some(value.wrapping_neg()),
                     SyntaxKind::TILDE => Some(!value),
                     SyntaxKind::BANG => Some(u64::from(value == 0)),
@@ -152,10 +153,18 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The value of a chain of operators, applied from left to right.
     fn binary(&mut self, b: &BinExpr) -> Option<u64> {
+        let mut value = self.eval(&b.lhs()?);
+        for (op, rhs) in b.ops() {
+            value = self.apply(op.kind(), value, rhs.as_ref()?);
+        }
+        value
+    }
+
+    /// `lhs op rhs`, where `lhs` may be unknown.
+    fn apply(&mut self, op: SyntaxKind, lhs: Option<u64>, rhs: &Expr) -> Option<u64> {
         use SyntaxKind::*;
-        let op = b.op()?.kind();
-        let lhs = self.eval(&b.lhs()?);
         // `&&` and `||` are decided by the left side alone in some cases.
         match (op, lhs) {
             (AMP2, Some(0)) => return Some(0),
@@ -163,7 +172,7 @@ impl<'a> Evaluator<'a> {
             _ => {}
         }
         let lhs = lhs?;
-        let rhs = self.eval(&b.rhs()?)?;
+        let rhs = self.eval(rhs)?;
         match op {
             PLUS => lhs.checked_add(rhs),
             MINUS => lhs.checked_sub(rhs),

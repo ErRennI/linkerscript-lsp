@@ -77,9 +77,10 @@ pub enum SyntaxKind {
     ERROR_NODE,
     /// A name-like word: a quoted string or adjacent tokens such as `/usr/lib/crt1.o`.
     NAME,
-    /// `lhs op rhs`.
+    /// `a op b op c ...`: operands and binary operators of one precedence,
+    /// applied from left to right.
     BIN_EXPR,
-    /// `- ! ~` followed by an operand.
+    /// `- + ! ~` followed by an operand.
     PREFIX_EXPR,
     /// `cond ? then : else`.
     TERNARY_EXPR,

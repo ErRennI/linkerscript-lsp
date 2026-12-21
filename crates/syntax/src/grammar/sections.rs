@@ -205,7 +205,7 @@ fn section_name(p: &mut Parser) {
 }
 
 fn at_expr_start(p: &Parser) -> bool {
-    p.at_any(&[IDENT, NUMBER, L_PAREN, MINUS, BANG, TILDE])
+    p.at_any(&[IDENT, NUMBER, L_PAREN, MINUS, PLUS, BANG, TILDE])
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr

@@ -1089,3 +1089,29 @@ fn byte_order_mark_is_a_warning() {
     assert_eq!(covered, "\u{feff}");
     assert!(d.message.contains("byte order mark"), "{}", d.message);
 }
+
+#[test]
+fn unary_plus_and_operator_chains_are_fine() {
+    // GNU ld 2.42 links all of these.
+    let text = format!(
+        "x = +1;\ny = + + 2;\nz = 3 + + 4;\nw = -+5;\nv = +(1 + 2) * 3;\n\
+         c = 1{};\n\
+         SECTIONS {{ .text +0x10 : {{ *(.text) }} =+0x90 }}\n",
+        " + 1".repeat(20_000)
+    );
+    assert_eq!(diags(&text), []);
+}
+
+#[test]
+fn fill_expression_ends_before_discard() {
+    // GNU ld 2.42 links these: it reads `/DISCARD/` as one token, also
+    // right after an expression.
+    for text in [
+        "SECTIONS { .text : { *(.text) } =0x90 /DISCARD/ : { *(.comment) } }",
+        "SECTIONS { .text : { *(.text) } =0x90/DISCARD/ : { *(.comment) } }",
+        "PHDRS { text PT_LOAD; }\n\
+         SECTIONS { .text : { *(.text) } :text = 0x90 /DISCARD/ : { *(.comment) } }",
+    ] {
+        assert_eq!(diags(text), [], "{text}");
+    }
+}

@@ -55,6 +55,29 @@ fn invalid_numbers() {
 }
 
 #[test]
+fn operator_chains_apply_from_left_to_right() {
+    assert_eq!(ev("", "10 - 2 - 3"), Some(5));
+    assert_eq!(ev("", "1 + 2 - 3 + 4"), Some(4));
+    assert_eq!(ev("", "2 * 3 + 4 * 5 - 6 / 2"), Some(23));
+    assert_eq!(ev("", "64 / 4 / 2"), Some(8));
+    assert_eq!(ev("", "1 << 2 << 3"), Some(32));
+    assert_eq!(ev("", "0 && x && y"), Some(0));
+    assert_eq!(ev("", "1 || x || y"), Some(1));
+    assert_eq!(ev("", "1 + x + 2"), None);
+    assert_eq!(ev("", &format!("0{}", " + 1".repeat(20_000))), Some(20_000));
+}
+
+#[test]
+fn unary_plus_is_the_value() {
+    // As GNU ld 2.42 computes them (checked with nm).
+    assert_eq!(ev("", "+1"), Some(1));
+    assert_eq!(ev("", "+ + 2"), Some(2));
+    assert_eq!(ev("", "3 + + 4"), Some(7));
+    assert_eq!(ev("", "-+5"), Some(0xffff_ffff_ffff_fffb));
+    assert_eq!(ev("", "+(1 + 2) * 3"), Some(9));
+}
+
+#[test]
 fn comments_and_invalid_characters_are_skipped() {
     // As GNU ld 2.42 reads them (checked with nm).
     assert_eq!(ev("", "1 + # 2 junk ) (\n 3"), Some(4));

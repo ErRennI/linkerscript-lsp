@@ -421,7 +421,10 @@ impl Literal {
     }
 }
 
+/// A chain of binary operators of one precedence and their operands, as
+/// `a - b + c`. They apply from left to right: `(a - b) + c`.
 impl BinExpr {
+    /// The first operand.
     pub fn lhs(&self) -> Option<Expr> {
         let op = self.op()?;
         self.0
@@ -430,12 +433,32 @@ impl BinExpr {
             .find_map(Expr::cast)
     }
 
+    /// The operand after the first operator.
     pub fn rhs(&self) -> Option<Expr> {
         expr_after(&self.0, &self.op()?)
     }
 
+    /// The first operator.
     pub fn op(&self) -> Option<SyntaxToken> {
         operator(&self.0)
+    }
+
+    /// Every operator, in order, with the operand after it (`None` where
+    /// it is missing).
+    pub fn ops(&self) -> Vec<(SyntaxToken, Option<Expr>)> {
+        let mut ops: Vec<(SyntaxToken, Option<Expr>)> = Vec::new();
+        for element in self.0.children_with_tokens() {
+            match element {
+                rowan::NodeOrToken::Token(t) if !t.kind().is_trivia() => ops.push((t, None)),
+                rowan::NodeOrToken::Node(n) => {
+                    if let Some((_, operand @ None)) = ops.last_mut() {
+                        *operand = Expr::cast(n);
+                    }
+                }
+                rowan::NodeOrToken::Token(_) => {}
+            }
+        }
+        ops
     }
 }
 

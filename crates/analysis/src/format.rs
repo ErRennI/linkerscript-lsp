@@ -575,7 +575,7 @@ fn space_between(prev: &Code, next: &Code) -> bool {
         match (after, prev.parent().map(|p| p.kind())) {
             // `-x`, `!x`, `~x`; `!SHF_WRITE`, `(rw!x)`; `>region`,
             // `AT>region`, `:phdr`.
-            (MINUS | BANG | TILDE, Some(PREFIX_EXPR))
+            (MINUS | PLUS | BANG | TILDE, Some(PREFIX_EXPR))
             | (BANG, Some(INPUT_SECTION_FLAGS | MEMORY_ATTRS))
             | (GT, Some(REGION_REF | LMA_REGION_REF))
             | (COLON, Some(PHDR_REF)) => return false,
