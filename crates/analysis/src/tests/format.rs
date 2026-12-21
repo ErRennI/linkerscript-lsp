@@ -327,11 +327,13 @@ fn format_expressions_and_attributes() {
 #[test]
 fn format_keeps_globs_apart_from_comments() {
     // `/*` written right after a name, `*`, `?` or `]` is part of a file
-    // name pattern; after anything else it opens a comment.
+    // name pattern; in an expression, after a number or a bracket, it opens
+    // a comment. (Right after a name in an expression, GNU ld 2.42 reads
+    // the `/` as part of the name and rejects `x = a/* c */;`.)
     check(
         "SECTIONS {\n\
          \x20 .text : { foo.o/*c*/ *(.text) bar/*.o(.data) dir/*/x.o }\n\
-         \x20 x = a/* c */;\n\
+         \x20 x = 2/* c */;\n\
          \x20 y = (b)/*d*/;\n\
          }\n",
         expect![[r#"
@@ -342,7 +344,7 @@ fn format_keeps_globs_apart_from_comments() {
                     bar/*.o(.data)
                     dir/*/x.o
                 }
-                x = a /* c */;
+                x = 2 /* c */;
                 y = (b) /*d*/;
             }
         "#]],
@@ -494,7 +496,7 @@ fn format_keeps_spacing_ld_reads_in_memory() {
 fn format_keeps_spacing_ld_reads_in_assignments() {
     // An assignment's target and operator are read as names; its value is
     // an expression, where `x-1` and `8/2` are operations but `x/y` and
-    // `./2` are symbols.
+    // `./2` are symbols, and `x/-y` is the symbol `x/` minus `y`.
     check(
         "x=1;\n\
          x =1;\n\
@@ -507,7 +509,7 @@ fn format_keeps_spacing_ld_reads_in_assignments() {
          }\n\
          a = 1 ;\n\
          b = x/y;\n\
-         c = x/ y;\n\
+         c = x/-y;\n\
          d = x /y;\n\
          e = 8/2;\n\
          f = x-1;\n\
@@ -528,7 +530,7 @@ fn format_keeps_spacing_ld_reads_in_assignments() {
             }
             a = 1;
             b = x/y;
-            c = x/ y;
+            c = x/ - y;
             d = x / y;
             e = 8 / 2;
             f = x - 1;

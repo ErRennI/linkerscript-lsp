@@ -1,12 +1,28 @@
 //! Expressions, parsed with a Pratt parser. Precedence follows C, as in GNU ld.
 
+use crate::lexer::LexMode;
 use crate::parser::{CompletedMarker, Parser};
 use crate::SyntaxKind::{self, *};
 
-/// Parses an expression, reporting "expected an expression" if none starts here.
+/// Parses an expression, reporting "expected an expression" if none starts
+/// here. Where commands are lexed, the expression is lexed as GNU ld lexes
+/// expressions (in [`LexMode::Expression`]), and what follows it as before;
+/// an expression in another one is lexed with it. (Lists lexed in a mode of
+/// their own hold no expressions.)
 pub(crate) fn expr(p: &mut Parser) {
+    if p.lex_mode() != LexMode::Script {
+        expr_bp(p, 0);
+        return;
+    }
+    p.relex(LexMode::Expression);
     expr_bp(p, 0);
+    p.relex(LexMode::Script);
 }
+
+/// Tokens that go on with a name in an expression when written right after
+/// it, as [`LexMode::Expression`] lexes it: `y/2`, `a~b` and `./2` are
+/// symbols for GNU ld, and `y/` is the symbol of `y/*2`.
+const EXPRESSION_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE];
 
 /// The target of an assignment: a symbol, which may be quoted, or `.` as
 /// a `DOT_EXPR`. GNU ld reads it with the characters of file names, so
@@ -224,17 +240,19 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
     }
 }
 
-/// `.` as a `DOT_EXPR`, any other name (an identifier or a quoted
-/// string) as a `NAME_REF`.
+/// `.` alone as a `DOT_EXPR`, any other name as a `NAME_REF`: a quoted
+/// string, or an identifier and the tokens of [`EXPRESSION_NAME_TOKENS`]
+/// written right after it.
 fn name_ref(p: &mut Parser) -> CompletedMarker {
-    let kind = if p.current_text() == "." {
-        DOT_EXPR
-    } else {
-        NAME_REF
-    };
     let m = p.start();
+    let (ident, dot) = (p.at(IDENT), p.current_text() == ".");
     p.bump_any();
-    m.complete(p, kind)
+    let mut glued = false;
+    while ident && p.at_any(EXPRESSION_NAME_TOKENS) && p.at_joined() {
+        p.bump_any();
+        glued = true;
+    }
+    m.complete(p, if dot && !glued { DOT_EXPR } else { NAME_REF })
 }
 
 /// `FUNC(arg, ...)`. Name arguments such as `.text` or `MAXPAGESIZE` come
@@ -265,4 +283,34 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
     p.expect(R_PAREN);
     args.complete(p, ARG_LIST);
     m.complete(p, CALL_EXPR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kinds of the tokens of `text` after parsing an expression at its
+    /// start.
+    fn kinds_after_expr(text: &str) -> Vec<SyntaxKind> {
+        let mut p = Parser::new(text);
+        expr(&mut p);
+        assert_eq!(p.lex_mode(), LexMode::Script, "{text:?}");
+        let (_, tokens) = p.finish();
+        tokens.iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn what_follows_an_expression_is_lexed_as_before() {
+        // The expression is lexed as GNU ld lexes expressions, where `/`
+        // goes on with a name; what follows it, as commands are, where a
+        // comment opens after a name and a space.
+        assert_eq!(
+            kinds_after_expr("y/2 a/* c */"),
+            [IDENT, SLASH, NUMBER, WHITESPACE, IDENT, COMMENT]
+        );
+        assert_eq!(
+            kinds_after_expr("(y/2) a/* c */"),
+            [L_PAREN, IDENT, SLASH, NUMBER, R_PAREN, WHITESPACE, IDENT, COMMENT]
+        );
+    }
 }

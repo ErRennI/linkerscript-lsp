@@ -102,6 +102,18 @@ fn hover_symbol_without_value() {
 }
 
 #[test]
+fn glued_name_has_no_quotient() {
+    // GNU ld 2.42 reads `y/2` as one symbol, which is not defined here.
+    let glued = md("y = 8; x$0 = y/2;");
+    assert!(!glued.contains("= 0x"), "{glued}");
+    assert!(glued.contains("x = y/2;"), "{glued}");
+    assert_eq!(at("y = 8; x = y/$02;"), None);
+    // With spaces it is a division.
+    let spaced = md("y = 8; x$0 = y / 2;");
+    assert!(spaced.contains("= 0x4"), "{spaced}");
+}
+
+#[test]
 fn hover_known_runtime_symbol() {
     let md = md("EXTERN(x);\nPROVIDE(a = Defaul$0tHandler);");
     assert!(

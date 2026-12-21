@@ -212,6 +212,18 @@ impl<'t> Parser<'t> {
         lexer.resume();
     }
 
+    /// The mode the current token is lexed in.
+    pub(crate) fn lex_mode(&self) -> LexMode {
+        let lexer = self.lexer.borrow();
+        match self.pos.checked_sub(1) {
+            Some(last) => {
+                let last = lexer.tokens[last];
+                last.list.unwrap_or(last.mode)
+            }
+            None => lexer.list.map_or(lexer.mode, |(mode, _)| mode),
+        }
+    }
+
     /// Like [`Parser::relex`], up to and including the `)` that closes the
     /// list the parser is in, right after its `(`: after that `)`, the
     /// text is lexed in the mode of the enclosing context again. Such lists

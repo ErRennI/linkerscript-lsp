@@ -698,6 +698,105 @@ fn known_symbols_name_their_crate() {
     assert!(lookup_known("not_a_runtime_symbol").is_none());
 }
 
+// glued-operator
+
+#[test]
+fn glued_operator_warning() {
+    // GNU ld 2.42 fails this link with "undefined symbol `y/2' referenced
+    // in expression" (probe linkfail_glued_slash).
+    let text = "y = 8; x = y/2;";
+    let d = diags(text);
+    assert_eq!(codes(&d), ["glued-operator"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Warning);
+    assert_eq!(&text[d[0].range], "y/2");
+    assert!(d[0].message.contains("one symbol name"), "{}", d[0].message);
+    assert!(d[0].message.contains("spaces"), "{}", d[0].message);
+    assert!(d[0].message.contains("`/`"), "{}", d[0].message);
+}
+
+#[test]
+fn glued_operator_names_the_operator_ld_read_on_through() {
+    for (text, name, op) in [
+        ("a = 1; b = 2; x = a~b;", "a~b", "`~`"),
+        ("x = ./2;", "./2", "`/`"),
+        ("y = 8; x = y/*2;", "y/", "`/`"),
+        (
+            "MEMORY { R : ORIGIN = base/2, LENGTH = 1K }",
+            "base/2",
+            "`/`",
+        ),
+        ("x = a~b/2;", "a~b/2", "`~`"),
+    ] {
+        let (d, covered) = only(text, "glued-operator");
+        assert_eq!(covered, name, "{text}");
+        assert!(d.message.contains(op), "{text}: {}", d.message);
+        assert_eq!(d.severity, Severity::Warning, "{text}");
+        assert!(!codes(&diags(text)).contains(&"undefined-symbol"), "{text}");
+    }
+}
+
+#[test]
+fn glued_names_that_are_defined_or_quoted_are_no_glued_operators() {
+    // GNU ld 2.42 links these: the glued names are defined, or guarded by
+    // `DEFINED`, and the division has spaces.
+    assert_codes("y/2 = 4; x = y/2;", &[]);
+    assert_codes("\"a~b\" = 1; x = a~b;", &[]);
+    assert_codes("y = 8; x = y / 2;", &[]);
+    assert_codes("x = DEFINED(y/2) ? y/2 : 0;", &[]);
+    // A quoted name is read as written: an undefined one is no glued
+    // operator.
+    assert_codes("x = \"y/2\";", &["undefined-symbol"]);
+}
+
+/// The script of `ld --verbose`, if GNU ld is on the `PATH`.
+fn ld_default_script() -> Option<String> {
+    let out = std::process::Command::new("ld")
+        .arg("--verbose")
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let rule = "==================================================";
+    let start = text.find(rule)? + rule.len();
+    let end = start + text[start..].find(rule)?;
+    Some(text[start..end].trim_start_matches('\n').to_string())
+}
+
+/// The codes of the warnings that real scripts must never get.
+const NEW_WARNINGS: &[&str] = &["glued-operator"];
+
+/// The diagnostics with a code of [`NEW_WARNINGS`] of the script `text`.
+fn new_warnings(name: &str, text: &str) -> Vec<Diagnostic> {
+    let mut an = Analysis::default();
+    let file = an.set_file(PathBuf::from(format!("/real/{name}")), text.to_string());
+    diagnostics(&an, file)
+        .into_iter()
+        .filter(|d| NEW_WARNINGS.contains(&d.code))
+        .collect()
+}
+
+#[test]
+fn new_warnings_silent_on_real_scripts() {
+    // The check does find them where they apply.
+    assert_eq!(new_warnings("glued.ld", "y = 8; x = y/2;").len(), 1);
+    let mut scripts = crate::test_utils::corpus();
+    match ld_default_script() {
+        Some(script) => {
+            assert!(script.contains("SECTIONS"), "{script}");
+            scripts.push(("ld --verbose".to_string(), script));
+        }
+        None => eprintln!("GNU ld is not on the PATH: its default script is not checked"),
+    }
+    let found: Vec<String> = scripts
+        .iter()
+        .flat_map(|(name, text)| {
+            new_warnings(name, text)
+                .into_iter()
+                .map(move |d| format!("{name}: {} at {:?}: {}", d.code, d.range, d.message))
+        })
+        .collect();
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 // unknown-function
 
 #[test]

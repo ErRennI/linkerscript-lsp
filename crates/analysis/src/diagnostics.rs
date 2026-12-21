@@ -154,6 +154,7 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
         Some(reason) => (Severity::Warning, reason),
         None => (Severity::Error, String::new()),
     };
+    let text = an.file_text(file);
     for r in model.refs().iter().filter(|r| r.file == file) {
         if model.defs_named(r.kind, &r.name).next().is_some() {
             continue;
@@ -176,15 +177,10 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
                     format!("segment `{}` is not defined{maybe}", r.name)
                 },
             ),
-            DefKind::Symbol if !is_exempt_symbol(root, r) => (
-                Severity::Warning,
-                "undefined-symbol",
-                format!(
-                    "symbol `{}` is not defined in the script; it may come from an \
-                     input file",
-                    r.name
-                ),
-            ),
+            DefKind::Symbol if !is_exempt_symbol(root, r) => {
+                let (code, message) = undefined_symbol(&text[r.range], &r.name);
+                (Severity::Warning, code, message)
+            }
             _ => continue,
         };
         out.push(Diagnostic {
@@ -193,6 +189,38 @@ fn undefined_names(an: &Analysis, file: FileId, root: &SyntaxNode, out: &mut Vec
             code,
             message,
         });
+    }
+}
+
+/// The code and message of a use, written `written`, of the symbol `name`,
+/// which is not defined. GNU ld reads a name in an expression on through
+/// `/` and `~`, so that `y/2` is a symbol for it, not a division; such a
+/// name, unless quoted, gets the code `glued-operator`, which says so.
+fn undefined_symbol(written: &str, name: &str) -> (&'static str, String) {
+    let glued = if written.starts_with('"') {
+        None
+    } else {
+        written.chars().find(|&c| matches!(c, '/' | '~'))
+    };
+    match glued {
+        Some(op) => {
+            let what = if op == '/' {
+                "a division"
+            } else {
+                "an operator"
+            };
+            (
+                "glued-operator",
+                format!(
+                    "ld reads `{name}` as one symbol name, which is not defined in the \
+                     script; with spaces around `{op}`, ld reads {what}"
+                ),
+            )
+        }
+        None => (
+            "undefined-symbol",
+            format!("symbol `{name}` is not defined in the script; it may come from an input file"),
+        ),
     }
 }
 

@@ -72,7 +72,7 @@ Editor-side tree-sitter highlighting comes from third-party grammars, which may 
 
 GNU ld reads names differently depending on where they are; the server approximates that. Where the two still differ:
 
-- In an expression, a `/` between names written without spaces is part of one symbol name for ld: `x = y/2;` uses the symbol `y/2`. The server reads a division.
+- In expressions the server reads names as ld does, `/` and `~` included: `x = y/2;` uses the symbol `y/2`, and gets a warning unless `y/2` is defined; `x = y / 2;` divides. But ld reads the first word of an output section's address with the characters of file names, so in `.text base+0x10 :` it is the symbol `base+0x10`, and in `.text base-2 :` the symbol `base-2`; the server reads an addition and a subtraction there. With spaces or parentheses, as in `.text (base+0x10) :`, both read an addition.
 - In an input section list, a comma written next to a name is part of it for ld: `*(.text, .data)` places only `.data`, as the pattern `.text,` matches nothing, and `*(.text ,.data)` places only `.text`. The server reads a comma after a name as ld does, but does not warn, and reads a comma before a name as a separator.
 - Inside `INPUT(...)` and `GROUP(...)`, ld skips `;`, `{` and `}` as it skips `#`; the server reads them as the end of the list, so that a list left unclosed does not take in the commands after it.
 - A byte order mark at the start of a file gets a warning: ld links the file, but warns "ignoring invalid character" for each of its bytes. So do other characters that ld skips with that warning, such as `@`, a form feed or a no-break space; the formatter leaves a file with one of those (other than a leading byte order mark) as it is.

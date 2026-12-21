@@ -291,6 +291,23 @@ fn glued_names_are_one_name() {
 }
 
 #[test]
+fn glued_names_in_expressions_are_one_ref() {
+    // In expressions GNU ld 2.42 reads `y/2`, `a~b` and `./2` as one symbol
+    // each, but `c-1` as a subtraction.
+    let (an, file, _) = fixture("y = 8;\nx = y/2 + a~b * ./2 - c-1;\n");
+    assert_eq!(defs(&an, file), named(&[(Symbol, "y"), (Symbol, "x")]));
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Symbol, "y/2"),
+            (Symbol, "a~b"),
+            (Symbol, "./2"),
+            (Symbol, "c")
+        ])
+    );
+}
+
+#[test]
 fn compound_assignment_target_is_a_def_not_a_ref() {
     let (an, file, _) = fixture("x = 1; x += y;");
     assert_eq!(defs(&an, file), named(&[(Symbol, "x"), (Symbol, "x")]));

@@ -111,6 +111,18 @@ fn glued_names_and_command_keywords() {
 }
 
 #[test]
+fn glued_slash_and_tilde_are_part_of_names() {
+    // GNU ld 2.42 reads `y/2` and `a~b` as symbols: undefined, or with the
+    // values nm lists for `__r` when they are defined.
+    assert_eq!(ev("y = 8;", "y/2"), None);
+    assert_eq!(ev("y = 8;", "y / 2"), Some(4));
+    assert_eq!(ev("y = 8; \"y/2\" = 4;", "y/2"), Some(4));
+    assert_eq!(ev("y/2 = 6;", "y/2 + 1"), Some(7));
+    assert_eq!(ev("a = 1; b = 2; \"a~b\" = 5;", "a~b"), Some(5));
+    assert_eq!(ev("\"./2\" = 3;", "./2"), Some(3));
+}
+
+#[test]
 fn origin_plus_length() {
     assert_eq!(ev(RAM, "ORIGIN(RAM) + LENGTH(RAM)"), Some(0x2002_0000));
 }

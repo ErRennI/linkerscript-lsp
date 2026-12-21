@@ -28,9 +28,8 @@ pub struct Token {
 pub(crate) enum LexMode {
     /// Commands and the names in their arguments (ld's SCRIPT state).
     Script,
-    /// Expressions (ld's EXPRESSION state). For now the same as
-    /// [`LexMode::Script`], and not selected by the grammar yet.
-    #[allow(dead_code)]
+    /// Expressions (ld's EXPRESSION state), where a name goes on through
+    /// `/` and `~`: `y/2` and `a~b` are symbols.
     Expression,
     /// The file and section name patterns of input section descriptions,
     /// in output section bodies and `KEEP(...)` (ld's WILD state).
@@ -59,6 +58,11 @@ fn is_ident_start(c: char) -> bool {
 
 fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\')
+}
+
+/// The characters that go on with a name in ld's EXPRESSION state.
+fn is_symbol_char(c: char) -> bool {
+    is_ident_continue(c) || matches!(c, '/' | '~')
 }
 
 /// The characters of a pattern in ld's WILD state.
@@ -162,7 +166,7 @@ pub(crate) struct Before {
     last: Option<SyntaxKind>,
     /// Whether the last token is part of a name that the next character
     /// goes on with if it is a character of names, as ld reads names in
-    /// [`LexMode::Wild`] and [`LexMode::FileList`].
+    /// [`LexMode::Expression`], [`LexMode::Wild`] and [`LexMode::FileList`].
     in_name: bool,
 }
 
@@ -170,11 +174,16 @@ impl Before {
     /// Right after a token of `kind` (with no trivia in between), to go on
     /// lexing in `mode`. A word goes on into a name of [`LexMode::Wild`] or
     /// [`LexMode::FileList`], as `CONSTRUCTORS/*c*/` is one name for ld in
-    /// a section body; punctuation lexed in another mode may be no part of
-    /// a name, as the `,` that ends an assignment.
+    /// a section body, and an identifier into a name of
+    /// [`LexMode::Expression`] (a number starts none there); punctuation
+    /// lexed in another mode may be no part of a name, as the `,` that ends
+    /// an assignment.
     pub(crate) fn after(kind: SyntaxKind, mode: LexMode) -> Before {
-        let in_name =
-            matches!(mode, LexMode::Wild | LexMode::FileList) && matches!(kind, IDENT | NUMBER);
+        let in_name = match mode {
+            LexMode::Wild | LexMode::FileList => matches!(kind, IDENT | NUMBER),
+            LexMode::Expression => kind == IDENT,
+            LexMode::Script => false,
+        };
         Before {
             last: Some(kind),
             in_name,
@@ -184,10 +193,9 @@ impl Before {
 
 /// Whether `/*` written after `before` continues a file name pattern such
 /// as `o1/*.o` instead of opening a comment, given the text `after` it, in
-/// [`LexMode::Script`] and [`LexMode::Expression`]. GNU ld reads such a
-/// pattern as one name. A comment still opens after whitespace, a number
-/// or punctuation other than `*`, `?` and `]`, and whenever a space or `*`
-/// follows `/*`.
+/// [`LexMode::Script`]. GNU ld reads such a pattern as one name. A comment
+/// still opens after whitespace, a number or punctuation other than `*`,
+/// `?` and `]`, and whenever a space or `*` follows `/*`.
 fn continues_glob(before: Before, after: &str) -> bool {
     matches!(before.last, Some(IDENT | STAR | QUESTION | R_BRACK))
         && after.starts_with(|c: char| !c.is_whitespace() && c != '*')
@@ -198,10 +206,11 @@ fn continues_glob(before: Before, after: &str) -> bool {
 /// and updates `before` to include it.
 pub(crate) fn next_token(rest: &str, before: &mut Before, mode: LexMode) -> (SyntaxKind, usize) {
     let (kind, len, in_name) = match mode {
-        LexMode::Script | LexMode::Expression => {
+        LexMode::Script => {
             let (kind, len) = script_token(rest, *before);
             (kind, len, false)
         }
+        LexMode::Expression => expression_token(rest, *before),
         LexMode::Wild => wild_token(rest, *before),
         LexMode::FileList => file_list_token(rest, *before),
     };
@@ -212,7 +221,7 @@ pub(crate) fn next_token(rest: &str, before: &mut Before, mode: LexMode) -> (Syn
     (kind, len)
 }
 
-/// A token of [`LexMode::Script`] and [`LexMode::Expression`].
+/// A token of [`LexMode::Script`].
 fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     let c = rest.chars().next().expect("non-empty input");
     if let Some(token) = trivia_or_string(rest, before) {
@@ -230,6 +239,43 @@ fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
         return (*kind, op.len());
     }
     invalid(rest, starts_token)
+}
+
+/// A token of [`LexMode::Expression`], as GNU ld's EXPRESSION state reads
+/// it: a name starts with a character of [`is_ident_start`] and goes on
+/// through [`is_symbol_char`], `/` and `~` included, so that `y/2`, `./2`
+/// and `a~b` are names, and so is the `y/` of `y/*2`. `/*` opens a comment
+/// anywhere else. Numbers and operators are those of [`LexMode::Script`],
+/// and a name is made of words, numbers and `/` and `~`, which the parser
+/// joins.
+fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
+    let c = rest.chars().next().expect("non-empty input");
+    if before.in_name && is_symbol_char(c) {
+        return match c {
+            '/' => (SLASH, 1, true),
+            '~' => (TILDE, 1, true),
+            _ => {
+                let (kind, len) = word(rest);
+                (kind, len, true)
+            }
+        };
+    }
+    if let Some((kind, len)) = trivia_or_string(rest, before) {
+        return (kind, len, false);
+    }
+    if rest.starts_with("/*") {
+        let (kind, len) = comment(rest);
+        return (kind, len, false);
+    }
+    if c.is_ascii_digit() || is_ident_start(c) {
+        let (kind, len) = word(rest);
+        return (kind, len, kind == IDENT);
+    }
+    let (kind, len) = match operator(rest) {
+        Some((op, kind)) => (*kind, op.len()),
+        None => invalid(rest, starts_token),
+    };
+    (kind, len, false)
 }
 
 /// Whitespace, a `#` comment, a leading byte order mark or a string at the
@@ -473,8 +519,8 @@ pub(crate) fn lex_in(text: &str, mode: LexMode) -> Vec<Token> {
     tokens
 }
 
-/// Splits `text` into tokens covering every byte, as in commands and
-/// expressions ([`LexMode::Script`]). Never panics.
+/// Splits `text` into tokens covering every byte, as in commands
+/// ([`LexMode::Script`]). Never panics.
 pub fn lex(text: &str) -> Vec<Token> {
     lex_in(text, LexMode::Script)
 }
@@ -637,6 +683,43 @@ mod tests {
         // ld ignores `<`, `>`, `|` and `%` there, with a warning.
         assert_eq!(wild(".a>>.b"), [IDENT, ERROR, IDENT]);
         assert_eq!(wild("<|%"), [ERROR]);
+    }
+    #[test]
+    fn expression_names_go_on_through_slash_and_tilde() {
+        let expr = |s| kinds_in(LexMode::Expression, s);
+        // GNU ld's EXPRESSION state: a name starts with `[_a-zA-Z.\\$]` and
+        // goes on through `[_a-zA-Z0-9/.\\$~]`, `/*` included, so that ld
+        // 2.42 reads `y/*2` as the symbol `y/` times 2 and rejects
+        // `y/* c */` and `y/**/`.
+        assert_eq!(expr("y/2"), [IDENT, SLASH, NUMBER]);
+        assert_eq!(expr("a~b"), [IDENT, TILDE, IDENT]);
+        assert_eq!(expr("y/*2"), [IDENT, SLASH, STAR, NUMBER]);
+        assert_eq!(
+            expr("y/* c */"),
+            [IDENT, SLASH, STAR, WHITESPACE, IDENT, WHITESPACE, STAR, SLASH]
+        );
+        assert_eq!(expr("y/**/"), [IDENT, SLASH, STAR, STAR, SLASH]);
+        assert_eq!(
+            expr("a/2/*c*/"),
+            [IDENT, SLASH, NUMBER, SLASH, STAR, IDENT, STAR, SLASH]
+        );
+        // Anywhere else `/*` opens a comment: after a number, an operator,
+        // a bracket or a space.
+        assert_eq!(expr("2/*c*/"), [NUMBER, COMMENT]);
+        assert_eq!(expr("4/2/*c*/"), [NUMBER, SLASH, NUMBER, COMMENT]);
+        assert_eq!(expr("a-2/*c*/"), [IDENT, MINUS, NUMBER, COMMENT]);
+        assert_eq!(expr("2*/*c*/"), [NUMBER, STAR, COMMENT]);
+        assert_eq!(expr("(a)/*c*/"), [L_PAREN, IDENT, R_PAREN, COMMENT]);
+        assert_eq!(expr("a /*c*/"), [IDENT, WHITESPACE, COMMENT]);
+        assert_eq!(expr("/*c*/a"), [COMMENT, IDENT]);
+        // `/=` is an operator where no name goes on with its `/`.
+        assert_eq!(expr("2/=a"), [NUMBER, SLASH_EQ, IDENT]);
+        assert_eq!(expr("a/=2"), [IDENT, SLASH, EQ, NUMBER]);
+        // `/DISCARD/` after a fill pattern keeps its tokens.
+        assert_eq!(
+            expr("0x90/DISCARD/ :"),
+            [NUMBER, SLASH, IDENT, SLASH, WHITESPACE, COLON]
+        );
     }
     #[test]
     fn file_list_names() {

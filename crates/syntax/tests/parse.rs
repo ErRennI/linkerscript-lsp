@@ -464,6 +464,108 @@ fn glued_names_where_ld_reads_file_names() {
     assert_no_errors("x = 4/2/*c*/; y = a-2/*c*/;");
 }
 
+/// The texts of the `NAME_REF`s in the values of the assignments of `text`
+/// (not their targets).
+fn value_name_refs(text: &str) -> Vec<String> {
+    parse(text)
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::ASSIGNMENT)
+        .flat_map(|a| a.children().skip(1).collect::<Vec<_>>())
+        .flat_map(|value| value.descendants().collect::<Vec<_>>())
+        .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+#[test]
+fn expression_names_glue_slash_and_tilde() {
+    // In its EXPRESSION state GNU ld 2.42 reads a name as `[_a-zA-Z.\\$]`
+    // followed by `[_a-zA-Z0-9/.\\$~]*`: with `y = 8;` before it,
+    // `x = y/2;` fails with "undefined symbol `y/2'", and so do `a~b` and
+    // `./2`. `-` and `+` stay operators: `c-1` is a subtraction.
+    let s = "x = y/2 + a~b - c-1;";
+    assert_no_errors(s);
+    assert_eq!(value_name_refs(s), ["y/2", "a~b", "c"]);
+    assert_eq!(node_texts(s, SyntaxKind::NAME_REF)[0], "x");
+    for (text, names) in [
+        ("x = ./2;", &["./2"][..]),
+        // ld reads `y/` times 2, `y/` minus 1 and `y/` alone.
+        ("x = y/*2;", &["y/"]),
+        ("x = y/-1;", &["y/"]),
+        ("x = y/;", &["y/"]),
+        ("x = a~;", &["a~"]),
+        ("x = y/2/z~1;", &["y/2/z~1"]),
+        // A number starts no name, nor does anything after a space or a
+        // bracket: these are divisions.
+        ("x = 16/y;", &["y"]),
+        ("x = (y)/2;", &["y"]),
+        ("x = y /2;", &["y"]),
+        ("x = \"y\"/2;", &["\"y\""]),
+        // `~` after an operator is the operator.
+        ("x = a&~b;", &["a", "b"]),
+        ("x = ~a;", &["a"]),
+        // The same everywhere an expression is read.
+        ("SECTIONS { .t : { x = y/2; } }", &["y/2"]),
+        ("PROVIDE(x = y/2); x += a~b;", &["y/2", "a~b"]),
+        (
+            "x = DEFINED(y/2) ? MAX(1, (y/2)) : ALIGN(4, a~b);",
+            &["y/2", "y/2", "a~b"],
+        ),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(value_name_refs(text), names, "{text}");
+    }
+    assert_eq!(count_nodes("x = ./2;", SyntaxKind::DOT_EXPR), 0);
+    assert_eq!(node_texts("x = y/*2;", SyntaxKind::BIN_EXPR), ["y/*2"]);
+}
+
+#[test]
+fn expression_names_follow_ld_in_every_expression() {
+    // Each of these places reads `y/2` as one symbol for GNU ld 2.42: with
+    // `y` and `y/2` both defined, the address, load address, alignment or
+    // origin is that of `y/2`; ld reports "undefined symbol `y/2'" in an
+    // assertion, an alignment of `.` or a data command, and "unknown phdr
+    // type `y/2'" for the type of a segment.
+    for text in [
+        "SECTIONS { .t y/2 : { } }",
+        "SECTIONS { .t : AT(y/2) ALIGN(y/2) SUBALIGN(y/2) { } }",
+        "SECTIONS { .t (TYPE = y/2) : { } }",
+        "SECTIONS { .t : { BYTE(y/2) FILL(y/2) } =y/2 }",
+        "SECTIONS { .t : { . = ALIGN(y/2); } }",
+        "SECTIONS { OVERLAY y/2 : { .o { } } }",
+        "MEMORY { R : ORIGIN = y/2, LENGTH = y/2 }",
+        "ASSERT(y/2, \"m\"); SECTIONS { ASSERT(y/2, \"m\") .t : { ASSERT(y/2, \"m\"); } }",
+        "PHDRS { t PT_LOAD AT(y/2) FLAGS(y/2); u y/2; }",
+    ] {
+        assert_no_errors(text);
+        let names = node_texts(text, SyntaxKind::NAME_REF);
+        assert!(!names.is_empty(), "{text}");
+        assert!(names.iter().all(|n| n == "y/2"), "{text}: {names:?}");
+    }
+    // A fill pattern still ends before `/DISCARD/`.
+    let s = "SECTIONS { .t : { } =0x90/DISCARD/ : { } .u : { } = 0x90 /DISCARD/ : { } }";
+    assert_no_errors(s);
+    assert_eq!(count_nodes(s, SyntaxKind::OUTPUT_SECTION), 4);
+}
+
+#[test]
+fn names_ending_in_an_operator_before_no_operator_are_errors() {
+    // GNU ld 2.42 reads a name on through `/` and `~`, so in each of these
+    // a name such as `y/` is followed by something no expression goes on
+    // with, and ld stops with a syntax error (probes reject_glued_*).
+    for (s, name) in [
+        ("x = y/ 2;", "y/"),
+        ("x = y/(2);", "y/"),
+        ("x = y/* c */;", "y/"),
+        ("x = y/**/;", "y/"),
+        ("x = a~ 1;", "a~"),
+    ] {
+        assert!(!parse(s).errors().is_empty(), "{}", debug_tree(s));
+        assert_eq!(value_name_refs(s)[0], name, "{s}");
+    }
+}
+
 #[test]
 fn segment_type_may_be_an_expression() {
     // GNU ld reads the type of a segment as an expression.
@@ -658,10 +760,11 @@ fn fill_expression_ends_before_discard() {
     );
     // `x = 4 /DISCARD/ 2;` is a syntax error for ld too.
     assert!(!parse("x = 4 /DISCARD/ 2;").errors().is_empty());
-    // Anything else is still a division here. (ld reads `/DISCARDED/` in
-    // `a /DISCARDED/ 2` as one name and rejects the line; accepting it is
-    // a missed error, never a false one.)
-    assert_no_errors("x = a /DISCARDED/ 2; y = 4 / DISCARD / 2;");
+    // Anything else is still a division here, and a name goes on through
+    // the `/` after it: ld 2.42 rejects `a /DISCARDED/ 2`, where the
+    // symbol `DISCARDED/` is followed by a number.
+    assert_no_errors("y = 4 / DISCARD / 2;");
+    assert!(!parse("x = a /DISCARDED/ 2;").errors().is_empty());
 }
 
 #[test]
@@ -1281,8 +1384,24 @@ fn file_lists_follow_the_input_list_state_of_ld() {
 
 #[test]
 fn lexer_modes_survive_half_typed_lists() {
-    let script = "SECTIONS { .t : { KEEP(*(.text .text.*)) lib-1/*.o(.data) } } \
-                  INPUT(a.o # b.o)";
+    assert_half_typed_survive(
+        "SECTIONS { .t : { KEEP(*(.text .text.*)) lib-1/*.o(.data) } } \
+         INPUT(a.o # b.o)",
+    );
+}
+
+#[test]
+fn lexer_modes_survive_half_typed_expressions() {
+    assert_half_typed_survive(
+        "x = y/2 + a~b - (./4) * ALIGN(4); PROVIDE(z = y/*2); \
+         SECTIONS { . = ./2; .t y/2 : { } =y/2 }",
+    );
+}
+
+/// Asserts that every prefix of `script` parses losslessly, with one error
+/// at most, where the text stops.
+#[track_caller]
+fn assert_half_typed_survive(script: &str) {
     for end in script.char_indices().map(|(i, _)| i).chain([script.len()]) {
         let prefix = &script[..end];
         let p = parse(prefix);
@@ -1577,6 +1696,10 @@ const FUZZ_WORDS: &[&str] = &[
     "/* c */",
     "@",
     "=0",
+    "~",
+    "y/2",
+    "a~",
+    "y/",
 ];
 
 /// A fixed xorshift sequence, which keeps random tests deterministic: each
@@ -1620,6 +1743,9 @@ fn random_section_input_never_panics() {
         "SECTIONS { .t : { } ",
         "INPUT(",
         "GROUP(AS_NEEDED(",
+        "x = ",
+        "MEMORY { R : ORIGIN = ",
+        "SECTIONS { .t ",
     ];
     let mut next = xorshift();
     for i in 0..24_000 {
