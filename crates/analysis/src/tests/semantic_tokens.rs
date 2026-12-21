@@ -192,3 +192,15 @@ fn semantic_tokens_are_sorted_single_line_and_disjoint() {
         }
     }
 }
+
+#[test]
+fn semantic_quoted_segment_name_is_a_string() {
+    // The first argument of SEGMENT_START names a segment, as in every
+    // default GNU ld script; quoted, it is a string, not a keyword.
+    let text = "SECTIONS { . = SEGMENT_START(\"text-segment\", 0x400000); }\n";
+    let found = tokens(text);
+    assert!(
+        found.contains(&("\"text-segment\"".to_string(), TokenType::String)),
+        "{found:?}"
+    );
+}

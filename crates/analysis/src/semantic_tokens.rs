@@ -90,19 +90,20 @@ fn def_type(kind: DefKind) -> Option<TokenType> {
     }
 }
 
-/// The type of a `NAME` or `NAME_REF`: what the model knows it as. A
-/// `NAME_REF` it does not know, such as `MAXPAGESIZE` in `CONSTANT(...)`,
-/// `SIZEOF_HEADERS` or `NONE` in `:NONE`, is a keyword; any other `NAME`,
-/// such as a file name, is a string if quoted and nothing otherwise.
+/// The type of a `NAME` or `NAME_REF`: what the model knows it as. Any
+/// other quoted name, such as a file name or the segment name in
+/// `SEGMENT_START("text-segment", ...)`, is a string. An unquoted
+/// `NAME_REF` the model does not know, such as `MAXPAGESIZE` in
+/// `CONSTANT(...)`, `SIZEOF_HEADERS` or `NONE` in `:NONE`, is a keyword;
+/// an unquoted `NAME` is nothing.
 fn name_type(node: &SyntaxNode, names: &HashMap<TextRange, DefKind>) -> Option<TokenType> {
     if let Some(&kind) = names.get(&node.text_range()) {
         return def_type(kind);
     }
-    if node.kind() == NAME_REF {
-        return Some(TokenType::Keyword);
+    if node.first_token().is_some_and(|t| t.kind() == STRING) {
+        return Some(TokenType::String);
     }
-    let quoted = node.first_token().is_some_and(|t| t.kind() == STRING);
-    quoted.then_some(TokenType::String)
+    (node.kind() == NAME_REF).then_some(TokenType::Keyword)
 }
 
 /// The type of a token outside names and patterns.

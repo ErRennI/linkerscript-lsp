@@ -658,7 +658,9 @@ fn fill_expression_ends_before_discard() {
     );
     // `x = 4 /DISCARD/ 2;` is a syntax error for ld too.
     assert!(!parse("x = 4 /DISCARD/ 2;").errors().is_empty());
-    // Division goes on as before.
+    // Anything else is still a division here. (ld reads `/DISCARDED/` in
+    // `a /DISCARDED/ 2` as one name and rejects the line; accepting it is
+    // a missed error, never a false one.)
     assert_no_errors("x = a /DISCARDED/ 2; y = 4 / DISCARD / 2;");
 }
 
