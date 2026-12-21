@@ -143,6 +143,13 @@ fn hover_section() {
 }
 
 #[test]
+fn hover_shows_the_wrapped_value() {
+    // ld assigns 0xffffffffffffffff to `0 - 1` (nm on ld 2.42).
+    let (_, md) = at("x = 0 $0- 1;").unwrap();
+    assert!(md.contains("= 0xffffffffffffffff"), "{md}");
+}
+
+#[test]
 fn hover_expression_value() {
     let (shown, md) = at("x = 0x$01000 + 4;").unwrap();
     assert_eq!(shown, "0x1000");

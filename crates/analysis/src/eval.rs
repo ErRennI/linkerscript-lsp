@@ -60,6 +60,12 @@ pub fn parse_number(text: &str) -> Option<u64> {
     value.checked_mul(scale)
 }
 
+/// A shift count as the low bits the hardware uses; the mask makes the
+/// conversion lossless.
+fn shift_count(count: u64) -> u32 {
+    (count & 63) as u32
+}
+
 /// `value` read as a signed number, as ld reads both sides of `/` and
 /// `%`. Comparisons and `>>` are unsigned in ld.
 fn signed(value: u64) -> i64 {
@@ -191,19 +197,18 @@ impl<'a> Evaluator<'a> {
         let lhs = lhs?;
         let rhs = self.eval(rhs)?;
         match op {
-            PLUS => lhs.checked_add(rhs),
-            MINUS => lhs.checked_sub(rhs),
-            STAR => lhs.checked_mul(rhs),
-            // Signed, as in ld; the quotient of the smallest value by -1
-            // does not fit (ld itself crashes on it).
-            SLASH => signed(lhs).checked_div(signed(rhs)).map(unsigned),
-            PERCENT => signed(lhs).checked_rem(signed(rhs)).map(unsigned),
-            SHL => {
-                let shifted = lhs.checked_shl(u32::try_from(rhs).ok()?)?;
-                // Bits shifted out would be a silent overflow.
-                (shifted >> rhs == lhs).then_some(shifted)
-            }
-            SHR => lhs.checked_shr(u32::try_from(rhs).ok()?),
+            PLUS => Some(lhs.wrapping_add(rhs)),
+            MINUS => Some(lhs.wrapping_sub(rhs)),
+            STAR => Some(lhs.wrapping_mul(rhs)),
+            // Signed, as in ld. ld itself crashes on a zero divisor and on
+            // the quotient of the smallest value by -1; here only the
+            // zero divisor is unknown.
+            SLASH => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_div(signed(rhs)))),
+            PERCENT => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_rem(signed(rhs)))),
+            // ld shifts at run time on a 64-bit value, so the hardware
+            // masks the count to its low six bits.
+            SHL => Some(lhs.wrapping_shl(shift_count(rhs))),
+            SHR => Some(lhs.wrapping_shr(shift_count(rhs))),
             AMP => Some(lhs & rhs),
             PIPE => Some(lhs | rhs),
             CARET => Some(lhs ^ rhs),
@@ -236,9 +241,15 @@ impl<'a> Evaluator<'a> {
             }
             ("ALIGN", [x, align]) => {
                 let (x, align) = (self.eval(x)?, self.eval(align)?);
-                x.checked_add(align.checked_sub(1)?)?
-                    .checked_div(align)?
-                    .checked_mul(align)
+                // ld returns `x` unchanged for a zero alignment.
+                if align == 0 {
+                    return Some(x);
+                }
+                Some(
+                    x.wrapping_add(align - 1)
+                        .wrapping_div(align)
+                        .wrapping_mul(align),
+                )
             }
             _ => None,
         }
