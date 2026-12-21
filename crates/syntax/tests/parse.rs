@@ -683,6 +683,22 @@ fn too_deep_nesting_reports_once() {
 }
 
 #[test]
+fn too_deep_version_nesting_reports_once() {
+    let text = format!(
+        "VERSION {{ v {{ global: {}x;{} }}; }}",
+        "extern \"C++\" { ".repeat(400),
+        " };".repeat(400)
+    );
+    let p = parse(&text);
+    let n = p
+        .errors()
+        .iter()
+        .filter(|e| e.message == "nesting is too deep")
+        .count();
+    assert_eq!(n, 1, "{:?}", p.errors());
+}
+
+#[test]
 fn assert_message_is_a_literal() {
     for s in ["ASSERT(. < 0x1000, \"msg\")", "ASSERT(a + 1, \"m\");"] {
         assert_no_errors(s);

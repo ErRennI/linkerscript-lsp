@@ -237,11 +237,22 @@ impl<'t> Parser<'t> {
     /// command start or `EOF` interrupts that), so braces stay balanced.
     /// Reports without consuming anything when already at a recovery point.
     pub(crate) fn err_recover(&mut self, message: &str, stop: &[SyntaxKind]) {
+        self.recover(Some(message), stop);
+    }
+
+    /// Like [`Parser::err_recover`], for an error reported already.
+    pub(crate) fn skip_recover(&mut self, stop: &[SyntaxKind]) {
+        self.recover(None, stop);
+    }
+
+    fn recover(&mut self, message: Option<&str>, stop: &[SyntaxKind]) {
         let at_recovery_point = |p: &Parser| {
             p.at_any(&[EOF, SEMICOLON, R_CURLY]) || p.at_any(stop) || grammar::at_command_start(p)
         };
         if at_recovery_point(self) {
-            self.error(message);
+            if let Some(message) = message {
+                self.error(message);
+            }
             return;
         }
         let first = self.pos;
@@ -258,11 +269,13 @@ impl<'t> Parser<'t> {
             }
             self.bump_any();
         }
-        let range = TextRange::new(
-            self.tokens[first].1.start(),
-            self.tokens[self.pos - 1].1.end(),
-        );
-        self.push_error(message, range);
+        if let Some(message) = message {
+            let range = TextRange::new(
+                self.tokens[first].1.start(),
+                self.tokens[self.pos - 1].1.end(),
+            );
+            self.push_error(message, range);
+        }
         m.complete(self, ERROR_NODE);
     }
 

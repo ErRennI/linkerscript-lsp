@@ -104,8 +104,10 @@ fn pattern(p: &mut Parser) {
 
 fn extern_block(p: &mut Parser) {
     if !p.enter() {
-        // Too deep to recurse: skip the rest of the block iteratively.
-        p.err_recover("nesting is too deep", &[]); // reported once by `enter`
+        // Too deep to recurse: skip the block iteratively (`enter` has
+        // reported the error), with the `;` after it.
+        p.skip_recover(&[]);
+        p.eat(SEMICOLON);
         return;
     }
     let m = p.start();
