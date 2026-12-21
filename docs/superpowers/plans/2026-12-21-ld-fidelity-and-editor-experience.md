@@ -187,7 +187,7 @@
   - `0 - 1` = `0xffffffffffffffff`
   - `-7/2` = `-3` (as u64: `0xfffffffffffffffd`)
   - `-7 % 3` = `-1`
-  - `1 << 64`: whatever ld gives
+  - `1 << 64` = the value `nm` shows
   - `0xffffffffffffffff + 1` = `0`
 - [ ] **Step 2: Run** `cargo test -p analysis eval_wraps_like_ld`. Expected: FAIL.
 - [ ] **Step 3: Implement** with `wrapping_*` operations on `u64` and `i64` casts for `/` and `%`.
@@ -204,11 +204,11 @@
 **Interfaces:**
 - `MAX_DEPTH` becomes `5_000`.
 - `?:` chains cost no depth per link.
-- The server runs its tokio runtime on a thread built with `std::thread::Builder::new().stack_size(256 * 1024 * 1024)`. The constant is named `ANALYSIS_STACK_SIZE` in `main.rs`.
+- `pub const ANALYSIS_STACK_SIZE: usize = 256 * 1024 * 1024;` lives in `crates/analysis/src/lib.rs`. The server runs its tokio runtime on a thread built with `std::thread::Builder::new().stack_size(analysis::ANALYSIS_STACK_SIZE)`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `parse.rs::long_ternary_chain`: a 10 000-link `c ? 1 : c ? 1 : … : 0` chain gives no errors.
-  - `deep.rs::five_thousand_parens`: 5 000 nested parentheses give no Error, and every analysis pass in `deep.rs` runs. Run it on a thread with `ANALYSIS_STACK_SIZE`; the test uses that constant from a shared place, so pick one.
+  - `deep.rs::five_thousand_parens`: 5 000 nested parentheses give no Error, and every analysis pass in `deep.rs` runs. Run it on a thread with `analysis::ANALYSIS_STACK_SIZE`.
   - `deep.rs::past_the_cap_is_one_error`: 5 001 levels give exactly one Error.
   - `smoke.rs::deep_nesting_on_the_analysis_thread`: the debug binary answers diagnostics, hover, semantic tokens and formatting for a 5 000-level file without crashing.
 - [ ] **Step 2: Run.** Expected: FAIL.
