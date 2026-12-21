@@ -761,8 +761,28 @@ fn ld_default_script() -> Option<String> {
     Some(text[start..end].trim_start_matches('\n').to_string())
 }
 
+/// The scripts in `/usr/lib/*/ldscripts/` (the ones binutils installs), if
+/// that directory exists; none otherwise.
+fn binutils_ldscripts() -> Vec<(String, String)> {
+    let Ok(libs) = std::fs::read_dir("/usr/lib") else {
+        return Vec::new();
+    };
+    let mut scripts = Vec::new();
+    for dir in libs.flatten().map(|e| e.path().join("ldscripts")) {
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in files.flatten().map(|e| e.path()) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                scripts.push((path.display().to_string(), text));
+            }
+        }
+    }
+    scripts
+}
+
 /// The codes of the warnings that real scripts must never get.
-const NEW_WARNINGS: &[&str] = &["glued-operator"];
+const NEW_WARNINGS: &[&str] = &["glued-operator", "glued-comma"];
 
 /// The diagnostics with a code of [`NEW_WARNINGS`] of the script `text`.
 fn new_warnings(name: &str, text: &str) -> Vec<Diagnostic> {
@@ -786,6 +806,7 @@ fn new_warnings_silent_on_real_scripts() {
         }
         None => eprintln!("GNU ld is not on the PATH: its default script is not checked"),
     }
+    scripts.extend(binutils_ldscripts());
     let found: Vec<String> = scripts
         .iter()
         .flat_map(|(name, text)| {
@@ -795,6 +816,42 @@ fn new_warnings_silent_on_real_scripts() {
         })
         .collect();
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+// glued-comma
+
+#[test]
+fn glued_comma_warning() {
+    let text = "SECTIONS { .foo : { *(.text, .data) } }";
+    assert_codes(text, &["glued-comma"]);
+    let (d, covered) = only(text, "glued-comma");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, ".text,");
+    assert!(d.message.contains("`.text,`"), "{}", d.message);
+}
+
+#[test]
+fn glued_comma_in_every_pattern_context() {
+    for (text, covered) in [
+        ("SECTIONS { .o : { KEEP(*(.a, .b)) } }", ".a,"),
+        ("SECTIONS { .o : { *(SORT(.a, .b)) } }", ".a,"),
+        ("SECTIONS { .o : { *(EXCLUDE_FILE(a.o, b.o) .t) } }", "a.o,"),
+        ("SECTIONS { .o : { EXCLUDE_FILE(a.o, b.o) *(.t) } }", "a.o,"),
+        ("SECTIONS { .o : { *, (.t) } }", "*,"),
+    ] {
+        assert_codes(text, &["glued-comma"]);
+        assert_eq!(only(text, "glued-comma").1, covered, "{text}");
+    }
+}
+
+#[test]
+fn glued_comma_spaced_is_silent() {
+    assert_codes("SECTIONS { .foo : { *(.text .data) } }", &[]);
+    // A comma before a name is a separator for ld.
+    assert_codes("SECTIONS { .foo : { *(.text ,.data) } }", &[]);
+    assert_codes("SECTIONS { .foo : { *(.text , .data) } }", &[]);
+    // `INPUT(a.o, b.o)` is a link error in ld, not a misplacement.
+    assert_codes("INPUT(a.o, b.o)", &[]);
 }
 
 // unknown-function

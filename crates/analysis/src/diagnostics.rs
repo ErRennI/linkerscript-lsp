@@ -78,6 +78,9 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         match node.kind() {
             SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut out),
             SyntaxKind::LITERAL => number(&node, &mut numbers),
+            SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
+                out.extend(glued_comma(&node));
+            }
             _ => {}
         }
     }
@@ -135,6 +138,47 @@ fn in_file_list(root: &SyntaxNode, range: TextRange) -> bool {
                     .and_then(|command| command.first_token())
                     .is_some_and(|kw| matches!(kw.text(), "INPUT" | "GROUP"))
         })
+    })
+}
+
+/// The warning for a pattern `node` that ends in a comma. GNU ld (2.42)
+/// reads a comma next to a name, as in `*(.text, .data)`, as part of the
+/// name, so that `.text,` is one pattern, which matches no `.text`
+/// sections; `.text` is then placed by no one. A file name pattern is
+/// glued the same way in an `EXCLUDE_FILE` list (the file is not
+/// excluded) and, if it has wildcard characters, before a section list
+/// (it matches no files); a plain name there, and in `INPUT` or `GROUP`,
+/// makes ld stop with "cannot find", which it says itself.
+fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
+    let comma = node
+        .last_token()
+        .filter(|t| t.kind() == SyntaxKind::COMMA)?;
+    let first = node.first_token()?;
+    if first == comma || first.kind() == SyntaxKind::STRING {
+        return None;
+    }
+    let text = node.text().to_string();
+    let name = text.strip_suffix(',')?;
+    let (what, effect) = if node.kind() == SyntaxKind::SECTION_PATTERN {
+        ("sections", "so that no such section is placed here")
+    } else if node
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::EXCLUDE_FILE)
+    {
+        ("files", "so that no file is excluded by it")
+    } else if name.contains(['*', '?', '[']) {
+        ("files", "so that it matches no file")
+    } else {
+        return None;
+    };
+    Some(Diagnostic {
+        range: node.text_range(),
+        severity: Severity::Warning,
+        code: "glued-comma",
+        message: format!(
+            "ld reads `{name},` as one pattern, which matches no `{name}` {what}, {effect}; \
+             separate the patterns with spaces, as ld has no comma here"
+        ),
     })
 }
 
