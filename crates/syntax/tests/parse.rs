@@ -1134,6 +1134,50 @@ fn pattern_numbers_before_glob() {
 }
 
 #[test]
+fn pattern_numbers_before_glob_end_no_body() {
+    // In commands and expressions, `/*` right after a number opens a
+    // comment, which here would run on to the `*/` before a `:`: what a
+    // section body item is must not be decided on that, or `build/2` looks
+    // like the name of the next output section. GNU ld 2.42 links each of
+    // these (probe accept_pattern_number_glob_before_comment).
+    for glob in ["build/2/*.o", "lib-1/*.o", "2/*.o", "*-1/*.o"] {
+        for next in [".x /* c */ : { }", ".x (NOLOAD) /* c */ : { }"] {
+            let s = format!(
+                "SECTIONS {{ .t : {{ {glob}(.text) *(.text) }} .d : {{ *(.data) }} {next} }}"
+            );
+            assert_no_errors(&s);
+            assert_eq!(
+                node_texts(&s, SyntaxKind::FILE_PATTERN),
+                [glob, "*", "*"],
+                "{s}"
+            );
+            assert_eq!(count_nodes(&s, SyntaxKind::OUTPUT_SECTION), 3, "{s}");
+        }
+        // Nor does the comment make an assignment of the start of the
+        // pattern.
+        let s = format!("SECTIONS {{ .t : {{ {glob}(.text) }} .d : {{ y /* c */ = 1; }} }}");
+        assert_no_errors(&s);
+        assert_eq!(node_texts(&s, SyntaxKind::FILE_PATTERN), [glob], "{s}");
+        assert_eq!(
+            node_texts(&s, SyntaxKind::ASSIGNMENT),
+            ["y /* c */ = 1;"],
+            "{s}"
+        );
+    }
+    // A comment glued to a name still is one where ld reads it as part of
+    // the name, but no pattern goes on after it: `x` is assigned.
+    let s = "SECTIONS { .t : { x/* c */ = 1; x/**/ = 2; } }";
+    assert_no_errors(s);
+    assert_eq!(count_nodes(s, SyntaxKind::ASSIGNMENT), 2);
+    // Followed by an assignment operator, a pattern cut by a comment is the
+    // target of an assignment for ld (of the symbol `x-1/*c*/`); the
+    // server reads it as before, an assignment to `x-1`.
+    let s = "SECTIONS { .t : { x-1/*c*/ = 1; y-2/*c*/ += 2; } }";
+    assert_no_errors(s);
+    assert_eq!(count_nodes(s, SyntaxKind::ASSIGNMENT), 2);
+}
+
+#[test]
 fn pattern_lists_follow_the_wild_state_of_ld() {
     // GNU ld 2.42 links each of these (probe accept_pattern_list_wild_chars).
     for (text, patterns) in [

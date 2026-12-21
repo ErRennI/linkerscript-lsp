@@ -70,6 +70,13 @@ fn is_wild_char(c: char) -> bool {
         )
 }
 
+/// The length of the name of [`LexMode::Wild`] at the start of `text`, if
+/// it starts with a character of names there: the longest run of the
+/// characters of patterns.
+pub(crate) fn wild_name_len(text: &str) -> usize {
+    text.find(|c: char| !is_wild_char(c)).unwrap_or(text.len())
+}
+
 /// The characters that start a file name in ld's INPUTLIST state.
 fn is_file_name_start(c: char) -> bool {
     is_ident_start(c) || matches!(c, '/' | '~')

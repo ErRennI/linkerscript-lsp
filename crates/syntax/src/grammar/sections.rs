@@ -5,7 +5,7 @@ use super::{
     assert_cmd, assignment_stmt, at_assignment, at_command_start, expr, include_cmd, paren_command,
     script_name, top_level_cmd, Cmd, ASSIGN_OPS,
 };
-use crate::lexer::LexMode;
+use crate::lexer::{wild_name_len, LexMode};
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -391,44 +391,27 @@ pub(super) fn body_items(p: &mut Parser) {
 /// `false`, consuming nothing, where the body seems to have been left
 /// unclosed: at a command that cannot appear in it or at the next section.
 fn body_item(p: &mut Parser) -> bool {
-    if statement(p) {
-        return true;
-    }
-    if p.at(IDENT) && p.nth(1) == L_PAREN {
-        let kw = p.current_text();
-        if kw == "KEEP" {
-            keep(p);
-            return true;
+    // What the item is, is decided on the tokens of commands and
+    // expressions, unless they cut a pattern with a comment: then the
+    // tokens after that comment tell nothing, and the pattern does, as GNU
+    // ld reads it (in its WILD state).
+    let whole_pattern = at_pattern_cut_by_comment(p) && {
+        p.relex(LexMode::Wild);
+        // Assigned, it is the name of a symbol for ld. The server reads
+        // the assignment as it does without the comment.
+        let assigned = ASSIGN_OPS.contains(&p.nth(pattern_len(p)));
+        if assigned {
+            p.relex(LexMode::Script);
         }
-        if DATA_KWS.contains(&kw) {
-            keyword_expr(p, DATA_CMD);
-            return true;
+        !assigned
+    };
+    if !whole_pattern {
+        if let Some(item) = statement_item(p) {
+            return item;
         }
-        if kw == "FILL" {
-            keyword_expr(p, FILL_CMD);
-            return true;
-        }
+        // GNU ld reads input section descriptions in its WILD state.
+        p.relex(LexMode::Wild);
     }
-    if p.at_kw("CREATE_OBJECT_SYMBOLS") {
-        keyword(p, CREATE_OBJECT_SYMBOLS);
-        return true;
-    }
-    if p.at_kw("CONSTRUCTORS") {
-        keyword(p, CONSTRUCTORS);
-        return true;
-    }
-    if at_command_start(p) || at_output_section_start(p) {
-        return false;
-    }
-    if !at_pattern_start(p) {
-        p.err_recover(
-            "expected an input section description or statement",
-            PATTERN_START,
-        );
-        return true;
-    }
-    // GNU ld reads input section descriptions in its WILD state.
-    p.relex(LexMode::Wild);
     if at_pattern_start(p) {
         input_section(p);
         p.relex(LexMode::Script);
@@ -440,6 +423,73 @@ fn body_item(p: &mut Parser) -> bool {
         p.err_and_bump("expected an input section description or statement");
     }
     true
+}
+
+/// A body item other than an input section description, as for
+/// [`body_item`], or `None` where an input section description starts.
+fn statement_item(p: &mut Parser) -> Option<bool> {
+    if statement(p) {
+        return Some(true);
+    }
+    if p.at(IDENT) && p.nth(1) == L_PAREN {
+        let kw = p.current_text();
+        if kw == "KEEP" {
+            keep(p);
+            return Some(true);
+        }
+        if DATA_KWS.contains(&kw) {
+            keyword_expr(p, DATA_CMD);
+            return Some(true);
+        }
+        if kw == "FILL" {
+            keyword_expr(p, FILL_CMD);
+            return Some(true);
+        }
+    }
+    if p.at_kw("CREATE_OBJECT_SYMBOLS") {
+        keyword(p, CREATE_OBJECT_SYMBOLS);
+        return Some(true);
+    }
+    if p.at_kw("CONSTRUCTORS") {
+        keyword(p, CONSTRUCTORS);
+        return Some(true);
+    }
+    if at_command_start(p) || at_output_section_start(p) {
+        return Some(false);
+    }
+    if !at_pattern_start(p) {
+        p.err_recover(
+            "expected an input section description or statement",
+            PATTERN_START,
+        );
+        return Some(true);
+    }
+    None
+}
+
+/// Whether a pattern starts here that GNU ld reads on through a `/*`
+/// where commands and expressions are lexed ([`LexMode::Script`]) open a
+/// comment there: one with a slash and a star right after a number or
+/// punctuation, as in `build/2/*.o` or `lib-1/*.o`. That comment runs on
+/// to the next `*/`, so what comes after it may be anything, such as the
+/// `:` of an output section further on, which would make `build/2` look
+/// like its name. A comment that ld would not go on with the pattern
+/// after either, as in `x/* c */` and `x/**/`, does not count: a name then
+/// ends there for the server, also in an assignment.
+fn at_pattern_cut_by_comment(p: &Parser) -> bool {
+    let rest = p.nth_rest(0);
+    let name = wild_name_len(rest);
+    let mut lexed = p.nth_text(0).len();
+    let mut n = 1;
+    while lexed < name && p.nth_joined(n) {
+        lexed += p.nth_text(n).len();
+        n += 1;
+    }
+    // Within a name of the WILD state, only a comment can come between
+    // two tokens that are not joined.
+    lexed + 2 < name
+        && rest.get(lexed..).is_some_and(|cut| cut.starts_with("/*"))
+        && rest.as_bytes()[lexed + 2] != b'*'
 }
 
 /// `KEEP(input section descriptions)`, lexed in GNU ld's WILD state up to
@@ -585,6 +635,16 @@ fn exclude_file(p: &mut Parser) {
     p.expect(R_PAREN);
     m.complete(p, EXCLUDE_FILE);
     p.leave();
+}
+
+/// The number of tokens of the pattern that starts here, as [`pattern`]
+/// reads it (which a string is not).
+fn pattern_len(p: &Parser) -> usize {
+    let mut n = 1;
+    while PATTERN_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
+        n += 1;
+    }
+    n
 }
 
 /// A pattern as a node of `kind`: a quoted string, or pattern tokens written

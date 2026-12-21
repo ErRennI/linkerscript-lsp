@@ -292,6 +292,13 @@ impl<'t> Parser<'t> {
             .map_or("", |(_, range)| &self.text[range])
     }
 
+    /// The text from the start of the `n`-th token ahead to the end of the
+    /// input, trivia included (empty past the end).
+    pub(crate) fn nth_rest(&self, n: usize) -> &'t str {
+        self.token(self.pos + n)
+            .map_or("", |(_, range)| &self.text[usize::from(range.start())..])
+    }
+
     /// Whether the current token is the identifier `kw`. Keywords are
     /// case-sensitive, as in GNU ld.
     pub(crate) fn at_kw(&self, kw: &str) -> bool {
