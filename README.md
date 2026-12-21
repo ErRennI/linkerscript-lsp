@@ -66,6 +66,17 @@ language-servers = ["linkerscript-lsp"]
 
 Editor-side tree-sitter highlighting comes from third-party grammars, which may fail to parse some real-world scripts; the server's semantic tokens cover that.
 
+## Known limitations
+
+GNU ld reads names differently depending on where they are; the server approximates that. Where the two still differ:
+
+- In an expression, a `/` between names written without spaces is part of one symbol name for ld: `x = y/2;` uses the symbol `y/2`. The server reads a division.
+- In an input section list, a comma written right after a name is part of it for ld: `*(.text, .data)` places only `.data`, as the pattern `.text,` matches nothing. The server reads two patterns and does not warn.
+- `/*` right after a number in a file name pattern opens a comment, as it does in an expression, unless the number comes right after a `/` (`build/2/*.o` is fine). So `2/*.o(.text)` and `lib-1/*.o(.text)` get an "unterminated comment" error, though ld reads a pattern there; `[2]/*.o` and `lib-[1]/*.o` match the same files and work.
+- Inside `INPUT(...)` and `GROUP(...)`, ld ignores a `#` and reads what follows as file names; the server reads a comment to the end of the line.
+- A byte order mark at the start of a file gets a warning: ld links the file, but warns "ignoring invalid character" for each of its bytes.
+- A script is checked with the files it `INCLUDE`s that are found next to it or in its `SEARCH_DIR`s, not with ld's `-L` paths, build output or other scripts given by more `-T` options. Names that come from those (as when riscv-rt's `link.x` is opened without its `memory.x`) get warnings, not errors, by design.
+
 ## Development
 
 ```sh
