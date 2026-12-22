@@ -7,10 +7,13 @@
 //! is none inside parentheses. At most one blank line is kept, none at the
 //! start or end of a block. Comments are kept where they are: a comment on
 //! a line of its own stays so, indented like its block, and a comment after
-//! code stays on that line; their text is not changed. Where a comment ends
-//! a line inside a statement, the statement goes on one level deeper on the
-//! next line. A `#` comment always ends its line, as it runs to the end of
-//! the line in the input.
+//! code stays on that line; their text is not changed, line endings
+//! included. Where a comment ends a line inside a statement, the statement
+//! goes on one level deeper on the next line; where that puts the `{` of a
+//! block on a line of its own, the items of the block go one level deeper
+//! than that line, and its `}` under the `{`. A `#` comment always ends its
+//! line, as it runs to the end of the line in the input. Lines end as most
+//! line breaks between the tokens of the input do (see [`line_ending`]).
 //!
 //! Spaces are never added inside names and patterns, nor removed where
 //! that would change how the text is read: `foo.o/*c*/` is one pattern, and
@@ -32,8 +35,8 @@ pub(crate) const INDENT: &str = "    ";
 /// The text of `file` formatted, or `None` if it has syntax errors or
 /// invalid characters (which GNU ld skips like whitespace, and which would
 /// be moved or lost), other than a byte order mark at its start, which
-/// stays there. Lines end with `\r\n` if all of those of `file` do, and
-/// with `\n` otherwise.
+/// stays there. Lines end as most of those of `file` do; see
+/// [`line_ending`].
 pub fn format(an: &Analysis, file: FileId) -> Option<String> {
     let parse = an.parse(file);
     let text = an.file_text(file);
@@ -49,10 +52,47 @@ pub fn format(an: &Analysis, file: FileId) -> Option<String> {
         one_line: parse.assignments_read_as_files().to_vec(),
         ..Collector::default()
     };
-    collector.root(&parse.syntax_node());
-    let crlf = text.contains('\n') && text.matches('\n').count() == text.matches("\r\n").count();
-    let newline = if crlf { "\r\n" } else { "\n" };
+    let root = parse.syntax_node();
+    collector.root(&root);
+    let newline = line_ending(&root);
     Some(format!("{bom}{}", print(&collector.pieces, newline)))
+}
+
+/// The line ending of most of the line breaks between the tokens of
+/// `root`: `\r\n` or a lone `\n`, the one that comes first on a tie, and
+/// `\n` where there is none. A `\r` alone ends no line, for GNU ld (which
+/// counts lines by `\n`) as for the lexer. The line breaks in comments and
+/// strings are their own, which formatting keeps: counting them would
+/// make the formatted text, where blank lines are dropped, end its lines
+/// otherwise.
+fn line_ending(root: &SyntaxNode) -> &'static str {
+    let (mut crlf, mut lf) = (0usize, 0usize);
+    let mut first = None;
+    let whitespace = root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == WHITESPACE);
+    for token in whitespace {
+        let text = token.text();
+        let both = text.matches("\r\n").count();
+        crlf += both;
+        lf += text.matches('\n').count() - both;
+        if first.is_none() {
+            if let Some(i) = text.find('\n') {
+                first = Some(text[..i].ends_with('\r'));
+            }
+        }
+    }
+    let use_crlf = match crlf.cmp(&lf) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => first == Some(true),
+    };
+    if use_crlf {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 /// Nodes written as they are: names and patterns, whose tokens are read as
@@ -215,6 +255,8 @@ enum Piece {
         /// The name that GNU ld reads through its end, if any: a character
         /// of this set written right after it would be part of the name.
         name: Option<NameChars>,
+        /// Whether it is the `{` or the `}` of a block.
+        brace: Option<Brace>,
     },
     Comment {
         token: SyntaxToken,
@@ -222,6 +264,16 @@ enum Piece {
         /// Its indentation on a line of its own.
         depth: usize,
     },
+}
+
+/// The braces of a block, whose items are indented one level deeper than
+/// the line of its `{`.
+#[derive(Clone, Copy)]
+enum Brace {
+    /// The `{` of a block whose items are this many levels deep where it
+    /// is on the line that the block's item starts.
+    Open(usize),
+    Close,
 }
 
 impl Piece {
@@ -296,6 +348,7 @@ impl Collector {
             let open = element.kind() == L_CURLY;
             self.element(element, depth);
             if open {
+                self.mark_brace(Brace::Open(depth + 1));
                 break;
             }
         }
@@ -306,6 +359,7 @@ impl Collector {
                 self.line = Some(depth);
             }
             self.code(Code::Token(close), depth + 1);
+            self.mark_brace(Brace::Close);
         }
         for element in children {
             self.element(element, depth);
@@ -399,7 +453,15 @@ impl Collector {
             continuation,
             in_expression,
             name,
+            brace: None,
         });
+    }
+
+    /// Marks the code piece just pushed as a brace of a block.
+    fn mark_brace(&mut self, brace: Brace) {
+        if let Some(Piece::Code { brace: mark, .. }) = self.pieces.last_mut() {
+            *mark = Some(brace);
+        }
     }
 
     /// The name that GNU ld reads through the end of `code`, which is to be
@@ -446,6 +508,8 @@ fn print(pieces: &[Piece], newline: &str) -> String {
         out: String::new(),
         newline,
         line_has_code: false,
+        line_depth: 0,
+        deeper: Vec::new(),
     };
     let mut last_code: Option<&Code> = None;
     for (i, piece) in pieces.iter().enumerate() {
@@ -461,13 +525,14 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                 } else {
                     out.out.push(' ');
                 }
-                out.out.push_str(token.text());
+                out.out.push_str(comment_text(token));
             }
             Piece::Code {
                 code,
                 newlines_before,
                 line,
                 continuation,
+                brace,
                 ..
             } => {
                 let close = code.first_kind() == R_CURLY;
@@ -516,6 +581,18 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                 out.out.push_str(&code.text());
                 out.line_has_code = true;
                 last_code = Some(code);
+                match brace {
+                    // The items go one level deeper than the line of `{`,
+                    // which a comment may have put on a line of its own.
+                    Some(Brace::Open(depth)) => {
+                        let deeper = (out.line_depth + 1).saturating_sub(*depth);
+                        out.deeper.push(deeper);
+                    }
+                    Some(Brace::Close) => {
+                        out.deeper.pop();
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -525,16 +602,35 @@ fn print(pieces: &[Piece], newline: &str) -> String {
     out.out
 }
 
+/// The text of a comment as written. A `#` comment is written without the
+/// `\r`s that end it, as in `\r\r\n`, which belong to the end of its line:
+/// written before a `\n`, the last of them would end the line instead.
+fn comment_text(token: &SyntaxToken) -> &str {
+    let text = token.text();
+    if text.starts_with('#') {
+        text.trim_end_matches('\r')
+    } else {
+        text
+    }
+}
+
 struct Printer<'a> {
     out: String,
     newline: &'a str,
     /// Whether code has been written on the current line.
     line_has_code: bool,
+    /// How many levels the current line is indented.
+    line_depth: usize,
+    /// For each block being written, how many levels deeper than their
+    /// depth its lines are indented, because a comment put its `{` on a
+    /// line of its own.
+    deeper: Vec<usize>,
 }
 
 impl Printer<'_> {
     /// Ends the current line, unless nothing has been written yet, adding
-    /// a blank line if `blank`, and indents the next one `depth` times.
+    /// a blank line if `blank`, and indents the next one `depth` times,
+    /// and as many more as the blocks it is in are indented deeper.
     fn start_line(&mut self, after_text: bool, blank: bool, depth: usize) {
         if after_text {
             self.out.push_str(self.newline);
@@ -542,7 +638,8 @@ impl Printer<'_> {
                 self.out.push_str(self.newline);
             }
         }
-        for _ in 0..depth {
+        self.line_depth = depth + self.deeper.last().copied().unwrap_or(0);
+        for _ in 0..self.line_depth {
             self.out.push_str(INDENT);
         }
         self.line_has_code = false;

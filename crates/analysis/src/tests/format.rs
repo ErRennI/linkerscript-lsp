@@ -187,11 +187,11 @@ fn format_keeps_hash_comments_ending_their_lines() {
                 3;
             SECTIONS # sections
                 {
-                .text : {
-                    *(.te #xt
-                        )
-                } # end
-            }
+                    .text : {
+                        *(.te #xt
+                            )
+                    } # end
+                }
         "#]],
     );
 }
@@ -609,13 +609,13 @@ fn format_comments_around_braces() {
             SECTIONS
                 /* before the brace */
                 {
-                .a : { /* only a comment */
+                    .a : { /* only a comment */
+                    }
+                    .b : {
+                        /* alone */
+                    }
+                    .c : /* between */ {} /* after */ >RAM
                 }
-                .b : {
-                    /* alone */
-                }
-                .c : /* between */ {} /* after */ >RAM
-            }
         "#]],
     );
 }
@@ -661,9 +661,178 @@ fn format_line_endings() {
         format_checked(&mut an, file),
         "MEMORY {\r\n    RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\r\n}\r\n"
     );
-    let mixed = "ENTRY(a)\r\nENTRY(b)\n";
-    let (mut an, file, _) = fixture(mixed);
-    assert_eq!(format_checked(&mut an, file), "ENTRY(a)\nENTRY(b)\n");
+}
+
+/// How many line breaks between the tokens of `text` (not in comments or
+/// strings) are `\r\n`, and how many a lone `\n`.
+fn line_endings_between_tokens(text: &str) -> (usize, usize) {
+    let mut offset = 0;
+    let (mut crlf, mut lf) = (0, 0);
+    for token in lex(text) {
+        let start = offset;
+        offset += usize::from(token.len);
+        if token.kind == SyntaxKind::WHITESPACE {
+            let space = &text[start..offset];
+            let both = space.matches("\r\n").count();
+            crlf += both;
+            lf += space.matches('\n').count() - both;
+        }
+    }
+    (crlf, lf)
+}
+
+#[test]
+fn format_uses_dominant_line_ending() {
+    for (text, formatted) in [
+        // Two CRLF lines and one LF line give CRLF throughout, the final
+        // line break included.
+        (
+            "ENTRY(a)\r\nENTRY(b)\r\nENTRY(c)\n",
+            "ENTRY(a)\r\nENTRY(b)\r\nENTRY(c)\r\n",
+        ),
+        (
+            "ENTRY(a)\nENTRY(b)\r\nENTRY(c)\n",
+            "ENTRY(a)\nENTRY(b)\nENTRY(c)\n",
+        ),
+        // A tie goes to the first line ending of the file.
+        ("ENTRY(a)\r\nENTRY(b)\n", "ENTRY(a)\r\nENTRY(b)\r\n"),
+        ("ENTRY(a)\nENTRY(b)\r\n", "ENTRY(a)\nENTRY(b)\n"),
+        // A file with none gets `\n`.
+        ("ENTRY(a) ENTRY(b)", "ENTRY(a)\nENTRY(b)\n"),
+        // A `\r` alone ends no line, for GNU ld as for the lexer.
+        ("ENTRY(a)\rENTRY(b)\r\n", "ENTRY(a)\r\nENTRY(b)\r\n"),
+        ("ENTRY(a)\r\rENTRY(b)\r", "ENTRY(a)\nENTRY(b)\n"),
+        // The separators between items and inside blocks.
+        (
+            "SECTIONS {\r\n.text : { *(.text) }\r\n\r\n\r\n.data : { *(.data) } }",
+            "SECTIONS {\r\n    .text : {\r\n        *(.text)\r\n    }\r\n\r\n    \
+             .data : {\r\n        *(.data)\r\n    }\r\n}\r\n",
+        ),
+    ] {
+        let (mut an, file, _) = fixture(text);
+        assert_eq!(format_checked(&mut an, file), formatted, "{text:?}");
+    }
+}
+
+#[test]
+fn format_keeps_comment_line_endings() {
+    // A comment keeps its own line endings, whatever the file's are.
+    check(
+        "/* a\nb */\r\nENTRY(a)\r\nx = 1 + /* c\n d */ 2;\r\n",
+        expect!["/* a\nb */\r\nENTRY(a)\r\nx = 1 + /* c\n d */ 2;\r\n"],
+    );
+    check(
+        "MEMORY\n{\n  RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\n}\n",
+        expect!["MEMORY {\n    RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\n}\n"],
+    );
+    // Only line breaks between tokens count: those in comments are the
+    // comments' own, and would make the output's dominant line ending
+    // differ from the input's where blank lines are dropped.
+    check(
+        "/* a\r\nb\r\nc\r\n*/\n\n\n\nENTRY(a)\n",
+        expect!["/* a\r\nb\r\nc\r\n*/\n\nENTRY(a)\n"],
+    );
+    // The text of a `#` comment is kept, up to the end of its line.
+    check(
+        "# 1 \"a.ld\"\r\n#\tb \r\nENTRY(a) # c\nENTRY(b)\r\n",
+        expect!["# 1 \"a.ld\"\r\n#\tb \r\nENTRY(a) # c\r\nENTRY(b)\r\n"],
+    );
+}
+
+#[test]
+fn format_mixed_endings_idempotent() {
+    for text in [
+        "ENTRY(a)\r\nENTRY(b)\nENTRY(c)\r\n",
+        "ENTRY(a)\nENTRY(b)\r\nENTRY(c)\n\r\n",
+        "/*\r\n\r\n\r\n*/\n\n\n\n\nENTRY(a)\n",
+        "/* a\r\nb */",
+        "/* a\nb */\r\n\r\n\r\nENTRY(a)\n",
+        "SECTIONS {\r\n  .text : {\n    *(.text) /* a\nb */\r\n  }\n}\r\n",
+        "MEMORY\r\n/* a\nb */\n{\r\n  RAM : ORIGIN = 0, LENGTH = 1K\n}\r\n",
+        "ENTRY(a)\rENTRY(b)\n\r\n",
+        "ENTRY(a) /* \r */\r\r\nENTRY(b)\r\n",
+        // `\r`s that end a `#` comment, before the line's `\r\n` or `\n`.
+        "# a\r\r\nENTRY(a)\n",
+        "# a\r\r\r\nENTRY(a)\nENTRY(b)\n\n\n\n",
+        "ENTRY(a) # a\r",
+        "x = 1 + # a\r\r\n 2;\n",
+    ] {
+        let (mut an, file, _) = fixture(text);
+        let formatted = format_checked(&mut an, file);
+        let (crlf, lf) = line_endings_between_tokens(&formatted);
+        assert!(crlf == 0 || lf == 0, "{text:?}: {formatted:?}");
+        assert!(
+            formatted.ends_with(if crlf > 0 { "\r\n" } else { "\n" }),
+            "{text:?}: {formatted:?}"
+        );
+    }
+}
+
+#[test]
+fn format_indents_after_comment_before_brace() {
+    // Where a comment on a line of its own puts `{` on a line of its own,
+    // the items go one level deeper than that `{`, and `}` under it.
+    check(
+        ".t :\n/* c */\n{\n*(.t)\n}",
+        expect![[r#"
+            .t :
+                /* c */
+                {
+                    *(.t)
+                }
+        "#]],
+    );
+    check(
+        "SECTIONS\n/* c */\n{\n.t : { *(.t) }\n}\n\
+         MEMORY\n# c\n{\nRAM : ORIGIN = 0, LENGTH = 1K\n}\n\
+         SECTIONS {\n\
+         .u : /* a */\n/* b */\n{\n*(.u)\n} >RAM\n\
+         .v :\n/* c */ {\n*(.v)\n/* d */\n}\n\
+         .w : /* e */\n{\n.x = 1; /* f */\n}\n\
+         .y :\n/* g */\n{}\n\
+         OVERLAY : # h\n{\n.o1 /* i */\n{\n*(.o1)\n}\n}\n\
+         }\n",
+        expect![[r#"
+            SECTIONS
+                /* c */
+                {
+                    .t : {
+                        *(.t)
+                    }
+                }
+            MEMORY
+                # c
+                {
+                    RAM : ORIGIN = 0, LENGTH = 1K
+                }
+            SECTIONS {
+                .u : /* a */
+                    /* b */
+                    {
+                        *(.u)
+                    } >RAM
+                .v :
+                    /* c */ {
+                        *(.v)
+                        /* d */
+                    }
+                .w : /* e */
+                    {
+                        .x = 1; /* f */
+                    }
+                .y :
+                    /* g */
+                    {}
+                OVERLAY : # h
+                    {
+                        .o1 /* i */
+                            {
+                                *(.o1)
+                            }
+                    }
+            }
+        "#]],
+    );
 }
 
 #[test]
