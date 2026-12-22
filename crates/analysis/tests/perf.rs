@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use analysis::{completions, diagnostics, Analysis, FileId, Severity, TextSize};
 use perf_inputs::{
-    cortex_m_rt_edit, generate_include_chain, generate_large_script, stm32f4_edit, TypingEdit,
-    CORTEX_M_MEMORY,
+    cortex_m_rt_edit, deep_parens, defined_chain, generate_include_chain, generate_large_script,
+    plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
 };
 
 /// An analysis of `generate_large_script(lines)` as `/bench/main.ld` and an
@@ -58,6 +58,29 @@ fn large_script_alone_has_no_errors() {
     // Only the `INCLUDE` of the chain, which is not loaded.
     let codes: Vec<_> = diags.iter().map(|d| d.code).collect();
     assert_eq!(codes, vec!["include-not-found"]);
+}
+
+/// The long expressions of the benchmarks have no errors, and only those
+/// of the `?:` chain warn: its conditions are symbols no script defines,
+/// where those of the `DEFINED` chain are guarded.
+#[test]
+fn pathological_inputs_have_no_errors() {
+    let inputs = [
+        (deep_parens(100), 0),
+        (ternary_chain(100), 100),
+        (defined_chain(100), 0),
+        (plus_chain(100), 0),
+    ];
+    for (text, warnings) in inputs {
+        let mut an = Analysis::default();
+        let file = an.set_file("/bench/long.ld".into(), text);
+        let diags = diagnostics(&an, file);
+        assert!(
+            diags.iter().all(|d| d.severity == Severity::Warning),
+            "{diags:?}"
+        );
+        assert_eq!(diags.len(), warnings, "{diags:?}");
+    }
 }
 
 /// A character typed in a typical script, then the diagnostics and the

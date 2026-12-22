@@ -105,6 +105,45 @@ fn push_section(out: &mut String, i: usize) {
     ));
 }
 
+/// `x = ((...(1)...));` with `depth` levels of parentheses, as deep as the
+/// parser takes (5 000) when `depth` is near that.
+pub fn deep_parens(depth: usize) -> String {
+    format!("x = {}1{};\n", "(".repeat(depth), ")".repeat(depth))
+}
+
+/// `x = a0 ? 0 : a1 ? 1 : ... : 0;`, a `?:` chain of `links` links whose
+/// conditions are symbols that no script defines.
+pub fn ternary_chain(links: usize) -> String {
+    let mut out = String::from("x = ");
+    for i in 0..links {
+        out.push_str(&format!("a{i} ? {i} : "));
+    }
+    out.push_str("0;\n");
+    out
+}
+
+/// `x = DEFINED(c0) ? c0 : DEFINED(c1) ? c1 : ... : 0;`, a chain of
+/// `links` uses of symbols that no script defines, each guarded by
+/// `DEFINED`, which exempts it from the undefined-symbol warning.
+pub fn defined_chain(links: usize) -> String {
+    let mut out = String::from("x = ");
+    for i in 0..links {
+        out.push_str(&format!("DEFINED(c{i}) ? c{i} : "));
+    }
+    out.push_str("0;\n");
+    out
+}
+
+/// `x = 1+1+...+1;` with `terms` terms.
+pub fn plus_chain(terms: usize) -> String {
+    let mut out = String::from("x = 1");
+    for _ in 1..terms {
+        out.push_str("+1");
+    }
+    out.push_str(";\n");
+    out
+}
+
 /// `stm32f4.ld` of the syntax crate's corpus: a typical vendor script.
 pub const STM32F4: &str = include_str!("../../../syntax/tests/corpus/stm32f4.ld");
 /// `link.x` of a Cortex-M runtime, from the syntax crate's corpus; it
