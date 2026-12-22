@@ -1,7 +1,9 @@
 //! Inlay hints: where each memory region ends.
 
 use syntax::ast::{AstNode, MemoryRegion};
+use syntax::SyntaxKind;
 
+use crate::tree::{kind_of, nodes_where};
 use crate::{region_bounds, Analysis, FileId, TextSize};
 
 /// A label shown in the text at `offset`.
@@ -15,7 +17,13 @@ pub struct InlayHint {
 /// the address it ends at.
 pub fn inlay_hints(an: &Analysis, file: FileId) -> Vec<InlayHint> {
     let root = an.parse(file).syntax_node();
-    root.descendants()
+    // A region that is empty holds no token (no token is empty), so it
+    // gets no hint: those that are not empty are all to look at.
+    let regions = nodes_where(&root, |node| {
+        kind_of(node.kind()) == SyntaxKind::MEMORY_REGION
+    });
+    regions
+        .into_iter()
         .filter_map(MemoryRegion::cast)
         .filter_map(|region| {
             let name = region.name()?.text();
