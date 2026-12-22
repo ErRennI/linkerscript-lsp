@@ -176,6 +176,23 @@ fn a_name_ld_reads_as_a_number_gets_quotes() {
         "Change to `$AB`",
         "\"$AB\" = 4; x = \"$AB\";",
     );
+    // A region is declared with its name: one that reads as a number up to
+    // a `-` gets quotes where it is used too.
+    for (region, written) in [
+        ("FD-CAN", "\"FD-CAN\""),
+        ("$AB-1", "\"$AB-1\""),
+        ("RAM-AB", "RAM-AB"),
+    ] {
+        let script = |at: &str| {
+            format!("MEMORY {{ \"{region}\" : o = 0, l = 1 }} SECTIONS {{ .t : {{}} >{at} }}")
+        };
+        let typo = format!("{region}x");
+        assert_fix(
+            &script(&typo),
+            &format!("Change to `{region}`"),
+            &script(written),
+        );
+    }
 }
 
 #[test]
@@ -599,6 +616,12 @@ fn add_region_quotes_the_names_ld_reads_as_numbers() {
         ("ABHX", "ABHX"),
         ("Ob", "Ob"),
         ("$x", "$x"),
+        // ld ends that name at `-` and `+`, and reads a number before them.
+        ("FD-CAN", "\"FD-CAN\""),
+        ("BB+SRAM", "\"BB+SRAM\""),
+        ("$AB-1", "\"$AB-1\""),
+        ("RAM-2", "RAM-2"),
+        ("RAM-AB", "RAM-AB"),
     ] {
         let uses = format!("SECTIONS {{ .t : {{}} >{name} }}");
         assert_edit(
@@ -1158,6 +1181,19 @@ SECTIONS
 }
 ",
         &["Add `BBB` to MEMORY"],
+        &[],
+    ),
+    (
+        "//- /main.ld
+MEMORY { ROM : o = 0x1000, l = 0x1000 }
+SECTIONS
+{
+    .text : { *(.text) } >ROM
+    .data : { *(.data) *(.a) *(.b) } >ROM
+    .x : { *(.nosuch) } >FD-CAN
+}
+",
+        &["Add `FD-CAN` to MEMORY"],
         &[],
     ),
     (

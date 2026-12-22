@@ -249,10 +249,15 @@ pub(crate) fn check_not_reserved(kind: DefKind, name: &str) -> Result<(), String
     }
     // Symbols are used in expressions, and ld reads the name of a region
     // declared after another one in the lookahead of the expression before
-    // it.
+    // it, where it ends the name at `-` and `+`: `FD-CAN` reads as the
+    // number `F` with the radix letter `D`, then `-CAN`.
+    let read = match kind {
+        DefKind::Region => name.split(['-', '+']).next().unwrap_or(name),
+        _ => name,
+    };
     let in_expression = matches!(kind, DefKind::Symbol | DefKind::Region);
-    if reads_as_number(name, in_expression) {
-        return Err(format!("ld reads `{name}` as a number"));
+    if reads_as_number(read, in_expression) {
+        return Err(format!("ld reads `{read}` as a number"));
     }
     Ok(())
 }

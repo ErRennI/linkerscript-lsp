@@ -431,6 +431,11 @@ fn rename_rejects_names_ld_reads_as_numbers() {
     let (an, file, at) = fixture("MEMORY { ROM : o = 0, l = 1 $0RAM : o = 1, l = 1 }\n");
     assert!(rename(&an, file, at, "BBB").is_err());
     assert!(rename(&an, file, at, "RAMB").is_ok());
+    // A bare name with `-` is refused as any other with it is.
+    assert_eq!(
+        rename(&an, file, at, "FD-CAN").unwrap_err(),
+        "`FD-CAN` is not a valid name"
+    );
     // ld reads section names whole.
     let (an, file, at) = fixture("SECTIONS { $0.a : { } }\nx = SIZEOF(.a);\n");
     assert!(rename(&an, file, at, "BBB").is_ok());
