@@ -169,7 +169,7 @@ pub fn prepare_rename(an: &Analysis, file: FileId, offset: TextSize) -> Option<T
 }
 
 /// `range` without the quotes around the name, if it has any.
-fn inner_range(an: &Analysis, file: FileId, range: TextRange) -> TextRange {
+pub(crate) fn inner_range(an: &Analysis, file: FileId, range: TextRange) -> TextRange {
     let text = &an.file_text(file)[range];
     if !text.starts_with('"') {
         return range;
@@ -216,7 +216,7 @@ pub fn rename(
         .collect())
 }
 
-fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
+pub(crate) fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
     let tokens = lex(name);
     let single_ident = matches!(tokens.as_slice(), [t]
         if t.kind == SyntaxKind::IDENT && usize::from(t.len) == name.len());

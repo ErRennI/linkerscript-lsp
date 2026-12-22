@@ -882,7 +882,12 @@ fn binutils_ldscripts() -> Vec<(String, String)> {
 }
 
 /// The codes of the warnings that real scripts must never get.
-const NEW_WARNINGS: &[&str] = &["glued-operator", "glued-comma", "assignment-as-file"];
+const NEW_WARNINGS: &[&str] = &[
+    "glued-operator",
+    "glued-comma",
+    "assignment-as-file",
+    "undefined-section",
+];
 
 /// The diagnostics with a code of [`NEW_WARNINGS`] of the script `text`.
 fn new_warnings(name: &str, text: &str) -> Vec<Diagnostic> {
@@ -1522,4 +1527,40 @@ fn quoted_assignment_targets_are_fine() {
     let (d, covered) = only("x = \"not defined\";", "undefined-symbol");
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "\"not defined\"");
+}
+
+// undefined-section
+
+#[test]
+fn undefined_section_in_a_function_of_a_section() {
+    for func in ["ADDR", "SIZEOF", "LOADADDR", "ALIGNOF"] {
+        let text = format!("SECTIONS {{ .text : {{}} x = {func}(.nosuch); }}");
+        assert_codes(&text, &["undefined-section"]);
+        let (d, covered) = only(&text, "undefined-section");
+        // The section may come from an input file.
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(covered, ".nosuch");
+    }
+}
+
+#[test]
+fn undefined_section_not_where_ld_accepts_it() {
+    for text in [
+        "NOCROSSREFS(.a .nosuch) SECTIONS { .a : {} }",
+        "SECTIONS { .a : {} } NOCROSSREFS_TO(.a .nosuch)",
+        // The sections of the default script are output sections too.
+        "x = ADDR(.text);",
+        "SECTIONS { x = SIZEOF(NEXT_SECTION) + ALIGNOF(NEXT_SECTION); .a : {} }",
+        "SECTIONS { .a : {} x = ADDR(.text); } INSERT AFTER .data;",
+    ] {
+        let d = diags(text);
+        assert!(!codes(&d).contains(&"undefined-section"), "{text:?} {d:#?}");
+    }
+}
+
+#[test]
+fn undefined_section_says_where_it_may_be() {
+    let text = "INCLUDE gone.ld\nSECTIONS { x = ADDR(.nosuch); }";
+    let (d, _) = only(text, "undefined-section");
+    assert!(d.message.contains("`gone.ld`"), "{}", d.message);
 }

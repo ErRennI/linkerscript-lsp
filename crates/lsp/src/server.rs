@@ -244,6 +244,49 @@ impl FileQuery<'_> {
     }
 }
 
+/// The LSP quick fixes of the diagnostics of the document of `q` in
+/// `range`. An edit of a file without a URI is left out, and an action with
+/// no edit left.
+fn code_actions(q: &FileQuery, range: lsp::Range) -> Vec<lsp::CodeActionOrCommand> {
+    let range = TextRange::new(
+        q.offset(range.start),
+        q.offset(range.end).max(q.offset(range.start)),
+    );
+    let actions = analysis::code_actions(q.an, q.file, range);
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let diagnostics = analysis::diagnostics(q.an, q.file);
+    let mut locator = q.locator();
+    actions
+        .into_iter()
+        .filter_map(|action| {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|d| d.code == action.diagnostic_code && d.range == action.diagnostic_range)?;
+            let diagnostic = convert::diagnostic(&q.index, diagnostic.clone());
+            let mut changes: HashMap<lsp::Uri, Vec<lsp::TextEdit>> = HashMap::new();
+            for edit in &action.edits {
+                let range = FileRange {
+                    file: edit.file,
+                    range: edit.range,
+                };
+                if let Some(location) = locator.location(range) {
+                    changes
+                        .entry(location.uri)
+                        .or_default()
+                        .push(lsp::TextEdit::new(location.range, edit.new_text.clone()));
+                }
+            }
+            (!changes.is_empty()).then(|| {
+                lsp::CodeActionOrCommand::CodeAction(convert::code_action(
+                    action, diagnostic, changes,
+                ))
+            })
+        })
+        .collect()
+}
+
 /// The range a name completed at `offset` replaces: all of the
 /// identifier or quoted name that holds the character before `offset`, so
 /// that no part of it or of its quotes is left over, within the line of
@@ -490,6 +533,12 @@ fn capabilities(config: Config) -> lsp::ServerCapabilities {
             retrigger_characters: None,
             work_done_progress_options: Default::default(),
         }),
+        code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+            lsp::CodeActionOptions {
+                code_action_kinds: Some(vec![lsp::CodeActionKind::QUICKFIX]),
+                ..Default::default()
+            },
+        )),
         definition_provider: Some(lsp::OneOf::Left(true)),
         references_provider: Some(lsp::OneOf::Left(true)),
         rename_provider: Some(rename),
@@ -649,6 +698,26 @@ impl LanguageServer for Backend {
         self.query_file("textDocument/signatureHelp", &at.text_document.uri, |q| {
             analysis::signature_help(q.an, q.file, q.offset(at.position))
                 .map(convert::signature_help)
+        })
+        .await
+    }
+
+    async fn code_action(
+        &self,
+        params: lsp::CodeActionParams,
+    ) -> jsonrpc::Result<Option<lsp::CodeActionResponse>> {
+        // A kind asked for includes its sub-kinds; the empty one is all.
+        let quickfix = lsp::CodeActionKind::QUICKFIX;
+        let wanted = params.context.only.as_ref().is_none_or(|only| {
+            only.iter()
+                .any(|kind| kind.as_str().is_empty() || *kind == quickfix)
+        });
+        self.query_file("textDocument/codeAction", &params.text_document.uri, |q| {
+            Some(if wanted {
+                code_actions(q, params.range)
+            } else {
+                Vec::new()
+            })
         })
         .await
     }

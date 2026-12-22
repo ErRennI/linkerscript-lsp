@@ -256,7 +256,7 @@ fn finish(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diags
 }
 
-/// Uses in `file` of regions, segments and symbols that the include
+/// Uses in `file` of regions, segments, sections and symbols that the include
 /// closure of `file` does not define. `exempting` holds the nodes of the
 /// file whose names need no definition.
 fn undefined_names(
@@ -272,6 +272,7 @@ fn undefined_names(
         None => (Severity::Error, String::new()),
     };
     let text = an.file_text(file);
+    let sections_known = OnceCell::new();
     for r in model.refs().iter().filter(|r| r.file == file) {
         if model.defs_named(r.kind, &r.name).next().is_some() {
             continue;
@@ -298,6 +299,16 @@ fn undefined_names(
                 let (code, message) = undefined_symbol(&text[r.range], &r.name);
                 (Severity::Warning, code, message)
             }
+            DefKind::Section
+                if names_an_output_section(root, r)
+                    && *sections_known.get_or_init(|| lays_out_all_sections(an, file)) =>
+            {
+                (
+                    Severity::Warning,
+                    "undefined-section",
+                    undefined_section(&r.name, &maybe),
+                )
+            }
             _ => continue,
         };
         out.push(Diagnostic {
@@ -307,6 +318,50 @@ fn undefined_names(
             message,
         });
     }
+}
+
+/// The message of a use in `ADDR`, `SIZEOF` and the like of the section
+/// `name`, which the script does not define. GNU ld stops at it unless it
+/// is an output section after all, as that of an input section the script
+/// does not place is, which the script cannot tell.
+fn undefined_section(name: &str, maybe: &str) -> String {
+    if maybe.is_empty() {
+        format!(
+            "section `{name}` is not an output section of the script; ld stops with an \
+             error unless an input file has a section of that name"
+        )
+    } else {
+        format!("section `{name}` is not defined{maybe}")
+    }
+}
+
+/// Whether `r` is the argument of a builtin function that must be an output
+/// section: not a name in `NOCROSSREFS` or `INSERT`, and not the
+/// `NEXT_SECTION` that `SIZEOF` and `ALIGNOF` take for the output section
+/// that follows.
+fn names_an_output_section(root: &SyntaxNode, r: &Ref) -> bool {
+    node_covering(root, r.range)
+        .and_then(|node| node.ancestors().find_map(CallExpr::cast))
+        .is_some_and(|call| {
+            r.name != "NEXT_SECTION" || !matches!(call.func_name().as_str(), "SIZEOF" | "ALIGNOF")
+        })
+}
+
+/// Whether the output sections are those the script of `file` names: it has
+/// a `SECTIONS` command, and no `INSERT`. Without the one, or with the
+/// other, those of ld's default script are there too.
+fn lays_out_all_sections(an: &Analysis, file: FileId) -> bool {
+    let mut sections = false;
+    for f in an.include_closure(file) {
+        for node in an.parse(f).syntax_node().descendants() {
+            match node.kind() {
+                SyntaxKind::SECTIONS_CMD => sections = true,
+                SyntaxKind::INSERT_CMD => return false,
+                _ => {}
+            }
+        }
+    }
+    sections
 }
 
 /// The code and message of a use, written `written`, of the symbol `name`,

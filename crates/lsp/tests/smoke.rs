@@ -578,6 +578,48 @@ SECTIONS
 ";
 
 #[test]
+fn code_action_round_trip() {
+    // A CRLF file with non-ASCII text before the misspelled name, on its
+    // line.
+    let text =
+        "MEMORY { RAM : o = 0, l = 1 }\r\nSECTIONS\r\n{\r\n    /* ğ🙂 */ .t : {} >RAN\r\n}\r\n";
+    // The width of `/* ğ🙂 */ ` in each encoding.
+    for (encodings, comment) in [(json!(null), 10), (json!(["utf-8"]), 13)] {
+        let (mut client, result) = Client::start(json!({
+            "general": { "positionEncodings": encodings }
+        }));
+        assert_eq!(
+            result["capabilities"]["codeActionProvider"],
+            json!({ "codeActionKinds": ["quickfix"] })
+        );
+        client.open(URI, text);
+        let diagnostics = client.diagnostics(URI);
+        let start = 4 + comment + ".t : {} >".len() as u32;
+        let range = json!({ "start": position(3, start), "end": position(3, start + 3) });
+        let params = |only: Value| {
+            json!({
+                "textDocument": { "uri": URI },
+                "range": { "start": position(3, start), "end": position(3, start) },
+                "context": { "diagnostics": [], "only": only }
+            })
+        };
+        let actions = client.request("textDocument/codeAction", params(json!(null)));
+        assert_eq!(
+            actions,
+            json!([{
+                "title": "Change to `RAM`",
+                "kind": "quickfix",
+                "diagnostics": [diagnostics[0]],
+                "edit": { "changes": { URI: [{ "range": range, "newText": "RAM" }] } }
+            }])
+        );
+        // A client that asks for other kinds of action gets none.
+        let actions = client.request("textDocument/codeAction", params(json!(["refactor"])));
+        assert_eq!(actions, json!([]));
+    }
+}
+
+#[test]
 fn completion_roundtrip() {
     let (mut client, _) = Client::start(json!({
         "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } }
