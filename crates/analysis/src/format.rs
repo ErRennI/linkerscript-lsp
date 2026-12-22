@@ -26,12 +26,14 @@
 //! right after such a name, which ld reads as no comment (see
 //! [`Piece::name`]),
 //! and after the first word of the address of an output section, which ld
-//! reads as a name (see [`starts_section_address`]). What follows a
-//! pattern that ends in `/*`, and a `:` that follows a quoted name, stay
-//! right after them where so written: apart, the `/*` would open a
-//! comment, and the name and `:` start an output section.
+//! reads as a name (see [`Collector::starts_section_address`]). What
+//! follows a pattern that ends in `/*`, and a `:` that follows a quoted
+//! name, stay right after them where so written: apart, the `/*` would
+//! open a comment, and the name and `:` start an output section.
 
-use syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
+use syntax::{
+    NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
+};
 
 use crate::{Analysis, FileId};
 
@@ -61,6 +63,8 @@ pub fn format(an: &Analysis, file: FileId) -> Option<String> {
         newlines: 0,
         line: None,
         one_line: parse.assignments_read_as_files().to_vec(),
+        in_expression: false,
+        address: None,
     };
     let root = parse.syntax_node();
     collector.root(&root);
@@ -192,43 +196,20 @@ impl<'a> Code<'a> {
     fn range(&self) -> TextRange {
         self.range
     }
-
-    /// The node it is in, or that it is.
-    fn node(&self) -> Option<SyntaxNode> {
-        match &self.element {
-            NodeOrToken::Token(t) => t.parent(),
-            NodeOrToken::Node(n) => Some(n.clone()),
-        }
-    }
-
-    /// Whether it is part of an expression, which GNU ld reads with the
-    /// rules of expressions.
-    fn in_expression(&self) -> bool {
-        self.node()
-            .is_some_and(|node| node.ancestors().any(|n| is_expression(&n)))
-    }
 }
 
-/// Whether `code` starts the address of an output section, as `base` in
-/// `.text base-2 : {`. GNU ld reads this first word before it reads the
-/// rest as an expression (it is the lookahead of its parser), with the
-/// rules of names where it starts with a letter or one of `_ . $ \ / ~`:
-/// `base-2`, `~b-2` and `$1000-2` are symbols there, and `base:` a name.
-/// A number, or an operator such as the `+` of `+0x10`, is read alike
-/// either way (checked with GNU ld 2.42).
-fn starts_section_address(code: &Code<'_>) -> bool {
-    let Some(address) = code
-        .node()
-        .and_then(|node| node.ancestors().find(|n| n.kind() == SECTION_ADDR))
-    else {
-        return false;
-    };
-    let first = address
-        .descendants_with_tokens()
+/// Where the first word of the address of an output section starts, for
+/// the address `node` if it is one (a `SECTION_ADDR` of an output section,
+/// not of an `OVERLAY`), as in `.text base-2 : {`. See
+/// [`Collector::starts_section_address`].
+fn section_address_start(node: &SyntaxNode) -> Option<TextSize> {
+    if node.parent().is_none_or(|p| p.kind() != OUTPUT_SECTION) {
+        return None;
+    }
+    node.descendants_with_tokens()
         .filter_map(|e| e.into_token())
-        .find(|t| !t.kind().is_trivia());
-    address.parent().is_some_and(|p| p.kind() == OUTPUT_SECTION)
-        && first.is_some_and(|first| first.text_range().start() == code.range().start())
+        .find(|t| !t.kind().is_trivia())
+        .map(|first| first.text_range().start())
 }
 
 /// An expression node. The target of an assignment and the names after
@@ -390,6 +371,15 @@ struct Collector<'a> {
     /// Runs of items that stay on one line: the file names that GNU ld
     /// reads where an assignment such as `x =1;` was meant.
     one_line: Vec<TextRange>,
+    /// Whether the node being read, or a node around it, is an expression,
+    /// which GNU ld reads with the rules of expressions: then so is each
+    /// piece in it. Kept as the tree is read, so that no piece looks at
+    /// the nodes around it, as deep as an expression nests.
+    in_expression: bool,
+    /// For the innermost `SECTION_ADDR` around the node being read, if any,
+    /// where the first word of the address of an output section starts
+    /// (see [`section_address_start`]).
+    address: Option<Option<TextSize>>,
 }
 
 impl<'a> Collector<'a> {
@@ -401,6 +391,19 @@ impl<'a> Collector<'a> {
 
     /// `node`, which starts on a line indented `depth` times.
     fn node(&mut self, node: &SyntaxNode, depth: usize) {
+        let in_expression = self.in_expression;
+        self.in_expression = in_expression || is_expression(node);
+        let address = self.address;
+        if node.kind() == SECTION_ADDR {
+            self.address = Some(section_address_start(node));
+        }
+        self.node_inside(node, depth);
+        self.in_expression = in_expression;
+        self.address = address;
+    }
+
+    /// [`Collector::node`], with the state of the node set.
+    fn node_inside(&mut self, node: &SyntaxNode, depth: usize) {
         if is_verbatim(node.kind()) {
             self.code(node.clone().into(), depth + 1);
         } else if is_block(node.kind()) {
@@ -573,7 +576,7 @@ impl<'a> Collector<'a> {
 
     fn code(&mut self, element: SyntaxElement, continuation: usize) {
         let code = Code::new(element, self.text);
-        let in_expression = code.in_expression();
+        let in_expression = self.in_expression;
         let name = self.name_through(&code, in_expression);
         let joined = self.colon_after_quoted_name(&code) || self.after_open_glob(code.range());
         self.pieces.push(Piece::Code {
@@ -595,6 +598,20 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Whether `code`, a piece of the node being read, starts the address
+    /// of an output section, as `base` in `.text base-2 : {`. GNU ld reads
+    /// this first word before it reads the rest as an expression (it is
+    /// the lookahead of its parser), with the rules of names where it
+    /// starts with a letter or one of `_ . $ \ / ~`: `base-2`, `~b-2` and
+    /// `$1000-2` are symbols there, and `base:` a name. A number, or an
+    /// operator such as the `+` of `+0x10`, is read alike either way
+    /// (checked with GNU ld 2.42).
+    fn starts_section_address(&self, code: &Code<'_>) -> bool {
+        self.address
+            .flatten()
+            .is_some_and(|start| start == code.range().start())
+    }
+
     /// The name that GNU ld reads through the end of `code`, which is to be
     /// pushed after the pieces so far.
     fn name_through(&self, code: &Code<'_>, in_expression: bool) -> Option<NameChars> {
@@ -614,7 +631,7 @@ impl<'a> Collector<'a> {
         // a name.
         let address_name = || {
             (first.is_ascii_alphabetic() || "_.$\\/~".contains(first))
-                && starts_section_address(code)
+                && self.starts_section_address(code)
         };
         if in_expression && !address_name() {
             // A symbol starts with a letter, `_`, `.`, `\` or `$`.

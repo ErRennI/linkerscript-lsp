@@ -7,7 +7,9 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use analysis::{completions, diagnostics, Analysis, FileId, Severity, TextSize};
+use analysis::{
+    completions, diagnostics, format, Analysis, FileId, Severity, TextSize, ANALYSIS_STACK_SIZE,
+};
 use perf_inputs::{
     cortex_m_rt_edit, deep_parens, defined_chain, generate_include_chain, generate_large_script,
     plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
@@ -199,4 +201,38 @@ fn large_script_completion_budget() {
         return;
     };
     assert!(median < Duration::from_micros(100), "median {median:?}");
+}
+
+/// Formatting a `?:` chain of 20 000 links, which nests 20 000 levels deep,
+/// takes less than 400 ms: whether a piece is in an expression or starts
+/// the address of a section is known from the walk down the tree, not
+/// looked up the tree from each piece. Runs on a thread with the stack
+/// the server gives the analysis; checks nothing in a debug build.
+#[test]
+fn deep_expression_format_budget() {
+    let median = std::thread::Builder::new()
+        .stack_size(ANALYSIS_STACK_SIZE)
+        .spawn(|| {
+            let mut an = Analysis::default();
+            let file = an.set_file("/bench/long.ld".into(), ternary_chain(20_000));
+            let median = median_time(
+                3,
+                || (),
+                |()| {
+                    black_box(format(&an, file));
+                },
+            );
+            // Dropped here, on the large stack: dropping a tree recurses
+            // as deep as it nests.
+            drop(an);
+            median
+        })
+        .expect("spawn")
+        .join()
+        .expect("the thread ran");
+    let Some(median) = median else {
+        eprintln!("deep_expression_format_budget: skipped in a debug build");
+        return;
+    };
+    assert!(median < Duration::from_millis(400), "median {median:?}");
 }
