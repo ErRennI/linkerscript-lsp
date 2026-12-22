@@ -10,6 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+rowan = "0.16"
 syntax = { path = "../syntax" }
 
 [dev-dependencies]
