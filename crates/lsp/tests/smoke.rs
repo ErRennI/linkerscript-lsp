@@ -531,6 +531,103 @@ fn changes_to_an_open_included_file_update_its_includers() {
 }
 
 #[test]
+fn code_actions_follow_changes_to_an_included_file() {
+    let memory_uri = "file:///project/memory.ld";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(
+        memory_uri,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    client.open(
+        URI,
+        "INCLUDE memory.ld\nSECTIONS { .text : { *(.text) } > RAN }\n",
+    );
+    assert_eq!(client.diagnostics(URI).len(), 1);
+    // The titles of the actions at `RAN`.
+    let actions = |client: &mut Client| -> Vec<Value> {
+        let cursor = json!({ "start": position(1, 35), "end": position(1, 35) });
+        let found = client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": URI },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        );
+        let found = found.as_array().unwrap();
+        found.iter().map(|action| action["title"].clone()).collect()
+    };
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+    // Defined in the included file, `RAN` needs no fix.
+    client.change(
+        memory_uri,
+        2,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K\n RAN : ORIGIN = 1K, LENGTH = 1K }\n",
+    );
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    assert_eq!(actions(&mut client), Vec::<Value>::new());
+    client.change(
+        memory_uri,
+        3,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    assert_eq!(client.diagnostics(URI).len(), 1);
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+}
+
+#[test]
+fn code_actions_of_a_closed_included_file_follow_its_includer() {
+    let dir = test_dir("code_actions_of_a_closed_included_file_follow_its_includer");
+    let (main, memory) = (dir.join("main.ld"), dir.join("memory.ld"));
+    let memory_text = "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\nREGION_ALIAS(\"X\", RAN)\n";
+    fs::write(&main, "INCLUDE memory.ld\n").unwrap();
+    fs::write(&memory, memory_text).unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let (mut client, _) = Client::start(json!({}));
+    client.open(&main_uri, "INCLUDE memory.ld\n");
+    client.open(&memory_uri, memory_text);
+    assert_eq!(client.diagnostics(&memory_uri).len(), 1);
+    // The titles of the actions at `RAN`.
+    let actions = |client: &mut Client| -> Vec<Value> {
+        let cursor = json!({ "start": position(1, 19), "end": position(1, 19) });
+        let found = client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": memory_uri },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        );
+        let found = found.as_array().unwrap();
+        found.iter().map(|action| action["title"].clone()).collect()
+    };
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+    // Closed, it is read from disk again; then the file that includes it
+    // defines `RAN`, which needs no fix any more.
+    client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": memory_uri } }),
+    );
+    assert_eq!(client.diagnostics(&memory_uri), Vec::<Value>::new());
+    client.change(
+        &main_uri,
+        2,
+        "MEMORY { RAN : ORIGIN = 1K, LENGTH = 1K }\nINCLUDE memory.ld\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+    assert_eq!(actions(&mut client), Vec::<Value>::new());
+}
+
+#[test]
 fn position_encoding_is_negotiated() {
     // Comments with `ğ` (2 bytes, 1 UTF-16 unit) and `🙂` (4 bytes, 2 units)
     // before a region and a diagnostic on the same lines.

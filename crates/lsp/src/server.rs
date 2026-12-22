@@ -6,6 +6,7 @@
 //! the server.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -102,6 +103,11 @@ struct State {
     analysis: Analysis,
     /// The documents the client has open.
     docs: HashMap<lsp::Uri, Doc>,
+    /// The diagnostics last published for open documents, as the analysis
+    /// found them, until a change may have changed them (see
+    /// [`Analysis::take_changed`]). Code actions, which editors ask for at
+    /// each move of the cursor, take them from here.
+    published: HashMap<FileId, Vec<analysis::Diagnostic>>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -145,7 +151,7 @@ impl State {
     /// The diagnostics of the open documents of `files`, or of every open
     /// document with `None`, with their versions.
     fn diagnostics(
-        &self,
+        &mut self,
         encoding: PositionEncoding,
         files: Option<&HashSet<FileId>>,
     ) -> Vec<Published> {
@@ -153,30 +159,49 @@ impl State {
     }
 
     /// The diagnostics of the open documents of `files` (all with `None`)
-    /// as `compute` finds them, with their versions. Each document's are
-    /// computed apart, so that a panic for one of them is the error of
-    /// that document only.
+    /// as `compute` finds them, with their versions, kept in
+    /// [`State::published`]. Each document's are computed apart, so that a
+    /// panic for one of them is the error of that document only.
     fn diagnostics_with(
-        &self,
+        &mut self,
         encoding: PositionEncoding,
         files: Option<&HashSet<FileId>>,
         compute: impl Fn(&Analysis, FileId) -> Vec<analysis::Diagnostic>,
     ) -> Vec<Published> {
+        let (analysis, published) = (&self.analysis, &mut self.published);
         self.docs
             .iter()
             .filter(|(_, doc)| files.is_none_or(|files| files.contains(&doc.file)))
-            .map(|(uri, doc)| Published {
-                uri: uri.clone(),
-                version: doc.version,
-                diagnostics: catch(|| {
-                    let index = LineIndex::new(self.analysis.file_text(doc.file), encoding);
-                    compute(&self.analysis, doc.file)
-                        .into_iter()
-                        .map(|d| convert::diagnostic(&index, d))
-                        .collect()
-                }),
+            .map(|(uri, doc)| {
+                let diagnostics = catch(|| {
+                    let index = LineIndex::new(analysis.file_text(doc.file), encoding);
+                    let found = compute(analysis, doc.file);
+                    let converted = found
+                        .iter()
+                        .map(|d| convert::diagnostic(&index, d.clone()))
+                        .collect();
+                    (found, converted)
+                })
+                .map(|(found, converted)| {
+                    published.insert(doc.file, found);
+                    converted
+                });
+                Published {
+                    uri: uri.clone(),
+                    version: doc.version,
+                    diagnostics,
+                }
             })
             .collect()
+    }
+
+    /// The diagnostics of `file`: those last published, if a change may
+    /// not have changed them since, else computed now.
+    fn file_diagnostics(&self, file: FileId) -> Cow<'_, [analysis::Diagnostic]> {
+        match self.published.get(&file) {
+            Some(found) => Cow::Borrowed(found),
+            None => Cow::Owned(analysis::diagnostics(&self.analysis, file)),
+        }
     }
 
     /// Reads again the files that changed on disk, unless the client has
@@ -263,7 +288,7 @@ fn code_actions(q: &FileQuery, range: lsp::Range) -> Vec<lsp::CodeActionOrComman
         q.offset(range.start),
         q.offset(range.end).max(q.offset(range.start)),
     );
-    let diagnostics = analysis::diagnostics(q.an, q.file);
+    let diagnostics = q.state.file_diagnostics(q.file);
     let actions = analysis::code_actions_for(q.an, q.file, range, &diagnostics);
     let mut locator = q.locator();
     actions
@@ -416,6 +441,12 @@ impl Backend {
         let encoding = self.config().encoding;
         let changed = catch(|| f(&mut state));
         let files = state.analysis.take_changed();
+        // The diagnostics of the other files stay as they were; after a
+        // panic in `f`, none is known to.
+        match &changed {
+            Ok(()) => state.published.retain(|file, _| !files.contains(file)),
+            Err(_) => state.published.clear(),
+        }
         let published = state.diagnostics(encoding, changed.is_ok().then_some(&files));
         // Published before a later change can publish newer diagnostics.
         let state = state.downgrade();
@@ -518,7 +549,12 @@ impl LanguageServer for Backend {
         // The service answers a second `initialize` itself, with an error.
         let _ = self.config.set(config);
         let roots = workspace_roots(&params);
-        self.state.write().await.analysis.set_workspace_roots(roots);
+        let mut state = self.state.write().await;
+        state.analysis.set_workspace_roots(roots);
+        // The roots may change what the analysis finds: nothing found
+        // before is kept.
+        state.published.clear();
+        drop(state);
         Ok(lsp::InitializeResult {
             capabilities: capabilities(config),
             server_info: Some(lsp::ServerInfo {
