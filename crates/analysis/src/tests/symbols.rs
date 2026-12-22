@@ -144,8 +144,7 @@ fn half_typed_tail_keeps_next_section() {
     for tail in [">", "AT>", ":", "=", "AT("] {
         let text = format!("SECTIONS {{ .a : {{ *(.a) }} {tail}\n .b : {{ *(.b) }} }}");
         let (sections, errors) = sections_and_errors(&text);
-        assert_eq!(sections.first().map(String::as_str), Some(".a"), "{tail}");
-        assert_eq!(sections.last().map(String::as_str), Some(".b"), "{tail}");
+        assert_eq!(sections, [".a", ".b"], "{tail}");
         assert_eq!(errors.len(), 1, "{tail}: {errors:?}");
         let first_line = text.find('\n').unwrap();
         assert!(

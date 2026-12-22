@@ -214,8 +214,14 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
     // Where the next output section starts on a line of its own, the
     // expression was left unfinished at the end of the line before, as in
     // `} =` or `AT(`, unless it is the address of a section, which GNU ld
-    // reads on into what looks like that start.
-    if !p.in_section_address() && super::at_section_line(p) {
+    // reads on into what looks like that start, or the section starts
+    // later on the line, after the expression, as in `} =` and
+    // `fill .b : {` on the next line. (A line that starts with a keyword,
+    // as `CONSTANT(MAXPAGESIZE) .b : {` does, is no such start.)
+    if !p.in_section_address()
+        && super::at_section_line(p)
+        && !super::section_header_after(p, 1, true)
+    {
         p.error("expected an expression");
         return None;
     }

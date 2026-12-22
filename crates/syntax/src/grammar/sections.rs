@@ -3,8 +3,8 @@
 
 use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
-    include_cmd, ld_script_name_len, paren_command, script_name, top_level_cmd, Assignment, Cmd,
-    ASSIGN_OPS,
+    include_cmd, ld_script_name_len, paren_command, script_name, script_name_len, top_level_cmd,
+    Assignment, Cmd, ASSIGN_OPS,
 };
 use crate::lexer::{is_wild_char, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -144,6 +144,33 @@ pub(super) fn item(p: &mut Parser) -> bool {
     true
 }
 
+/// `AT(lma)` after the body of a section, where it does not go, skipped as
+/// an `ERROR_NODE` with one error: GNU ld reads `AT` as a keyword there,
+/// which names no section, and stops with a syntax error. The skipping
+/// ends after the `)` that closes the `(`, or before a `;`, a `{`, a `}`
+/// or the next section on a line of its own (see [`at_section_line`]), as
+/// where `AT(` is left at the end of a line.
+fn misplaced_lma(p: &mut Parser) {
+    let m = p.start();
+    p.error_at_next(1, "`AT(...)` cannot follow the body of a section");
+    p.bump(IDENT);
+    p.bump(L_PAREN);
+    let mut depth = 0u32;
+    while !p.at_any(&[EOF, SEMICOLON, L_CURLY, R_CURLY]) && !at_section_line(p) {
+        match p.current() {
+            L_PAREN => depth += 1,
+            R_PAREN if depth == 0 => {
+                p.bump(R_PAREN);
+                break;
+            }
+            R_PAREN => depth -= 1,
+            _ => {}
+        }
+        p.bump_any();
+    }
+    m.complete(p, ERROR_NODE);
+}
+
 /// Assignments, `PROVIDE`, `PROVIDE_HIDDEN`, `HIDDEN`, `ASSERT` and
 /// `INCLUDE`, parsed as at the top level. They may appear both directly in
 /// `SECTIONS`, where GNU ld reads names in its SCRIPT state (`state` is
@@ -183,7 +210,7 @@ fn statement(p: &mut Parser, state: LexMode) -> bool {
 fn at_output_section_start(p: &Parser) -> bool {
     let n = match p.current() {
         STRING => 1,
-        IDENT | SLASH => section_name_len(p),
+        IDENT | SLASH => section_name_len(p, 0),
         _ => return false,
     };
     match p.nth(n) {
@@ -199,27 +226,39 @@ fn at_output_section_start(p: &Parser) -> bool {
 }
 
 /// Whether the next output section seems to start here, on a line of its
-/// own: this token starts a line, and a section name, an optional address
-/// and type, `:`, any attributes such as `AT(lma)` and `{` follow on that
-/// line, as in `.data 0x100 (NOLOAD) : {`. Where a construct is left
-/// unfinished at the end of the line before, as in `} >`, `} =`, `AT(` or
-/// `*(.text`, it ends here, so that the next section is parsed whole:
-/// GNU ld would read on into it, and stop with an error at its `{`, which
-/// follows none of these. (An address goes on through a line break into
-/// what may look like this; see [`Parser::section_address`].)
+/// own: this token starts a line, and a section header follows on that
+/// line (see [`section_header_at`]), as in `.data 0x100 (NOLOAD) : {`.
+/// Where a construct is left unfinished at the end of the line before, as
+/// in `} >`, `} =`, `AT(` or `*(.text`, it ends here, so that the next
+/// section is parsed whole: GNU ld would read on into it, and stop with an
+/// error at its `{`, which follows none of these. (An address goes on
+/// through a line break into what may look like this; see
+/// [`Parser::section_address`]. The operand of a tail, as `RAM` in
+/// `} >` and `RAM .b : {` on the next line, is taken where the header
+/// starts after it; see [`section_header_after`].)
 pub(crate) fn at_section_line(p: &Parser) -> bool {
-    if !p.nth_on_new_line(0) {
+    p.nth_on_new_line(0) && section_header_at(p, 0)
+}
+
+/// Whether the header of an output section starts at the `start`-th token
+/// ahead and goes on on its line, up to its `{`: a section name (not a
+/// keyword; see [`at_keyword`]), an optional address and type, `:`, and
+/// any attributes such as `AT(lma)`.
+fn section_header_at(p: &Parser, start: usize) -> bool {
+    if at_keyword(p, start) {
         return false;
     }
-    let mut n = match p.current() {
-        STRING => 1,
-        IDENT | SLASH => section_name_len(p),
-        _ => return false,
-    };
+    let end = start + HEADER_LOOKAHEAD;
+    let mut n = start
+        + match p.nth(start) {
+            STRING => 1,
+            IDENT | SLASH => section_name_len(p, start),
+            _ => return false,
+        };
     // The address and type, up to `:`.
     let mut depth = 0u32;
     loop {
-        if n >= HEADER_LOOKAHEAD || p.nth_on_new_line(n) {
+        if n >= end || p.nth_on_new_line(n) {
             return false;
         }
         match p.nth(n) {
@@ -236,7 +275,7 @@ pub(crate) fn at_section_line(p: &Parser) -> bool {
     n += 1;
     // The attributes, then `{`.
     loop {
-        if n >= HEADER_LOOKAHEAD || p.nth_on_new_line(n) {
+        if n >= end || p.nth_on_new_line(n) {
             return false;
         }
         match p.nth(n) {
@@ -253,6 +292,101 @@ pub(crate) fn at_section_line(p: &Parser) -> bool {
     }
 }
 
+/// Whether the header of an output section starts later on this line, from
+/// the `from`-th token ahead on: outside parentheses, right after a token
+/// that can end an operand, or at that token after a name. GNU ld takes
+/// what comes before it, and starts the section there: the name of a
+/// region or segment, as `RAM` in `RAM .b : {` or in `RAM AT> FLASH .b : {`,
+/// or an expression (`in_expr`), as `fill` in `fill .b : {`. In an
+/// expression, a header that starts with `/` divides, unless it is
+/// `/DISCARD/`, which ld reads as a name there too.
+pub(crate) fn section_header_after(p: &Parser, from: usize, in_expr: bool) -> bool {
+    let mut depth = 0u32;
+    for n in from..from + HEADER_LOOKAHEAD {
+        if p.nth_on_new_line(n) {
+            return false;
+        }
+        match p.nth(n) {
+            L_PAREN => depth += 1,
+            R_PAREN if depth == 0 => return false,
+            R_PAREN => depth -= 1,
+            EOF | SEMICOLON | L_CURLY | R_CURLY => return false,
+            kind if depth == 0
+                && (kind == IDENT
+                    || kind == STRING
+                    || (kind == SLASH && (!in_expr || at_discard(p, n))))
+                && ((n == from && !in_expr) || OPERAND_ENDS.contains(&p.nth(n - 1)))
+                && section_header_at(p, n) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `/DISCARD/` is written at the `n`-th token ahead.
+fn at_discard(p: &Parser, n: usize) -> bool {
+    p.nth(n) == SLASH
+        && p.nth(n + 1) == IDENT
+        && p.nth_text(n + 1) == "DISCARD"
+        && p.nth_joined(n + 1)
+        && p.nth(n + 2) == SLASH
+        && p.nth_joined(n + 2)
+}
+
+/// The tokens that can end an operand of an expression.
+const OPERAND_ENDS: &[SyntaxKind] = &[IDENT, NUMBER, STRING, R_PAREN];
+
+/// Whether the name at the `n`-th token ahead is one of [`KEYWORDS`], which
+/// names no output section: in `} > RAM AT>` and `FLASH ALIGN(4) : {` on the
+/// next line, no section starts at `ALIGN`, and GNU ld stops there; in
+/// `} =` and `ALIGN(4) : {` on the next line, `ALIGN(4)` is the fill.
+fn at_keyword(p: &Parser, n: usize) -> bool {
+    p.nth(n) == IDENT && section_name_len(p, n) == 1 && KEYWORDS.contains(&p.nth_text(n))
+}
+
+/// The words that GNU ld (2.42) reads as keywords both where it reads
+/// commands and in expressions (its SCRIPT and EXPRESSION states), but
+/// `OVERLAY`, which starts an overlay.
+const KEYWORDS: &[&str] = &[
+    "ABSOLUTE",
+    "ADDR",
+    "ALIGN",
+    "ALIGNOF",
+    "ALIGN_WITH_INPUT",
+    "ASSERT",
+    "AT",
+    "BIND",
+    "BLOCK",
+    "CONSTANT",
+    "DATA_SEGMENT_ALIGN",
+    "DATA_SEGMENT_END",
+    "DATA_SEGMENT_RELRO_END",
+    "DEFINED",
+    "HIDDEN",
+    "INCLUDE",
+    "LENGTH",
+    "LOADADDR",
+    "LOG2CEIL",
+    "MAX",
+    "MIN",
+    "NEXT",
+    "NOCROSSREFS",
+    "NOCROSSREFS_TO",
+    "ONLY_IF_RO",
+    "ONLY_IF_RW",
+    "ORIGIN",
+    "PROVIDE",
+    "PROVIDE_HIDDEN",
+    "SEGMENT_START",
+    "SIZEOF",
+    "SIZEOF_HEADERS",
+    "SPECIAL",
+    "SUBALIGN",
+];
+
 /// The section attributes written with an expression in parentheses after
 /// the `:`, as in `AT(lma)`.
 const ATTRIBUTE_KWS: &[&str] = &["AT", "ALIGN", "SUBALIGN"];
@@ -260,11 +394,14 @@ const ATTRIBUTE_KWS: &[&str] = &["AT", "ALIGN", "SUBALIGN"];
 /// The section attributes written as one word after the `:`.
 const ATTRIBUTE_WORDS: &[&str] = &["ALIGN_WITH_INPUT", "ONLY_IF_RO", "ONLY_IF_RW", "SPECIAL"];
 
-/// How many tokens the output section name that starts here takes, as
-/// [`at_output_section_start`] reads it.
-fn section_name_len(p: &Parser) -> usize {
+/// How many tokens the output section name that starts at the `start`-th
+/// token ahead takes, as [`at_output_section_start`] reads it.
+fn section_name_len(p: &Parser, start: usize) -> usize {
     let mut n = 1;
-    while n < NAME_LOOKAHEAD && SECTION_NAME_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
+    while n < NAME_LOOKAHEAD
+        && SECTION_NAME_TOKENS.contains(&p.nth(start + n))
+        && p.nth_joined(start + n)
+    {
         n += 1;
     }
     n
@@ -274,7 +411,7 @@ fn section_name_len(p: &Parser) -> usize {
 /// does on the line of that `(`, within [`HEADER_LOOKAHEAD`] tokens.
 fn closing_paren(p: &Parser, open: usize) -> Option<usize> {
     let mut depth = 0u32;
-    for n in open..HEADER_LOOKAHEAD {
+    for n in open..open + HEADER_LOOKAHEAD {
         if n > open && p.nth_on_new_line(n) {
             return None;
         }
@@ -477,10 +614,13 @@ fn keyword(p: &mut Parser, kind: SyntaxKind) {
 }
 
 /// `>region`, `AT>region`, `:phdr`s and `=fill` after a section's body,
-/// then an optional `,`.
+/// then an optional `,`. An `AT(lma)` among them is reported and skipped
+/// (see [`misplaced_lma`]).
 fn section_tail(p: &mut Parser) {
     loop {
-        if p.at(GT) {
+        if p.at_kw("AT") && p.nth(1) == L_PAREN {
+            misplaced_lma(p);
+        } else if p.at(GT) {
             name_ref_after(p, 1, REGION_REF, "expected a memory region name");
         } else if p.at_kw("AT") && p.nth(1) == GT {
             name_ref_after(p, 2, LMA_REGION_REF, "expected a memory region name");
@@ -500,14 +640,19 @@ fn section_tail(p: &mut Parser) {
 
 /// `prefix` tokens and a name as a `NAME_REF`, together as a node of `kind`.
 /// A name is missing where the next output section starts on a line of its
-/// own (see [`at_section_line`]).
+/// own (see [`at_section_line`]), unless that section starts after it.
 fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str) {
     let m = p.start();
     for _ in 0..prefix {
         p.bump_any();
     }
     let at_name = p.at(STRING) || (p.at(IDENT) && !at_command_start(p));
-    if at_name && !at_section_line(p) {
+    let len = if p.at(STRING) {
+        1
+    } else {
+        script_name_len(p, 0)
+    };
+    if at_name && (!at_section_line(p) || section_header_after(p, len, false)) {
         let name = p.start();
         if !p.eat(STRING) {
             script_name(p);

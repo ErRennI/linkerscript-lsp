@@ -2015,6 +2015,15 @@ fn half_typed_tail_keeps_next_section() {
             ".b 0x100 (NOLOAD) : { *(.b) }",
         ),
         (
+            "SECTIONS { .a : { *(.a) } =\n .b 0x100 : { *(.b) } }",
+            ".b 0x100 : { *(.b) }",
+        ),
+        // In an expression, `/` divides: no operand ends before `DISCARD/`.
+        (
+            "SECTIONS { .a : { *(.a) } =\n /DISCARD/ : { *(.b) } }",
+            "/DISCARD/ : { *(.b) }",
+        ),
+        (
             "SECTIONS { .a : { *(.a) } >\n .b : AT(ADDR(.a) + 4) ALIGN(4) { *(.b) } }",
             ".b : AT(ADDR(.a) + 4) ALIGN(4) { *(.b) }",
         ),
@@ -2022,6 +2031,31 @@ fn half_typed_tail_keeps_next_section() {
         assert_one_error_on_first_line(s);
         assert_eq!(node_texts(s, SyntaxKind::OUTPUT_SECTION)[1], next, "{s:?}");
     }
+    let s = "SECTIONS { _end =\n\n /DISCARD/ : { *(.b) } }";
+    assert_one_error_on_first_line(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::OUTPUT_SECTION),
+        ["/DISCARD/ : { *(.b) }"]
+    );
+    // A keyword names no section, so the region before it is no operand
+    // followed by the next section (probe reject_region_before_keyword).
+    for s in [
+        "SECTIONS { .a : { *(.a) } > RAM AT>\n FLASH ALIGN(4) : { *(.b) } }",
+        "SECTIONS { .a : { *(.a) } >\n RAM ALIGN(4) : { *(.b) } }",
+        "SECTIONS { .a : { *(.a) } :\n text ALIGN(4) : { *(.b) } }",
+    ] {
+        assert_one_error_on_first_line(s);
+    }
+    // `AT(lma)` after a body is no section named `AT`, but skipped in the
+    // tail (probe reject_lma_after_body).
+    let s = "SECTIONS { .a : { *(.a) } AT(0x100) > RAM\n .b : { *(.b) } }";
+    assert_one_error_on_first_line(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::OUTPUT_SECTION),
+        [".a : { *(.a) } AT(0x100) > RAM", ".b : { *(.b) }"]
+    );
+    assert_eq!(node_texts(s, SyntaxKind::ERROR_NODE), ["AT(0x100)"]);
+    assert_eq!(node_texts(s, SyntaxKind::REGION_REF), ["> RAM"]);
 }
 
 /// What GNU ld 2.42 reads on across a line break, the recovery from
@@ -2057,6 +2091,46 @@ fn constructs_across_line_breaks_are_not_cut() {
         ),
         ["0x1000 +\n SIZEOF(.x)"]
     );
+    // A tail whose operand starts a line takes it, where the next section
+    // starts after it on that line.
+    for (tail, next) in [
+        ("} >\n RAM", ".b : { *(.b) }"),
+        ("} > RAM AT>\n FLASH", ".b : { *(.b) }"),
+        ("} >\n \"RAM\"", ".b : { *(.b) }"),
+        ("} >\n /* c */ RAM", ".b : { *(.b) }"),
+        ("} :\n text", ".b : { *(.b) }"),
+        ("} :text :\n data", ".b : { *(.b) }"),
+        ("} :\n data", "/DISCARD/ : { *(.b) }"),
+        ("} :\n text", "OVERLAY 0x2000 : { .o1 { *(.o1) } }"),
+        ("} =\n CONSTANT(MAXPAGESIZE)", ".b : { *(.b) }"),
+        ("} =\n ORIGIN(FLASH)", ".b : { *(.b) }"),
+        ("} =\n MAX(1, 2)", ".b : { *(.b) }"),
+        ("} =\n ABSOLUTE(0x90)", ".b : { *(.b) }"),
+        ("} =\n LENGTH(RAM) + 1", ".b : { *(.b) }"),
+        (
+            "} =\n CONSTANT(MAXPAGESIZE)",
+            ".b 0x100 : AT(0x6000) { *(.b) }",
+        ),
+        ("} } >\n RAM", ".b : { *(.b) }"),
+        ("} } =\n LENGTH(RAM)", ".b : { *(.b) }"),
+        // ld reads `/DISCARD/` as a name in expressions too.
+        ("} =\n LENGTH(RAM)", "/DISCARD/ : { *(.b) }"),
+    ] {
+        let first = if tail.starts_with("} }") {
+            "OVERLAY 0x2000 : { .o1 { *(.o1)"
+        } else {
+            ".a : { *(.a)"
+        };
+        let s = format!("SECTIONS {{ {first} {tail} {next} }}");
+        assert_no_errors(&s);
+        let kind = if next.starts_with("OVERLAY") {
+            SyntaxKind::OVERLAY_CMD
+        } else {
+            SyntaxKind::OUTPUT_SECTION
+        };
+        let nodes = node_texts(&s, kind);
+        assert_eq!(nodes.last().map(String::as_str), Some(next), "{s:?}");
+    }
 }
 
 #[test]

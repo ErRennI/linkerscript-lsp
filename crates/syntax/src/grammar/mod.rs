@@ -11,7 +11,7 @@ use crate::parser::Parser;
 use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
 
-pub(crate) use sections::at_section_line;
+pub(crate) use sections::{at_section_line, section_header_after};
 
 /// How a top-level keyword is parsed.
 #[derive(Clone, Copy)]
