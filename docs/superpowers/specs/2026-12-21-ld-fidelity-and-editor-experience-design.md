@@ -256,3 +256,11 @@ override any of them.
    - A tie goes to the first line ending in the file. A file with no line
      endings gets `\n`.
    - Idempotence is tested on files with mixed endings.
+   - **As built:**
+     - The dominant ending counts only the line breaks between tokens, not
+       those inside comments or strings. Counting those cannot be
+       idempotent: in `/*\r\n\r\n\r\n*/\n\n\n\n\nENTRY(a)\n`, the
+       formatter keeps the comment's breaks but drops blank lines, which
+       would flip the majority.
+     - A tie goes to the first such break, and a file with none gets `\n`.
+     - A lone `\r` is not a line ending.
