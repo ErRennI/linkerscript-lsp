@@ -55,6 +55,7 @@ pub fn code_actions_for(
         an,
         file,
         memory: OnceCell::new(),
+        scripts: OnceCell::new(),
     };
     diagnostics
         .iter()
@@ -70,6 +71,18 @@ struct Fixes<'a> {
     file: FileId,
     /// Where "Add to MEMORY" adds a region, found for the first one.
     memory: OnceCell<Option<RegionPlace>>,
+    /// How ld reads the scripts that the file is part of, found for the
+    /// first fix that needs it.
+    scripts: OnceCell<Vec<ReadScript>>,
+}
+
+/// The definitions of a script in the order GNU ld reads them (see
+/// [`read_order`]).
+struct ReadScript {
+    root: FileId,
+    /// The file and the start of the name of each definition, and the name
+    /// of each output section.
+    defs: Vec<(FileId, TextSize, Option<String>)>,
 }
 
 impl Fixes<'_> {
@@ -78,12 +91,12 @@ impl Fixes<'_> {
         let (an, file) = (self.an, self.file);
         let fix = match d.code {
             "undefined-region" => {
-                let mut found = change_to(an, file, d);
+                let mut found = change_to(self, d);
                 found.extend(checked(an, d, self.add_to_memory(d)));
                 return found;
             }
             "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
-                return change_to(an, file, d)
+                return change_to(self, d)
             }
             "glued-comma" => remove_comma(an, file, d),
             "glued-operator" => space_slashes(an, file, d),
@@ -91,6 +104,27 @@ impl Fixes<'_> {
             _ => None,
         };
         checked(an, d, fix).into_iter().collect()
+    }
+
+    /// How ld reads each script that the file is part of.
+    fn scripts(&self) -> &[ReadScript] {
+        self.scripts.get_or_init(|| {
+            roots(self.an, self.file)
+                .into_iter()
+                .map(|root| {
+                    let model = self.an.model(root);
+                    let defs = read_order(self.an, root, &model)
+                        .defs
+                        .into_iter()
+                        .map(|d| {
+                            let section = (d.kind == DefKind::Section).then(|| d.name.clone());
+                            (d.file, d.name_range.start(), section)
+                        })
+                        .collect();
+                    ReadScript { root, defs }
+                })
+                .collect()
+        })
     }
 }
 
@@ -595,7 +629,8 @@ const MAX_SUGGESTIONS: usize = 3;
 
 /// "Change to `name`" for the defined names closest to the undefined one
 /// that `d` is about: those of its kind, in the include closure.
-fn change_to(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
+fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
+    let (an, file) = (fixes.an, fixes.file);
     let model = an.model(file);
     let Some(r) = model
         .refs()
@@ -607,7 +642,7 @@ fn change_to(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
     let written: Vec<char> = r.name.chars().collect();
     let limit = (written.len() / 3).max(1);
     let usable = if r.kind == DefKind::Section {
-        usable_sections(an, r)
+        usable_sections(fixes, r)
     } else {
         None
     };
@@ -653,7 +688,8 @@ fn change_to(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
 /// a section function, is; `None` if it takes all of them. In the header of
 /// an output section or overlay it needs some of them to be placed already,
 /// which is so only of those it has read before.
-fn usable_sections(an: &Analysis, r: &Ref) -> Option<HashSet<String>> {
+fn usable_sections(fixes: &Fixes, r: &Ref) -> Option<HashSet<String>> {
+    let an = fixes.an;
     let node = node_covering(&an.parse(r.file).syntax_node(), r.range)?;
     let func = node
         .ancestors()
@@ -689,18 +725,16 @@ fn usable_sections(an: &Analysis, r: &Ref) -> Option<HashSet<String>> {
     })?;
     let span = statement.text_range();
     let mut usable: Option<HashSet<String>> = None;
-    for root in roots(an, r.file) {
-        let model = an.model(root);
-        let mut names: HashSet<String> = read_order(an, root, &model)
+    for script in fixes.scripts() {
+        let mut names: HashSet<String> = script
             .defs
-            .into_iter()
-            .take_while(|d| d.file != r.file || d.name_range.start() < span.start())
-            .filter(|d| d.kind == DefKind::Section)
-            .map(|d| d.name.clone())
+            .iter()
+            .take_while(|&&(file, at, _)| file != r.file || at < span.start())
+            .filter_map(|(_, _, section)| section.clone())
             .collect();
         if own {
             names.extend(
-                model
+                an.model(script.root)
                     .defs()
                     .iter()
                     .filter(|d| d.kind == DefKind::Section && d.file == r.file)
@@ -735,7 +769,9 @@ fn replacement(an: &Analysis, r: &Ref, name: &str) -> FileEdit {
 }
 
 /// Whether `name`, unquoted, is read as this one name where a `kind` is
-/// used.
+/// used, and, for a region, where it is declared in MEMORY after another
+/// one: ld reads such a name in an expression, so that it reads `BBB` there
+/// as a number (see [`check_not_reserved`]).
 fn is_bare_name(kind: DefKind, name: &str) -> bool {
     let starts_a_name = |c: char| c.is_ascii_alphabetic() || "_.\\$".contains(c);
     let goes_on = |others: &str| {

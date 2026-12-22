@@ -247,5 +247,30 @@ pub(crate) fn check_not_reserved(kind: DefKind, name: &str) -> Result<(), String
     if reserved.contains(&name) || LEGACY.contains(&name) {
         return Err(format!("`{name}` is reserved here"));
     }
+    // Symbols are used in expressions, and ld reads the name of a region
+    // declared after another one in the lookahead of the expression before
+    // it.
+    let in_expression = matches!(kind, DefKind::Symbol | DefKind::Region);
+    if reads_as_number(name, in_expression) {
+        return Err(format!("ld reads `{name}` as a number"));
+    }
     Ok(())
+}
+
+/// Whether GNU ld (2.42) reads `name`, unquoted, as a number: `$` and hex
+/// digits, with `K` or `M` after them or not (`$AB` is 0xab), anywhere;
+/// in an expression also hex digits and a radix letter, `h`, `x`, `o`,
+/// `b` or `d` in either case (`ABH` is 0xab, `BBB` is `BB` in binary). A
+/// longer name is a name: ld takes the longest word it can read.
+fn reads_as_number(name: &str, in_expression: bool) -> bool {
+    let hex = |digits: &str| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+    if let Some(digits) = name.strip_prefix('$') {
+        if hex(digits.strip_suffix(['K', 'k', 'M', 'm']).unwrap_or(digits)) {
+            return true;
+        }
+    }
+    in_expression
+        && name
+            .strip_suffix(['H', 'h', 'X', 'x', 'O', 'o', 'B', 'b', 'D', 'd'])
+            .is_some_and(hex)
 }

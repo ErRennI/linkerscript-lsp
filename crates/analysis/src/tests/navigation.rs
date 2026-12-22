@@ -417,6 +417,27 @@ fn rename_rejects_names_the_context_reserves() {
 }
 
 #[test]
+fn rename_rejects_names_ld_reads_as_numbers() {
+    // In expressions, and where a region is declared after another one, ld
+    // reads hex digits and a radix letter as a number; `$` and hex digits
+    // it reads as one anywhere.
+    let (an, file, at) = fixture("$0x = 1;\ny = x;\n");
+    for name in ["BBB", "ABH", "ad", "$AB", "$abk"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    for name in ["B", "BBBQ", "Ob", "$x", "$ABG"] {
+        assert!(rename(&an, file, at, name).is_ok(), "{name}");
+    }
+    let (an, file, at) = fixture("MEMORY { ROM : o = 0, l = 1 $0RAM : o = 1, l = 1 }\n");
+    assert!(rename(&an, file, at, "BBB").is_err());
+    assert!(rename(&an, file, at, "RAMB").is_ok());
+    // ld reads section names whole.
+    let (an, file, at) = fixture("SECTIONS { $0.a : { } }\nx = SIZEOF(.a);\n");
+    assert!(rename(&an, file, at, "BBB").is_ok());
+    assert!(rename(&an, file, at, "$AB").is_err());
+}
+
+#[test]
 fn memory_attribute_letters_are_not_keywords_when_renaming() {
     let (an, file, at) = fixture("a$0 /*c*/ = 1;\n");
     assert_eq!(rename(&an, file, at, "b").map(|e| e.len()), Ok(1));

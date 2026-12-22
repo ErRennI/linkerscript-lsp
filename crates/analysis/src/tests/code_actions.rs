@@ -164,6 +164,21 @@ fn a_name_that_needs_quotes_gets_them() {
 }
 
 #[test]
+fn a_name_ld_reads_as_a_number_gets_quotes() {
+    // In an expression ld reads `ABH` as 0xab, and `$AB` as 0xab anywhere.
+    assert_fix(
+        "ABH = 4; x = ABX;",
+        "Change to `ABH`",
+        "ABH = 4; x = \"ABH\";",
+    );
+    assert_fix(
+        "\"$AB\" = 4; x = $AC;",
+        "Change to `$AB`",
+        "\"$AB\" = 4; x = \"$AB\";",
+    );
+}
+
+#[test]
 fn the_definition_around_the_use_is_not_suggested() {
     assert_eq!(actions("count = counts + 1;"), []);
     assert_eq!(
@@ -300,6 +315,23 @@ fn a_load_address_is_offered_the_sections_ld_has_placed() {
             assert_eq!(section_titles(later, func), ["Change to `.data`"]);
         }
     }
+}
+
+#[test]
+fn each_section_fix_of_one_request_sees_what_ld_has_placed_there() {
+    // The fixes of one request share how ld reads the script.
+    let text = "SECTIONS { .text ADDR(.dat) : {} .data : {} .bss ADDR(.dat) : {} }";
+    assert_eq!(change_titles(&actions(text)), ["Change to `.data`"]);
+    let (an, file, _) = fixture(text);
+    let found = code_actions(&an, file, TextRange::up_to(TextSize::of(text)));
+    let second = TextSize::try_from(text.rfind(".dat)").unwrap()).unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|a| (a.title.as_str(), a.diagnostic_range.start()))
+            .collect::<Vec<_>>(),
+        [("Change to `.data`", second)]
+    );
 }
 
 #[test]
@@ -480,12 +512,13 @@ fn add_each_region_of_one_request_apart() {
         other_titles(text),
         ["Add `AAA` to MEMORY", "Add `BBB` to MEMORY"]
     );
-    for name in ["AAA", "BBB"] {
+    // ld reads `BBB` as a number where it is declared.
+    for (name, written) in [("AAA", "AAA"), ("BBB", "\"BBB\"")] {
         assert_edit_leaving(
             text,
             &format!("Add `{name}` to MEMORY"),
             &format!(
-                "MEMORY {{ ROM : ORIGIN = 0, LENGTH = 1K\n    {name} : ORIGIN = 0, LENGTH = 0\n}}\n\
+                "MEMORY {{ ROM : ORIGIN = 0, LENGTH = 1K\n    {written} : ORIGIN = 0, LENGTH = 0\n}}\n\
                  SECTIONS {{ .a : {{ *(.a) }} >AAA .b : {{ *(.b) }} >BBB }}\n"
             ),
             &["undefined-region"],
@@ -537,6 +570,45 @@ fn add_region_keeps_the_line_ending_of_the_file() {
         "Add `CCM` to MEMORY",
         "MEMORY {\r\n    CCM : ORIGIN = 0, LENGTH = 0\r\n} SECTIONS\r\n{\r\n    .t : {} >CCM\r\n}\r\n",
     );
+}
+
+#[test]
+fn add_region_quotes_the_names_ld_reads_as_numbers() {
+    // ld reads the name of a region declared after another one in the
+    // lookahead of the expression before it, where hex digits and a radix
+    // letter are a number (`BBB` is `BB` in binary), and with them it
+    // stops with a syntax error.
+    let memory = "MEMORY { RAM : o = 0, l = 1 }\n";
+    for (name, written) in [
+        ("BBB", "\"BBB\""),
+        ("FAB", "\"FAB\""),
+        ("CCB", "\"CCB\""),
+        ("bbb", "\"bbb\""),
+        ("DEB", "\"DEB\""),
+        ("A0B", "\"A0B\""),
+        ("FEED", "\"FEED\""),
+        ("ABH", "\"ABH\""),
+        ("AAX", "\"AAX\""),
+        ("ad", "\"ad\""),
+        // Not all of the name is a number.
+        ("B", "B"),
+        ("D1", "D1"),
+        ("RAMB", "RAMB"),
+        ("C0DE", "C0DE"),
+        ("_BB", "_BB"),
+        ("ABHX", "ABHX"),
+        ("Ob", "Ob"),
+        ("$x", "$x"),
+    ] {
+        let uses = format!("SECTIONS {{ .t : {{}} >{name} }}");
+        assert_edit(
+            &format!("{memory}{uses}"),
+            &format!("Add `{name}` to MEMORY"),
+            &format!(
+                "MEMORY {{ RAM : o = 0, l = 1\n    {written} : ORIGIN = 0, LENGTH = 0\n}}\n{uses}"
+            ),
+        );
+    }
 }
 
 #[test]
@@ -980,6 +1052,8 @@ fn no_spaces_where_ld_would_reject_them() {
         // `SIZEOF_HEADERS` is no function: `SIZEOF_HEADERS(2)` is a syntax
         // error for ld.
         "y = 8; x = y/SIZEOF_HEADERS(2);",
+        // ld would read `ABH` as the number 0xab, not as the symbol.
+        "ABH = 4; y = 8; x = y/ABH;",
     ] {
         assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
     }
@@ -1072,6 +1146,22 @@ MEMORY
     ),
     (
         "//- /main.ld
+MEMORY
+{
+    ROM : ORIGIN = 0x1000, LENGTH = 0x1000
+}
+SECTIONS
+{
+    .text : { *(.text) } >ROM
+    .data : { *(.data) *(.a) *(.b) } >ROM
+    .x : { *(.nosuch) } >BBB
+}
+",
+        &["Add `BBB` to MEMORY"],
+        &[],
+    ),
+    (
+        "//- /main.ld
 /* No MEMORY yet. */
 SECTIONS
 {
@@ -1117,6 +1207,11 @@ SECTIONS { .text : { *(.text) } :txt .data : { *(.data) *(.a) *(.b) } :text }
         "//- /main.ld\n_stack_top = 8;\nx = _stack_tpo;\n",
         &["Change to `_stack_top`"],
         &[],
+    ),
+    (
+        "//- /main.ld\nABH = 4;\nx = ABX;\n",
+        &["Change to `ABH`"],
+        &[Symbol("x", 4)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data) } x = SIZEOF(.dat); }\n",
