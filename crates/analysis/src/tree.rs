@@ -1,4 +1,5 @@
-//! Finding the token at an offset of a syntax tree.
+//! Finding the token at an offset of a syntax tree, and the kinds of the
+//! elements of a green tree.
 //!
 //! rowan's `token_at_offset` looks at every child of each node on its way
 //! down, so each lookup costs as much as the root has children: thousands
@@ -6,7 +7,13 @@
 //! quadratic. These find the same tokens by a binary search among the
 //! children of each node.
 
-use syntax::{SyntaxNode, SyntaxToken, TextRange, TextSize};
+use syntax::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
+
+/// The kind of a node or token of the green tree, which a walk over it
+/// sees without making a node or token handle.
+pub(crate) fn kind_of(raw: rowan::SyntaxKind) -> SyntaxKind {
+    <syntax::LinkerScriptLang as rowan::Language>::kind_from_raw(raw)
+}
 
 /// What `node.token_at_offset(offset).left_biased()` gives: the token that
 /// holds the character before `offset`, or at the start of `node` its first

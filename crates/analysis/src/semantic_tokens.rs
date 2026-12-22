@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use syntax::{NodeOrToken, SyntaxKind};
 
 use crate::docs;
+use crate::tree::kind_of;
 use crate::{Analysis, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -121,11 +122,6 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
         }
     }
     tokens
-}
-
-/// The kind of a node or token of the green tree.
-fn kind_of(raw: rowan::SyntaxKind) -> SyntaxKind {
-    <syntax::LinkerScriptLang as rowan::Language>::kind_from_raw(raw)
 }
 
 /// The type of a name the model knows as `kind`; `None` for version nodes.
