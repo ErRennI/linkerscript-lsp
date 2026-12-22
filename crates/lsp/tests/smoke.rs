@@ -40,15 +40,31 @@ impl Client {
     }
 
     /// A server whose main thread has a 1 MiB stack, as on Windows: on
-    /// Unix, the shell lowers the stack limit before it runs the server.
-    fn spawn_with_small_main_stack() -> Client {
-        if cfg!(unix) {
-            let mut command = Command::new("sh");
-            command.args(["-c", "ulimit -s 1024 && exec \"$0\"", BIN]);
-            Client::spawn_command(command)
-        } else {
-            Client::spawn(&[])
+    /// Unix, a shell lowers the stack limit before it runs the server.
+    /// `None`, after saying why, if no shell can be run; where the shell
+    /// cannot lower the limit, a server started as usual, after a note.
+    fn spawn_with_small_main_stack() -> Option<Client> {
+        const LIMIT: &str = "ulimit -s 1024";
+        if !cfg!(unix) {
+            return Some(Client::spawn(&[]));
         }
+        match Command::new("sh").args(["-c", LIMIT]).output() {
+            Err(error) => {
+                eprintln!("skipped: `sh` cannot be run to lower the stack limit: {error}");
+                return None;
+            }
+            Ok(output) if !output.status.success() => {
+                eprintln!(
+                    "note: `{LIMIT}` failed ({}); the server runs with the main stack it gets",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return Some(Client::spawn(&[]));
+            }
+            Ok(_) => {}
+        }
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{LIMIT} && exec \"$0\""), BIN]);
+        Some(Client::spawn_command(command))
     }
 
     /// A server started with `command`.
@@ -866,7 +882,10 @@ fn deep_nesting_on_the_analysis_thread() {
     // the features recurse through it on the thread the server runs them
     // on, whose stack must take that in this (debug) build, whatever the
     // stack of the main thread.
-    let (mut client, _) = Client::initialize(Client::spawn_with_small_main_stack(), json!({}));
+    let Some(client) = Client::spawn_with_small_main_stack() else {
+        return;
+    };
+    let (mut client, _) = Client::initialize(client, json!({}));
     let depth = 5_000;
     let text = format!(
         "x = {}1{};\ny = x;\nSECTIONS {{\n    .text : {{\n        *(.text)\n    }}\n}}\n",

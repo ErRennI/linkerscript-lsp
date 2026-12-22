@@ -347,7 +347,11 @@ fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
 /// `COMMAND`.
 fn args(p: &mut Parser, names: &[SyntaxKind]) {
     loop {
-        if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN && p.enter() {
+        if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
+            if !p.enter() {
+                expr::skip_too_deep(p);
+                continue;
+            }
             let m = p.start();
             p.bump(IDENT);
             arg_list(p, names);

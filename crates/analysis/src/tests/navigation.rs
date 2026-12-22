@@ -115,6 +115,19 @@ fn references_region_all_kinds() {
 }
 
 #[test]
+fn references_to_a_region_named_in_a_section_type() {
+    let text = "MEMORY { $0RAM : ORIGIN = 0, LENGTH = 1K }\nSECTIONS {\n  \
+                .data (TYPE = ORIGIN(RAM) ? 1 : 1) : { *(.data) } >RAM\n}\n";
+    let (an, file, at) = fixture(text);
+    let ranges: Vec<TextRange> = references(&an, file, at, true)
+        .iter()
+        .map(|r| r.range)
+        .collect();
+    let range = |start: u32, end: u32| TextRange::new(start.into(), end.into());
+    assert_eq!(ranges, [range(9, 12), range(75, 78), range(105, 108)]);
+}
+
+#[test]
 fn references_include_extern_insert_and_nocrossrefs() {
     let (an, file, at) = fixture(
         "EXTERN(sy$0m)\nsym = 1;\nSECTIONS { .a : { } NOCROSSREFS(.a .b) }\nINSERT AFTER .a\n",

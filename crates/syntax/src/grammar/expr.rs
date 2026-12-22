@@ -10,13 +10,15 @@ use crate::SyntaxKind::{self, *};
 /// an expression in another one is lexed with it. (Lists lexed in a mode of
 /// their own hold no expressions.)
 pub(crate) fn expr(p: &mut Parser) {
-    if p.lex_mode() != LexMode::Script {
+    p.expression(|p| {
+        if p.lex_mode() != LexMode::Script {
+            expr_bp(p, 0);
+            return;
+        }
+        p.relex(LexMode::Expression);
         expr_bp(p, 0);
-        return;
-    }
-    p.relex(LexMode::Expression);
-    expr_bp(p, 0);
-    p.relex(LexMode::Script);
+        p.relex(LexMode::Script);
+    });
 }
 
 /// Tokens that go on with a name in an expression when written right after

@@ -118,6 +118,15 @@ fn syntax_error_is_error() {
 // undefined-region
 
 #[test]
+fn undefined_region_in_a_section_type() {
+    // The argument of `LENGTH` names a region there too.
+    let text = "MEMORY{RAM : o = 0, l = 1K} SECTIONS{.x (TYPE = LENGTH(NOPE)) :{}}";
+    let (d, covered) = only(text, "undefined-region");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "NOPE");
+}
+
+#[test]
 fn undefined_region() {
     // GNU ld only warns, and places the section in its default region.
     let text = "MEMORY{RAM : o = 0, l = 1K} SECTIONS{.d :{} >FLSH}";

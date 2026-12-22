@@ -223,6 +223,23 @@ fn builtins_and_keywords_are_not_refs() {
 }
 
 #[test]
+fn regions_and_sections_named_in_section_types_are_refs() {
+    // Only symbols are no refs in `(TYPE = ...)`: the argument of `ORIGIN`,
+    // `SIZEOF` and the like there still names a region or a section.
+    let (an, file, _) = fixture(
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n\
+         SECTIONS {\n\
+             .data (TYPE = ORIGIN(RAM) ? 1 : 1) : { *(.data) } >RAM\n\
+             .bss (TYPE = SIZEOF(.data) + SHT_NOBITS) : { *(.bss) }\n\
+         }\n",
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Region, "RAM"), (Region, "RAM"), (Section, ".data")])
+    );
+}
+
+#[test]
 fn phdr_none_is_not_a_ref() {
     // `:NONE` places a section in no segment; it names no definition.
     let (an, file, _) = fixture("PHDRS { text PT_LOAD; } SECTIONS { .a : {} :text .b : {} :NONE }");

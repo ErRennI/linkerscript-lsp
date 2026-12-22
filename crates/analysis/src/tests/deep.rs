@@ -1,8 +1,12 @@
 //! Every feature on long and deeply nested expressions, in the build the
 //! tests run in (also a debug one), on a thread with the stack the server
-//! runs the analysis on, [`ANALYSIS_STACK_SIZE`]: no input may overflow it.
-//! Some chains of operators of one precedence, which nest no deeper however
-//! long they are, run on a small stack.
+//! runs the analysis on, [`ANALYSIS_STACK_SIZE`]. None of these overflows
+//! it: nesting up to the parser's limit of 5 000 levels, or past it (the
+//! parser stops there); chains of operators of one precedence of any
+//! length, which nest no deeper (some run on a small stack here); and `?:`
+//! chains of 10 000 links, four times as many as GNU ld 2.42 takes. Each
+//! `?:` link nests one level deeper, and in a debug build a chain of about
+//! 335 000 links overflows the stack (in `eval`).
 
 use std::panic;
 use std::path::PathBuf;

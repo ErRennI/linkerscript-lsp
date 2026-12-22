@@ -1080,6 +1080,38 @@ fn deepest_nesting_is_fine() {
 }
 
 #[test]
+fn every_kind_of_nesting_has_the_same_limit() {
+    // 5 000 levels of one kind parse, 5 001 give one error.
+    let kinds: [fn(usize) -> String; 4] = [
+        |n| format!("a = {}1{};", "(".repeat(n), ")".repeat(n)),
+        |n| {
+            format!(
+                "VERSION {{ v {{ global: {}x;{} }}; }}",
+                "extern \"C++\" { ".repeat(n),
+                " };".repeat(n)
+            )
+        },
+        |n| {
+            format!(
+                "SECTIONS {{ .t : {{ *({}.a{}) }} }}",
+                "SORT(".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        |n| format!("GROUP({}a.o{})", "AS_NEEDED(".repeat(n), ")".repeat(n)),
+    ];
+    on_analysis_stack(move || {
+        for kind in kinds {
+            assert_no_errors(&kind(5_000));
+            let text = kind(5_001);
+            let p = parse(&text);
+            let messages: Vec<&str> = p.errors().iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(messages, ["nesting is too deep"], "{}", &text[..40]);
+        }
+    });
+}
+
+#[test]
 fn too_deep_nesting_reports_once() {
     on_analysis_stack(|| {
         let text = format!("a = {}1{};", "(".repeat(10_000), ")".repeat(10_000));

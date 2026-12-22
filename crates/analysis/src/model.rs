@@ -248,13 +248,11 @@ impl Collector<'_> {
                     }
                 }
                 SECTION_TYPE => self.section_type = Some(node.text_range()),
-                // `TYPE = SHT_PROGBITS` names no symbol.
-                NAME_REF
-                    if self
-                        .section_type
-                        .is_some_and(|r| r.contains_range(node.text_range())) => {}
                 NAME_REF => {
-                    if let Some(kind) = name_ref_kind(&node) {
+                    let in_section_type = self
+                        .section_type
+                        .is_some_and(|r| r.contains_range(node.text_range()));
+                    if let Some(kind) = name_ref_kind(&node, in_section_type) {
                         let name = NameRef::cast(node.clone()).map(|n| n.text());
                         self.reference(kind, name.unwrap_or_default(), &node);
                     }
@@ -335,11 +333,11 @@ pub(crate) fn name_arg_kind(func: &str) -> Option<DefKind> {
     }
 }
 
-/// What a `NAME_REF` outside section types (such as `SHT_PROGBITS`) refers
-/// to, from where it is; `None` if it is no use of a defined name (an
-/// assignment target, a keyword argument such as `MAXPAGESIZE` in
-/// `CONSTANT(...)`).
-fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
+/// What a `NAME_REF` refers to, from where it is; `None` if it is no use
+/// of a defined name (an assignment target, a keyword argument such as
+/// `MAXPAGESIZE` in `CONSTANT(...)`, a section type such as `SHT_PROGBITS`
+/// when `in_section_type`, as the [`Collector`] tells).
+fn name_ref_kind(name_ref: &SyntaxNode, in_section_type: bool) -> Option<DefKind> {
     use SyntaxKind::*;
     let parent = name_ref.parent()?;
     match parent.kind() {
@@ -381,7 +379,7 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
     }
     // `.` alone is a `DOT_EXPR`, no `NAME_REF`.
     let text = name_ref.text();
-    if text == "SIZEOF_HEADERS" || text == "sizeof_headers" {
+    if text == "SIZEOF_HEADERS" || text == "sizeof_headers" || in_section_type {
         return None;
     }
     Some(DefKind::Symbol)

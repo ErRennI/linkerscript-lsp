@@ -22,6 +22,12 @@ Options:
   --help     Print this help and exit
 ";
 
+/// The stack size of the server thread where one of
+/// [`analysis::ANALYSIS_STACK_SIZE`] cannot be had, as with strict
+/// overcommit or little address space: still far more than the deepest
+/// nesting the parser takes needs, about 4 MiB in a debug build.
+const FALLBACK_STACK_SIZE: usize = 64 * 1024 * 1024;
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
@@ -42,10 +48,13 @@ fn main() -> ExitCode {
     // The server answers requests, and so runs the analysis, on the thread
     // of its runtime. Deeply nested scripts need a larger stack there than
     // a main thread has (1 MiB on Windows).
-    let server = std::thread::Builder::new()
-        .name("server".to_string())
-        .stack_size(analysis::ANALYSIS_STACK_SIZE)
-        .spawn(serve);
+    let spawn = |stack_size| {
+        std::thread::Builder::new()
+            .name("server".to_string())
+            .stack_size(stack_size)
+            .spawn(serve)
+    };
+    let server = spawn(analysis::ANALYSIS_STACK_SIZE).or_else(|_| spawn(FALLBACK_STACK_SIZE));
     let server = match server {
         Ok(server) => server,
         Err(error) => {

@@ -38,10 +38,11 @@ pub(crate) enum Event {
 const STEP_LIMIT: u32 = 10_000;
 
 /// The deepest nesting of parentheses, calls and similar recursive
-/// constructs, counted inside the outermost one: an expression may hold
-/// this many levels of parentheses. GNU ld 2.42 takes up to 9 990, but
-/// past this limit one error is reported, so that the stack the parser and
-/// the features need stays bounded (about 4 MiB here in a debug build, well
+/// constructs: so many levels of one of them parse (such as parentheses in
+/// an expression, or `SORT(` or `extern "C++" {`), and one more is an
+/// error. GNU ld 2.42 takes up to 9 990 levels of parentheses, but past
+/// this limit one error is reported, so that the stack the parser and the
+/// features need stays bounded (about 4 MiB here in a debug build, well
 /// within `analysis::ANALYSIS_STACK_SIZE`).
 const MAX_DEPTH: u32 = 5_000;
 
@@ -172,6 +173,8 @@ pub(crate) struct Parser<'t> {
     steps: Cell<u32>,
     /// Current nesting of recursive constructs; see [`Parser::enter`].
     depth: u32,
+    /// Whether an expression is being parsed; see [`Parser::expression`].
+    in_expression: bool,
     /// The lowest `depth` since a token was last consumed; see
     /// [`Parser::leave`].
     shallowest: u32,
@@ -203,6 +206,7 @@ impl<'t> Parser<'t> {
             events: Vec::new(),
             steps: Cell::new(0),
             depth: 0,
+            in_expression: false,
             shallowest: 0,
             depth_error_reported: false,
             eof_error_reported: false,
@@ -256,8 +260,10 @@ impl<'t> Parser<'t> {
     /// that no input can overflow the stack. Every `true` must be paired
     /// with [`Parser::leave`].
     pub(crate) fn enter(&mut self) -> bool {
-        // The outermost level is the construct itself, not nesting.
-        if self.depth > MAX_DEPTH {
+        // The outermost level of an expression is the expression itself,
+        // not nesting; see `Parser::expression`.
+        let limit = MAX_DEPTH + u32::from(self.in_expression);
+        if self.depth >= limit {
             if !self.depth_error_reported {
                 self.depth_error_reported = true;
                 self.error("nesting is too deep");
@@ -266,6 +272,21 @@ impl<'t> Parser<'t> {
         }
         self.depth += 1;
         true
+    }
+
+    /// Parses an expression with `parse`. Each of its levels enters one
+    /// (see [`Parser::enter`]), the outermost one too; but that one is the
+    /// expression itself, as an output section is around `SORT(`, so
+    /// the limit allows one more level inside an expression than elsewhere:
+    /// [`MAX_DEPTH`] levels of parentheses. No other recursive construct
+    /// holds an expression, or is held in one.
+    pub(crate) fn expression(&mut self, parse: impl FnOnce(&mut Self)) {
+        let outermost = !self.in_expression;
+        self.in_expression = true;
+        parse(self);
+        if outermost {
+            self.in_expression = false;
+        }
     }
 
     pub(crate) fn leave(&mut self) {
