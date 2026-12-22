@@ -182,6 +182,13 @@ pub(crate) struct Parser<'t> {
     /// Whether an error has been reported at the end of the input; see
     /// [`Parser::error`].
     eof_error_reported: bool,
+    /// The token where an error has been reported last at the start of an
+    /// output section on a line of its own; see [`Parser::error`].
+    section_line_error: Option<usize>,
+    /// Whether the parser is in the address of an output section or
+    /// `OVERLAY`, out of any parentheses in it; see
+    /// [`Parser::section_address`].
+    in_section_address: bool,
     /// The error reported last; see [`Parser::push_error`].
     last_error: Option<SyntaxError>,
     /// See [`Parser::note_assignment_read_as_files`].
@@ -210,6 +217,8 @@ impl<'t> Parser<'t> {
             shallowest: 0,
             depth_error_reported: false,
             eof_error_reported: false,
+            section_line_error: None,
+            in_section_address: false,
             last_error: None,
             assignments_read_as_files: Vec::new(),
         }
@@ -289,6 +298,32 @@ impl<'t> Parser<'t> {
         if outermost {
             self.in_expression = false;
         }
+    }
+
+    /// Parses the address of an output section or `OVERLAY` with `parse`.
+    /// Out of parentheses, GNU ld reads on through a line break in it, also
+    /// into what looks like the start of the next output section, as in
+    /// `.a 0x100 +` and `SIZEOF(.x) : {` on the next line: see
+    /// [`Parser::in_section_address`].
+    pub(crate) fn section_address(&mut self, parse: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_section_address, true);
+        parse(self);
+        self.in_section_address = outer;
+    }
+
+    /// Parses what is in the parentheses of an expression with `parse`, as
+    /// the arguments of a call: see [`Parser::section_address`].
+    pub(crate) fn parenthesized(&mut self, parse: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_section_address, false);
+        parse(self);
+        self.in_section_address = outer;
+    }
+
+    /// Whether the parser is in the address of an output section or
+    /// `OVERLAY`, out of any parentheses in it; see
+    /// [`Parser::section_address`].
+    pub(crate) fn in_section_address(&self) -> bool {
+        self.in_section_address
     }
 
     pub(crate) fn leave(&mut self) {
@@ -401,6 +436,22 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// Whether a line break comes between the `n`-th token ahead and the
+    /// token before it (in a comment, too).
+    pub(crate) fn nth_on_new_line(&self, n: usize) -> bool {
+        let i = self.pos + n;
+        if i == 0 {
+            return false;
+        }
+        let mut lexer = self.lexer.borrow_mut();
+        match (lexer.get(i), lexer.get(i - 1)) {
+            (Some(cur), Some(prev)) => {
+                self.text[TextRange::new(prev.range.end(), cur.range.start())].contains('\n')
+            }
+            _ => false,
+        }
+    }
+
     /// Consumes the current token, which must be `kind`.
     pub(crate) fn bump(&mut self, kind: SyntaxKind) {
         assert!(
@@ -442,13 +493,21 @@ impl<'t> Parser<'t> {
     /// Reports a missing construct, as an empty range right after the
     /// previous token. At the end of the input only the first such error is
     /// kept: every construct still open there, such as the blocks around
-    /// `*(.text`, is unfinished for the same reason.
+    /// `*(.text`, is unfinished for the same reason. So is every construct
+    /// still open where the next output section starts on a line of its own
+    /// (see [`grammar::at_section_line`]), as after `*(.text` at the end of
+    /// the line before: only the first error there is kept.
     pub(crate) fn error(&mut self, message: &str) {
         if self.at(EOF) {
             if self.eof_error_reported {
                 return;
             }
             self.eof_error_reported = true;
+        } else if grammar::at_section_line(self) {
+            if self.section_line_error == Some(self.pos) {
+                return;
+            }
+            self.section_line_error = Some(self.pos);
         }
         let offset = self
             .pos

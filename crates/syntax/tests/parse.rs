@@ -1865,11 +1865,107 @@ fn unclosed_body_at_eof_reports_once() {
     }
 }
 
+/// Asserts that `text` has one error, on its first line.
+#[track_caller]
+fn assert_one_error_on_first_line(text: &str) {
+    let p = parse(text);
+    let first_line = TextRange::up_to((text.find('\n').unwrap() as u32).into());
+    assert_eq!(p.errors().len(), 1, "{text:?}\n{}", debug_tree(text));
+    assert!(
+        first_line.contains_range(p.errors()[0].range),
+        "{text:?}: {:?}",
+        p.errors()
+    );
+}
+
+/// A tail typed up to `>`, `AT>`, `:`, `=` or `AT(` at the end of a line
+/// ends there when the next line starts an output section: that section
+/// parses whole, and the only error is on the line of the tail.
+#[test]
+fn half_typed_tail_keeps_next_section() {
+    for tail in [">", "AT>", ":", "=", "AT("] {
+        let s = format!("SECTIONS {{ .a : {{ *(.a) }} {tail}\n .b : {{ *(.b) }} }}");
+        assert_one_error_on_first_line(&s);
+        let sections = node_texts(&s, SyntaxKind::OUTPUT_SECTION);
+        assert!(sections[0].starts_with(".a : { *(.a) }"), "{sections:?}");
+        assert_eq!(sections.last().unwrap(), ".b : { *(.b) }", "{tail}");
+    }
+    // `AT(` and an expression left unfinished in it, before the body.
+    let s = "SECTIONS { .a : AT(\n .b : { *(.b) } }";
+    assert_one_error_on_first_line(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::OUTPUT_SECTION),
+        [".a : AT(", ".b : { *(.b) }"]
+    );
+    // An expression left unfinished after an operator, and the next
+    // section with an address, a type or attributes.
+    for (s, next) in [
+        (
+            "SECTIONS { .a : { *(.a) } = 0x90 +\n .b 0x100 (NOLOAD) : { *(.b) } }",
+            ".b 0x100 (NOLOAD) : { *(.b) }",
+        ),
+        (
+            "SECTIONS { .a : { *(.a) } >\n .b : AT(ADDR(.a) + 4) ALIGN(4) { *(.b) } }",
+            ".b : AT(ADDR(.a) + 4) ALIGN(4) { *(.b) }",
+        ),
+    ] {
+        assert_one_error_on_first_line(s);
+        assert_eq!(node_texts(s, SyntaxKind::OUTPUT_SECTION)[1], next, "{s:?}");
+    }
+}
+
+/// What GNU ld 2.42 reads on across a line break, the recovery from
+/// half-typed lines leaves as it is: none of these is cut, though the next
+/// line looks like the start of an output section, or a tail, an address
+/// or a list goes on there.
+#[test]
+fn constructs_across_line_breaks_are_not_cut() {
+    for s in [
+        "SECTIONS { .a : { *(.a) } >\n RAM\n .b : { } }",
+        "SECTIONS { .a : { *(.a) } AT>\n FLASH\n .b : { } }",
+        "SECTIONS { .a : { *(.a) } =\n 0x90909090\n .b : { } }",
+        "SECTIONS { .a : { *(.a) } :\n text\n .b : { } }",
+        "SECTIONS { .a : { *(.a) } >\n RAM :\n text\n .b : { } }",
+        "SECTIONS { .a :\n { *(.a) } }",
+        "SECTIONS { .a 0x100\n : { *(.a) } }",
+        "SECTIONS { .a : AT(\n ADDR(.x)\n ) { *(.a) } }",
+        "SECTIONS { .a : AT(\n c ? a\n : b\n ) { *(.a) } }",
+        "SECTIONS { .a : { *(.a\n .b) } }",
+        "SECTIONS { .a : { KEEP(*(\n .x)) } }",
+        // The address of a section goes on with what looks like the start
+        // of the next one.
+        "SECTIONS { .a\n base : { *(.a) } }",
+        "SECTIONS { .a 0x1000 +\n SIZEOF(.x) : { *(.a) } }",
+        "SECTIONS { OVERLAY 0x2000 +\n SIZEOF(.x) : { .o1 { *(.o1) } } }",
+    ] {
+        assert_no_errors(s);
+    }
+    assert_eq!(
+        node_texts(
+            "SECTIONS { .a 0x1000 +\n SIZEOF(.x) : { *(.a) } }",
+            SyntaxKind::SECTION_ADDR
+        ),
+        ["0x1000 +\n SIZEOF(.x)"]
+    );
+}
+
 #[test]
 fn unclosed_list_keeps_next_section() {
     let s = "SECTIONS { .text : { *(.text\n .data : { } }";
     assert_eq!(node_texts(s, SyntaxKind::NAME), [".text", ".data"]);
     assert_eq!(node_texts(s, SyntaxKind::SECTION_PATTERN), [".text"]);
+    // Before a section with an address, too, from a list, a `KEEP` or a
+    // body left unclosed.
+    for s in [
+        "SECTIONS { .a : { *(.a\n .b 0x100 : { *(.b) } }",
+        "SECTIONS { .a : { KEEP(*(.a\n .b 0x100 : { *(.b) } }",
+        "SECTIONS { .a : { *(.a)\n .b 0x100 : { *(.b) } }",
+    ] {
+        assert_one_error_on_first_line(s);
+        let sections = node_texts(s, SyntaxKind::OUTPUT_SECTION);
+        assert_eq!(sections.last().unwrap(), ".b 0x100 : { *(.b) }", "{s:?}");
+        assert_eq!(sections.len(), 2, "{s:?}");
+    }
     let s = "SECTIONS { .text : { *(.text)\n .bss (NOLOAD) : { } }";
     assert_eq!(node_texts(s, SyntaxKind::NAME), [".text", ".bss"]);
     let s = "SECTIONS { .text : { *(.text)\n .note.gnu.build-id : { } }";

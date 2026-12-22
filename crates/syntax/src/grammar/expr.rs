@@ -211,6 +211,14 @@ fn operand(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 fn atom(p: &mut Parser) -> Option<CompletedMarker> {
+    // Where the next output section starts on a line of its own, the
+    // expression was left unfinished at the end of the line before, as in
+    // `} =` or `AT(`, unless it is the address of a section, which GNU ld
+    // reads on into what looks like that start.
+    if !p.in_section_address() && super::at_section_line(p) {
+        p.error("expected an expression");
+        return None;
+    }
     match p.current() {
         NUMBER => {
             let m = p.start();
@@ -222,7 +230,7 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
         L_PAREN => {
             let m = p.start();
             p.bump(L_PAREN);
-            expr(p);
+            p.parenthesized(expr);
             p.expect(R_PAREN);
             Some(m.complete(p, PAREN_EXPR))
         }
@@ -269,20 +277,22 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
     let args = p.start();
     p.bump(L_PAREN);
     if !p.at(R_PAREN) {
-        let mut index = 0;
-        loop {
-            if assert && index == 1 {
-                assert_message(p);
-            } else if script_name_arg && index == 0 && p.at(IDENT) {
-                script_name_ref(p);
-            } else {
-                expr(p);
+        p.parenthesized(|p| {
+            let mut index = 0;
+            loop {
+                if assert && index == 1 {
+                    assert_message(p);
+                } else if script_name_arg && index == 0 && p.at(IDENT) {
+                    script_name_ref(p);
+                } else {
+                    expr(p);
+                }
+                if !p.eat(COMMA) {
+                    break;
+                }
+                index += 1;
             }
-            if !p.eat(COMMA) {
-                break;
-            }
-            index += 1;
-        }
+        });
     }
     p.expect(R_PAREN);
     args.complete(p, ARG_LIST);

@@ -11,6 +11,8 @@ use crate::parser::Parser;
 use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
 
+pub(crate) use sections::at_section_line;
+
 /// How a top-level keyword is parsed.
 #[derive(Clone, Copy)]
 enum Cmd {

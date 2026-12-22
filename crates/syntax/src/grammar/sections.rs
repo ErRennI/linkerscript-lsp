@@ -178,16 +178,11 @@ fn statement(p: &mut Parser, state: LexMode) -> bool {
 /// the next section. In `archive:member` patterns the `:` is written
 /// without spaces, and they do not match.
 fn at_output_section_start(p: &Parser) -> bool {
-    let mut n = 1;
-    match p.current() {
-        STRING => {}
-        IDENT | SLASH => {
-            while n < NAME_LOOKAHEAD && SECTION_NAME_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
-                n += 1;
-            }
-        }
+    let n = match p.current() {
+        STRING => 1,
+        IDENT | SLASH => section_name_len(p),
         _ => return false,
-    }
+    };
     match p.nth(n) {
         COLON => !p.nth_joined(n) || p.nth(n + 1) == L_CURLY,
         L_PAREN => {
@@ -198,6 +193,97 @@ fn at_output_section_start(p: &Parser) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the next output section seems to start here, on a line of its
+/// own: this token starts a line, and a section name, an optional address
+/// and type, `:`, any attributes such as `AT(lma)` and `{` follow on that
+/// line, as in `.data 0x100 (NOLOAD) : {`. Where a construct is left
+/// unfinished at the end of the line before, as in `} >`, `} =`, `AT(` or
+/// `*(.text`, it ends here, so that the next section is parsed whole:
+/// GNU ld would read on into it, and stop with an error at its `{`, which
+/// follows none of these. (An address goes on through a line break into
+/// what may look like this; see [`Parser::section_address`].)
+pub(crate) fn at_section_line(p: &Parser) -> bool {
+    if !p.nth_on_new_line(0) {
+        return false;
+    }
+    let mut n = match p.current() {
+        STRING => 1,
+        IDENT | SLASH => section_name_len(p),
+        _ => return false,
+    };
+    // The address and type, up to `:`.
+    let mut depth = 0u32;
+    loop {
+        if n >= HEADER_LOOKAHEAD || p.nth_on_new_line(n) {
+            return false;
+        }
+        match p.nth(n) {
+            COLON if depth == 0 => break,
+            L_PAREN => depth += 1,
+            R_PAREN if depth == 0 => return false,
+            R_PAREN => depth -= 1,
+            EOF | SEMICOLON | L_CURLY | R_CURLY => return false,
+            kind if depth == 0 && ASSIGN_OPS.contains(&kind) => return false,
+            _ => {}
+        }
+        n += 1;
+    }
+    n += 1;
+    // The attributes, then `{`.
+    loop {
+        if n >= HEADER_LOOKAHEAD || p.nth_on_new_line(n) {
+            return false;
+        }
+        match p.nth(n) {
+            L_CURLY => return true,
+            IDENT if ATTRIBUTE_KWS.contains(&p.nth_text(n)) && p.nth(n + 1) == L_PAREN => {
+                n = match closing_paren(p, n + 1) {
+                    Some(close) => close + 1,
+                    None => return false,
+                };
+            }
+            IDENT if ATTRIBUTE_WORDS.contains(&p.nth_text(n)) => n += 1,
+            _ => return false,
+        }
+    }
+}
+
+/// The section attributes written with an expression in parentheses after
+/// the `:`, as in `AT(lma)`.
+const ATTRIBUTE_KWS: &[&str] = &["AT", "ALIGN", "SUBALIGN"];
+
+/// The section attributes written as one word after the `:`.
+const ATTRIBUTE_WORDS: &[&str] = &["ALIGN_WITH_INPUT", "ONLY_IF_RO", "ONLY_IF_RW", "SPECIAL"];
+
+/// How many tokens the output section name that starts here takes, as
+/// [`at_output_section_start`] reads it.
+fn section_name_len(p: &Parser) -> usize {
+    let mut n = 1;
+    while n < NAME_LOOKAHEAD && SECTION_NAME_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
+        n += 1;
+    }
+    n
+}
+
+/// The `)` that closes the `(` that is the `open`-th token ahead, if it
+/// does on the line of that `(`, within [`HEADER_LOOKAHEAD`] tokens.
+fn closing_paren(p: &Parser, open: usize) -> Option<usize> {
+    let mut depth = 0u32;
+    for n in open..HEADER_LOOKAHEAD {
+        if n > open && p.nth_on_new_line(n) {
+            return None;
+        }
+        match p.nth(n) {
+            L_PAREN => depth += 1,
+            R_PAREN if depth == 1 => return Some(n),
+            R_PAREN => depth -= 1,
+            EOF | SEMICOLON | L_CURLY | R_CURLY => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether what follows a name of `n` tokens makes it the name of an
@@ -275,7 +361,7 @@ fn at_expr_start(p: &Parser) -> bool {
 /// (NOLOAD) :`, `addr (NOLOAD)` is no call; see [`section_type_follows`].
 fn address(p: &mut Parser) {
     let m = p.start();
-    expr::expr(p);
+    p.section_address(expr::expr);
     m.complete(p, SECTION_ADDR);
 }
 
@@ -410,12 +496,15 @@ fn section_tail(p: &mut Parser) {
 }
 
 /// `prefix` tokens and a name as a `NAME_REF`, together as a node of `kind`.
+/// A name is missing where the next output section starts on a line of its
+/// own (see [`at_section_line`]).
 fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str) {
     let m = p.start();
     for _ in 0..prefix {
         p.bump_any();
     }
-    if p.at(STRING) || (p.at(IDENT) && !at_command_start(p)) {
+    let at_name = p.at(STRING) || (p.at(IDENT) && !at_command_start(p));
+    if at_name && !at_section_line(p) {
         let name = p.start();
         if !p.eat(STRING) {
             script_name(p);
@@ -653,7 +742,7 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
         keyword(p, CONSTRUCTORS);
         return Some(true);
     }
-    if at_command_start(p) || at_output_section_start(p) {
+    if at_command_start(p) || at_output_section_start(p) || at_section_line(p) {
         return Some(false);
     }
     None
@@ -711,6 +800,7 @@ fn at_list_end(p: &Parser) -> bool {
     p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY])
         || at_command_start(p)
         || at_output_section_start(p)
+        || at_section_line(p)
 }
 
 fn at_pattern_start(p: &Parser) -> bool {
@@ -747,7 +837,7 @@ fn input_section(p: &mut Parser) {
     }
     if at_sort(p) {
         sort_spec(p, FILE_PATTERN);
-    } else if at_wild_name(p) {
+    } else if at_wild_name(p) && !at_section_line(p) {
         pattern(p, FILE_PATTERN);
     } else {
         p.error("expected a file name pattern");
