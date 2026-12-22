@@ -264,11 +264,8 @@ fn code_actions(q: &FileQuery, range: lsp::Range) -> Vec<lsp::CodeActionOrComman
         q.offset(range.start),
         q.offset(range.end).max(q.offset(range.start)),
     );
-    let actions = analysis::code_actions(q.an, q.file, range);
-    if actions.is_empty() {
-        return Vec::new();
-    }
     let diagnostics = analysis::diagnostics(q.an, q.file);
+    let actions = analysis::code_actions_for(q.an, q.file, range, &diagnostics);
     let mut locator = q.locator();
     actions
         .into_iter()

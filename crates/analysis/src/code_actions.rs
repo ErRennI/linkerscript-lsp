@@ -3,11 +3,12 @@
 //! (2.42), as what was evidently meant; where that cannot be told, or ld
 //! would not read the fixed text either, none is offered.
 
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use syntax::ast::{AstNode, CallExpr};
-use syntax::{lex, FragmentKind, SyntaxKind, SyntaxNode, TextRange, TextSize};
+use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::diagnostics::{
     assignment_operator, diagnostics, node_covering, read_order, roots, unseen_definitions,
@@ -39,30 +40,58 @@ pub struct CodeAction {
 /// The actions for the diagnostics of `file` that overlap `range`, or touch
 /// it, so that a cursor at the end of a name finds them.
 pub fn code_actions(an: &Analysis, file: FileId, range: TextRange) -> Vec<CodeAction> {
-    diagnostics(an, file)
+    code_actions_for(an, file, range, &diagnostics(an, file))
+}
+
+/// [`code_actions`] for `diagnostics`, the diagnostics of `file` as
+/// [`diagnostics`] gives them, for a caller that has them already.
+pub fn code_actions_for(
+    an: &Analysis,
+    file: FileId,
+    range: TextRange,
+    diagnostics: &[Diagnostic],
+) -> Vec<CodeAction> {
+    let fixes = Fixes {
+        an,
+        file,
+        memory: OnceCell::new(),
+    };
+    diagnostics
         .iter()
         .filter(|d| d.range.start() <= range.end() && range.start() <= d.range.end())
-        .flat_map(|d| fixes(an, file, d))
+        .flat_map(|d| fixes.of(d))
         .collect()
 }
 
-/// The fixes of the diagnostic `d` of `file`, by its code.
-fn fixes(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
-    let fix = match d.code {
-        "undefined-region" => {
-            let mut found = change_to(an, file, d);
-            found.extend(checked(an, d, add_to_memory(an, file, d)));
-            return found;
-        }
-        "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
-            return change_to(an, file, d)
-        }
-        "glued-comma" => remove_comma(an, file, d),
-        "glued-operator" => space_slashes(an, file, d),
-        "assignment-as-file" => space_assignment(an, file, d),
-        _ => None,
-    };
-    checked(an, d, fix).into_iter().collect()
+/// The fixes for diagnostics of `file`, which share what they find out
+/// about the file.
+struct Fixes<'a> {
+    an: &'a Analysis,
+    file: FileId,
+    /// Where "Add to MEMORY" adds a region, found for the first one.
+    memory: OnceCell<Option<RegionPlace>>,
+}
+
+impl Fixes<'_> {
+    /// The fixes of the diagnostic `d`, by its code.
+    fn of(&self, d: &Diagnostic) -> Vec<CodeAction> {
+        let (an, file) = (self.an, self.file);
+        let fix = match d.code {
+            "undefined-region" => {
+                let mut found = change_to(an, file, d);
+                found.extend(checked(an, d, self.add_to_memory(d)));
+                return found;
+            }
+            "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
+                return change_to(an, file, d)
+            }
+            "glued-comma" => remove_comma(an, file, d),
+            "glued-operator" => space_slashes(an, file, d),
+            "assignment-as-file" => space_assignment(an, file, d),
+            _ => None,
+        };
+        checked(an, d, fix).into_iter().collect()
+    }
 }
 
 /// The fix for `d` that `fix` titles and makes, unless the text its edit
@@ -83,71 +112,121 @@ fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Op
     })
 }
 
-/// "Add `name` to MEMORY" for the use, which `d` is about, of a region that
-/// is not defined: the line `name : ORIGIN = 0, LENGTH = 0`, for the user
-/// to fill in, at the end of the first MEMORY block of the file, else of the
-/// first one that GNU ld reads in the script, else in a new MEMORY block at
-/// the start of the file (a script, not a fragment).
-///
-/// The region has no attributes. ld (2.42) puts each output section that
-/// has no region of its own into the first region whose attributes match
-/// its flags, so a region with `(rwx)` would take in such sections, and
-/// they would overflow its length.
-///
-/// None is offered where a definition may be in a file not seen, where the
-/// scripts that the file is part of read different MEMORY blocks first,
-/// where the file to edit is read more than once (ld would read the region
-/// twice) or is another one outside the workspace, or where ld would read
-/// the region after a use that it looks the region up at (see
-/// [`looked_up_where_read`]).
-fn add_to_memory(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
-    if unseen_definitions(an, file).is_some() {
-        return None;
-    }
-    let model = an.model(file);
-    let r = model
-        .refs()
-        .iter()
-        .find(|r| r.kind == DefKind::Region && r.file == file && r.range == d.range)?;
-    let quoted = an.file_text(file)[r.range].starts_with('"');
-    let name = if quoted || !is_bare_name(DefKind::Region, &r.name) {
-        format!("\"{}\"", r.name)
-    } else {
-        r.name.clone()
-    };
-    let region = format!("{name} : ORIGIN = 0, LENGTH = 0");
-    let readings: Vec<Reading> = roots(an, file)
-        .into_iter()
-        .map(|root| Reading::of(an, root))
-        .collect();
-    let (target, edit) = match memory_block(an, file, &readings)? {
-        Some((target, memory)) => (target, append_region(an, target, &memory, &region)?),
-        None if an.fragment_kind(file) == FragmentKind::Script => {
-            (file, new_memory_block(an, file, &region))
-        }
-        None => return None,
-    };
-    if readings
-        .iter()
-        .any(|reading| reading.again.contains(&target))
-        || (target != file && !an.in_workspace(target))
-    {
-        return None;
-    }
-    let early_uses = model
-        .refs()
-        .iter()
-        .filter(|u| u.kind == DefKind::Region && u.name == r.name && looked_up_where_read(an, u));
-    for early in early_uses {
-        for reading in &readings {
-            let added = reading.place(target, edit.range.start());
-            let used = reading.place(early.file, early.range.start());
-            if added.is_some() && used.is_some() && added > used {
-                return None;
+impl Fixes<'_> {
+    /// "Add `name` to MEMORY" for the use, which `d` is about, of a region
+    /// that is not defined: the line `name : ORIGIN = 0, LENGTH = 0`, for
+    /// the user to fill in, where [`RegionPlace::of`] finds.
+    ///
+    /// The region has no attributes. ld (2.42) puts each output section
+    /// that has no region of its own into the first region whose
+    /// attributes match its flags, so a region with `(rwx)` would take in
+    /// such sections, and they would overflow its length.
+    ///
+    /// None is offered where ld would read the region after a use that it
+    /// looks the region up at (see [`looked_up_where_read`]).
+    fn add_to_memory(&self, d: &Diagnostic) -> Option<(String, FileEdit)> {
+        let (an, file) = (self.an, self.file);
+        let place = self
+            .memory
+            .get_or_init(|| RegionPlace::of(an, file))
+            .as_ref()?;
+        let model = an.model(file);
+        let r = model
+            .refs()
+            .iter()
+            .find(|r| r.kind == DefKind::Region && r.file == file && r.range == d.range)?;
+        let quoted = an.file_text(file)[r.range].starts_with('"');
+        let name = if quoted || !is_bare_name(DefKind::Region, &r.name) {
+            format!("\"{}\"", r.name)
+        } else {
+            r.name.clone()
+        };
+        let edit = place.edit(&format!("{name} : ORIGIN = 0, LENGTH = 0"));
+        let early_uses = model.refs().iter().filter(|u| {
+            u.kind == DefKind::Region && u.name == r.name && looked_up_where_read(an, u)
+        });
+        for early in early_uses {
+            for reading in &place.readings {
+                let added = reading.place(edit.file, edit.range.start());
+                let used = reading.place(early.file, early.range.start());
+                if added.is_some() && used.is_some() && added > used {
+                    return None;
+                }
             }
         }
+        Some((format!("Add `{}` to MEMORY", r.name), edit))
     }
-    Some((format!("Add `{}` to MEMORY", r.name), edit))
+}
+
+/// Where "Add to MEMORY" puts the line of a region used in a file.
+struct RegionPlace {
+    /// The file to edit.
+    file: FileId,
+    slot: Slot,
+    /// How ld reads the scripts that the file of the use is part of.
+    readings: Vec<Reading>,
+}
+
+/// A range that an edit replaces with a line between `before` and
+/// `after`.
+struct Slot {
+    range: TextRange,
+    before: String,
+    after: String,
+}
+
+impl RegionPlace {
+    /// Where to add a region used in `file`: at the end of the first
+    /// MEMORY block of the file, else of the first one that GNU ld reads in
+    /// the script, else in a new MEMORY block at the start of the file (a
+    /// script, not a fragment).
+    ///
+    /// None where a definition may be in a file not seen, where the scripts
+    /// that the file is part of read different MEMORY blocks first, or
+    /// where the file to edit is read more than once (ld would read the
+    /// region twice) or is another one outside the workspace.
+    fn of(an: &Analysis, file: FileId) -> Option<RegionPlace> {
+        if unseen_definitions(an, file).is_some() {
+            return None;
+        }
+        let readings: Vec<Reading> = roots(an, file)
+            .into_iter()
+            .map(|root| Reading::of(an, root))
+            .collect();
+        let (target, slot) = match memory_block(an, file, &readings)? {
+            Some((target, memory)) => (target, append_region(an, target, &memory)?),
+            None if an.fragment_kind(file) == FragmentKind::Script => {
+                (file, new_memory_block(an, file))
+            }
+            None => return None,
+        };
+        if readings
+            .iter()
+            .any(|reading| reading.again.contains(&target))
+            || (target != file && !an.in_workspace(target))
+        {
+            return None;
+        }
+        Some(RegionPlace {
+            file: target,
+            slot,
+            readings,
+        })
+    }
+
+    /// The edit that adds the line `region`.
+    fn edit(&self, region: &str) -> FileEdit {
+        let Slot {
+            range,
+            before,
+            after,
+        } = &self.slot;
+        FileEdit {
+            file: self.file,
+            range: *range,
+            new_text: format!("{before}{region}{after}"),
+        }
+    }
 }
 
 /// Whether GNU ld (2.42) looks up the region that `r` uses where it reads
@@ -271,16 +350,10 @@ fn first_memory_block(an: &Analysis, file: FileId) -> Option<SyntaxNode> {
         .find(|n| n.kind() == SyntaxKind::MEMORY_CMD)
 }
 
-/// The edit that adds the line `region` at the end of `memory`, a MEMORY
-/// block of `file`: before its `}`, on a line of its own, indented one level
-/// deeper than the block. A `}` after other text goes on a line of its own
-/// too.
-fn append_region(
-    an: &Analysis,
-    file: FileId,
-    memory: &SyntaxNode,
-    region: &str,
-) -> Option<FileEdit> {
+/// Where a region goes at the end of `memory`, a MEMORY block of `file`:
+/// before its `}`, on a line of its own, indented one level deeper than the
+/// block. A `}` after other text goes on a line of its own too.
+fn append_region(an: &Analysis, file: FileId, memory: &SyntaxNode) -> Option<Slot> {
     let text = an.file_text(file);
     let eol = line_ending(text);
     let close = memory
@@ -295,30 +368,32 @@ fn append_region(
     };
     let indent = indent_at(line_start(usize::from(memory.text_range().start())));
     let line = line_start(close);
-    let (range, new_text) = if line + indent_at(line).len() == close {
+    let (range, before, after) = if line + indent_at(line).len() == close {
         // The `}` starts its line.
         (
             TextRange::empty(offset(line)),
-            format!("{indent}{INDENT}{region}{eol}"),
+            format!("{indent}{INDENT}"),
+            eol.to_string(),
         )
     } else {
         let start = text[..close].trim_end_matches([' ', '\t']).len();
         (
             TextRange::new(offset(start), offset(close)),
-            format!("{eol}{indent}{INDENT}{region}{eol}{indent}"),
+            format!("{eol}{indent}{INDENT}"),
+            format!("{eol}{indent}"),
         )
     };
-    Some(FileEdit {
-        file,
+    Some(Slot {
         range,
-        new_text,
+        before,
+        after,
     })
 }
 
-/// The edit that puts a MEMORY block holding the line `region` at the
-/// start of `file`, after a byte order mark and the comments it starts
-/// with, apart from them and what follows by a blank line.
-fn new_memory_block(an: &Analysis, file: FileId, region: &str) -> FileEdit {
+/// Where a region goes in a new MEMORY block at the start of `file`, after
+/// a byte order mark and the comments it starts with, apart from them and
+/// what follows by a blank line.
+fn new_memory_block(an: &Analysis, file: FileId) -> Slot {
     let text = an.file_text(file);
     let eol = line_ending(text);
     let mut start = TextSize::from(0);
@@ -346,17 +421,16 @@ fn new_memory_block(an: &Analysis, file: FileId, region: &str) -> FileEdit {
             }
         }
     }
-    let block = format!("MEMORY{eol}{{{eol}{INDENT}{region}{eol}}}{eol}");
-    let before = if comments {
+    let blank = if comments {
         eol.repeat(2)
     } else {
         String::new()
     };
     let after = if code < TextSize::of(text) { eol } else { "" };
-    FileEdit {
-        file,
+    Slot {
         range: TextRange::new(start, code),
-        new_text: format!("{before}{block}{after}"),
+        before: format!("{blank}MEMORY{eol}{{{eol}{INDENT}"),
+        after: format!("{eol}}}{eol}{after}"),
     }
 }
 
@@ -377,13 +451,14 @@ fn offset(at: usize) -> TextSize {
     TextSize::try_from(at).expect("the offsets of a text fit in a `TextSize`")
 }
 
-/// "Remove the comma" for a pattern that a comma is glued to the end of.
-/// GNU ld (2.42) has no comma between patterns: it reads one glued to a
-/// pattern as part of it, also with a space after it, and one on its own as
-/// a pattern or file of its own (`* , (.t)` names the file `,`), so only
-/// without the comma does it read the patterns as written. None is offered
-/// in a `SORT(...)` of more than one pattern, which ld rejects with the
-/// comma and without.
+/// "Remove the comma" for a pattern that a comma is glued to the end of,
+/// or "Remove the commas" for one that several are (`.a,,`). GNU ld (2.42)
+/// has no comma between patterns: it reads those glued to a pattern as part
+/// of it, also with a space after them, and one on its own as a pattern or
+/// file of its own (`* , (.t)` names the file `,`), so only without the
+/// commas does it read the patterns as written. None is offered in a
+/// `SORT(...)` of more than one pattern, which ld rejects with the comma
+/// and without.
 fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let is_pattern = |n: &SyntaxNode| {
         matches!(
@@ -402,24 +477,37 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
             return None;
         }
     }
-    let comma = pattern
-        .last_token()
-        .filter(|t| t.kind() == SyntaxKind::COMMA)?;
+    let parts: Vec<SyntaxElement> = pattern.children_with_tokens().collect();
+    let glued = parts
+        .iter()
+        .rev()
+        .take_while(|part| part.kind() == SyntaxKind::COMMA)
+        .count();
+    let commas = &parts[parts.len() - glued..];
     let edit = FileEdit {
         file,
-        range: comma.text_range(),
+        range: TextRange::new(
+            commas.first()?.text_range().start(),
+            commas.last()?.text_range().end(),
+        ),
         new_text: String::new(),
     };
-    Some(("Remove the comma".to_string(), edit))
+    let title = if glued == 1 {
+        "Remove the comma"
+    } else {
+        "Remove the commas"
+    };
+    Some((title.to_string(), edit))
 }
 
 /// "Add spaces around `/`" for a name in an expression with a `/` glued
 /// into it, such as `y/2`, which GNU ld reads as one symbol name: each `/`
 /// spaced, so that ld reads divisions. Each operand must then read as one:
-/// a name, a number or `.`, complemented or not (`a/~b`); the last one may
-/// also be a function called (`y/MAX(a, b)`), or what follows a name that
-/// ends in `/` (`y/ 2`, `y/-1`). For ld `~` is no operator between two
-/// operands, so a name with one there (`a~b`, `a/b~c`) gets no fix.
+/// a name, a number, `.` or `SIZEOF_HEADERS`, complemented or not
+/// (`a/~b`); the last one may also be a function called (`y/MAX(a, b)`),
+/// or what follows a name that ends in `/` (`y/ 2`, `y/-1`). For ld `~` is
+/// no operator between two operands, so a name with one there (`a~b`,
+/// `a/b~c`) gets no fix.
 fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let text = an.file_text(file);
     let written = &text[d.range];
@@ -435,7 +523,7 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
             // What follows is the operand.
             true
         } else if i == last && rest.trim_start().starts_with('(') {
-            docs::lookup(operand).is_some_and(|d| d.kind == DocKind::Function)
+            builtin(operand).is_some_and(|f| f.signature.contains('('))
         } else {
             is_operand(operand)
         };
@@ -456,13 +544,21 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
 }
 
 /// Whether `text` alone reads as one operand in an expression: `.`, a
-/// valid number or a symbol name.
+/// valid number, a symbol name or a builtin value that takes no
+/// parentheses (`SIZEOF_HEADERS`).
 fn is_operand(text: &str) -> bool {
     if text.starts_with(|c: char| c.is_ascii_digit()) {
         parse_number(text).is_some()
     } else {
-        text == "." || (!text.contains('~') && is_bare_name(DefKind::Symbol, text))
+        text == "."
+            || (!text.contains('~') && is_bare_name(DefKind::Symbol, text))
+            || builtin(text).is_some_and(|f| !f.signature.contains('('))
     }
+}
+
+/// The builtin function of expressions named `name`.
+fn builtin(name: &str) -> Option<&'static docs::KeywordDoc> {
+    docs::lookup(name).filter(|d| d.kind == DocKind::Function)
 }
 
 /// "Add spaces around `=`", or around the operator written, for an

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use code_actions::{code_actions, CodeAction, FileEdit};
+pub use code_actions::{code_actions, code_actions_for, CodeAction, FileEdit};
 pub use completion::{completions, CompletionItem, CompletionKind};
 pub use diagnostics::{diagnostics, Diagnostic, Severity};
 pub use eval::{eval, parse_number, region_bounds};

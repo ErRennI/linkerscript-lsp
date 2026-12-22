@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use crate::test_utils::{fixture, multi_fixture, Ld};
 use crate::{
-    code_actions, diagnostics, format, Analysis, CodeAction, FileEdit, FileId, Severity, TextRange,
-    TextSize,
+    code_actions, code_actions_for, diagnostics, format, Analysis, CodeAction, FileEdit, FileId,
+    Severity, TextRange, TextSize,
 };
 
 /// The quick fixes anywhere in `text`.
@@ -468,6 +468,37 @@ fn add_region_at_the_end_of_memory() {
 }
 
 #[test]
+fn add_each_region_of_one_request_apart() {
+    // The fixes of one request share where they add regions; each edit
+    // adds its own.
+    let text = "MEMORY { ROM : ORIGIN = 0, LENGTH = 1K }\n\
+                SECTIONS { .a : { *(.a) } >AAA .b : { *(.b) } >BBB }\n";
+    let (an, file, _) = fixture(text);
+    let all = TextRange::up_to(TextSize::of(text));
+    let found = code_actions(&an, file, all);
+    assert_eq!(
+        other_titles(text),
+        ["Add `AAA` to MEMORY", "Add `BBB` to MEMORY"]
+    );
+    for name in ["AAA", "BBB"] {
+        assert_edit_leaving(
+            text,
+            &format!("Add `{name}` to MEMORY"),
+            &format!(
+                "MEMORY {{ ROM : ORIGIN = 0, LENGTH = 1K\n    {name} : ORIGIN = 0, LENGTH = 0\n}}\n\
+                 SECTIONS {{ .a : {{ *(.a) }} >AAA .b : {{ *(.b) }} >BBB }}\n"
+            ),
+            &["undefined-region"],
+        );
+    }
+    // From the diagnostics that a caller has already.
+    assert_eq!(
+        code_actions_for(&an, file, all, &diagnostics(&an, file)),
+        found
+    );
+}
+
+#[test]
 fn add_region_to_a_memory_block_on_one_line() {
     for (memory, fixed) in [
         (
@@ -866,6 +897,21 @@ fn remove_a_glued_comma() {
 }
 
 #[test]
+fn remove_all_the_commas_glued_to_a_pattern() {
+    // ld reads `.a,,` as one pattern too: all its commas go at once.
+    for (text, fixed) in [
+        ("*(.a,, .b)", "*(.a .b)"),
+        ("*(.a,,,)", "*(.a)"),
+        ("*,,(.t)", "*(.t)"),
+    ] {
+        let wrap = |body: &str| format!("SECTIONS {{ .o : {{ {body} }} }}");
+        let text = wrap(text);
+        assert_eq!(titles(&actions(&text)), ["Remove the commas"], "{text}");
+        assert_edit(&text, "Remove the commas", &wrap(fixed));
+    }
+}
+
+#[test]
 fn no_fix_for_a_glued_comma_ld_rejects_either_way() {
     // ld takes one pattern in `SORT(...)`: it stops with a syntax error at
     // `SORT(.a, .b)` and at `SORT(.a .b)`.
@@ -894,6 +940,16 @@ fn add_spaces_around_glued_slashes() {
         ("y = 8; x = y/-1;", "y = 8; x = y / -1;"),
         ("y = 8; x = y/(2);", "y = 8; x = y / (2);"),
         ("y = 8; x = y/MAX(1, 2);", "y = 8; x = y / MAX(1, 2);"),
+        // A builtin value without parentheses.
+        ("x = SIZEOF_HEADERS/2;", "x = SIZEOF_HEADERS / 2;"),
+        (
+            "y = 8; x = y/SIZEOF_HEADERS;",
+            "y = 8; x = y / SIZEOF_HEADERS;",
+        ),
+        (
+            "y = 8; x = y/~SIZEOF_HEADERS;",
+            "y = 8; x = y / ~SIZEOF_HEADERS;",
+        ),
         (
             "base = 8; MEMORY { R : ORIGIN = base/2, LENGTH = 1K }",
             "base = 8; MEMORY { R : ORIGIN = base / 2, LENGTH = 1K }",
@@ -921,6 +977,9 @@ fn no_spaces_where_ld_would_reject_them() {
         "y = 8; x = y//2;",
         "y = 8; x = y/2q;",
         "y = 8; x = y/abs(2);",
+        // `SIZEOF_HEADERS` is no function: `SIZEOF_HEADERS(2)` is a syntax
+        // error for ld.
+        "y = 8; x = y/SIZEOF_HEADERS(2);",
     ] {
         assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
     }
@@ -958,11 +1017,25 @@ fn add_spaces_around_an_assignment_read_as_files() {
 const OBJECT: &str =
     ".text\n.globl _start\n_start: nop\n.data\n.long 1\n.section .a,\"aw\"\n.long 2\n.section .b,\"aw\"\n.long 3\n";
 
+/// What GNU ld read in a script, as its output shows.
+enum Reads {
+    /// The symbol has the value.
+    Symbol(&'static str, u64),
+    /// The output section has the size: that of the input sections that
+    /// went into it.
+    Size(&'static str, u64),
+    /// The symbols have the same value, which is not 0.
+    Same(&'static str, &'static str),
+}
+
+use Reads::{Same, Size, Symbol};
+
 /// Scripts with one diagnostic each that a quick fix is offered for (the
-/// first file is the script), and the titles of the fixes of the first
-/// file. The fixed scripts link with GNU ld 2.42; a region added to MEMORY
-/// is empty (a section placed in it would overflow its length 0).
-const QUICK_FIX_FIXTURES: &[(&str, &[&str])] = &[
+/// first file is the script), the titles of the fixes of the first file,
+/// and what ld reads in the fixed scripts, as meant. The fixed scripts link
+/// with GNU ld 2.42; a region added to MEMORY is empty (a section placed in
+/// it would overflow its length 0).
+const QUICK_FIX_FIXTURES: &[(&str, &[&str], &[Reads])] = &[
     (
         "//- /main.ld
 MEMORY
@@ -977,6 +1050,7 @@ SECTIONS
 }
 ",
         &["Change to `ROM`", "Add `RON` to MEMORY"],
+        &[],
     ),
     (
         "//- /main.ld
@@ -994,6 +1068,7 @@ MEMORY
 }
 ",
         &["Add `CCM` to MEMORY"],
+        &[],
     ),
     (
         "//- /main.ld
@@ -1005,6 +1080,7 @@ SECTIONS
 }
 ",
         &["Add `CCM` to MEMORY"],
+        &[],
     ),
     (
         "//- /main.ld
@@ -1018,6 +1094,7 @@ SECTIONS
 }
 ",
         &["Add `CC RAM` to MEMORY"],
+        &[],
     ),
     (
         "//- /main.ld
@@ -1026,6 +1103,7 @@ MEMORY { RAM : ORIGIN = ORIGIN(CCM) + 0x8000, LENGTH = 0x1000 }
 SECTIONS { .text : { *(.text) } >ROM .data : { *(.data) *(.a) *(.b) } >RAM }
 ",
         &["Add `CCM` to MEMORY"],
+        &[],
     ),
     (
         "//- /main.ld
@@ -1033,64 +1111,94 @@ PHDRS { text PT_LOAD; }
 SECTIONS { .text : { *(.text) } :txt .data : { *(.data) *(.a) *(.b) } :text }
 ",
         &["Change to `text`"],
+        &[],
     ),
     (
         "//- /main.ld\n_stack_top = 8;\nx = _stack_tpo;\n",
         &["Change to `_stack_top`"],
+        &[],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data) } x = SIZEOF(.dat); }\n",
         &["Change to `.data`"],
+        &[],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data, .a) *(.b) } }\n",
         &["Remove the comma"],
+        &[Size(".data", 12)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data,, .a) *(.b) } }\n",
+        &["Remove the commas"],
+        &[Size(".data", 12)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { KEEP(*(.data, .a)) } }\n",
         &["Remove the comma"],
+        &[Size(".data", 8)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(SORT(.a,) .data) } }\n",
         &["Remove the comma"],
+        &[Size(".data", 8)],
     ),
     (
         "//- /main.ld
 SECTIONS { .text : { *(.text) } .data : { *(EXCLUDE_FILE(a.o, b.o) .data) } }
 ",
         &["Remove the comma"],
+        &[],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { EXCLUDE_FILE(a.o, b.o) *(.data) } }\n",
         &["Remove the comma"],
+        &[],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *, (.data) } }\n",
         &["Remove the comma"],
+        &[],
     ),
     (
         "//- /main.ld\ny = 8;\nx = y/2;\n",
         &["Add spaces around `/`"],
+        &[Symbol("x", 4)],
     ),
     (
         "//- /main.ld\ny = 8;\nx = y/ 2;\n",
         &["Add spaces around `/`"],
+        &[Symbol("x", 4)],
     ),
     (
         "//- /main.ld\na = 64;\nb = 4;\nc = 2;\nx = a/b/c;\n",
         &["Add spaces around `/`"],
+        &[Symbol("x", 8)],
     ),
     (
         "//- /main.ld\ny = 8;\nx = y/-1;\n",
         &["Add spaces around `/`"],
+        &[],
     ),
     (
-        "//- /main.ld\na = 64;\nb = 0xf0;\nx = a/~b;\n",
+        "//- /main.ld\na = 64;\nb = -3;\nx = a/~b;\n",
         &["Add spaces around `/`"],
+        &[Symbol("x", 32)],
     ),
     (
         "//- /main.ld\ny = 8;\nx = y/MAX(1, 2);\n",
         &["Add spaces around `/`"],
+        &[Symbol("x", 4)],
+    ),
+    (
+        "//- /main.ld\nhalf = SIZEOF_HEADERS / 2;\nx = SIZEOF_HEADERS/2;\n",
+        &["Add spaces around `/`"],
+        &[Same("x", "half")],
+    ),
+    (
+        "//- /main.ld\ny = 0x10000;\nq = y / SIZEOF_HEADERS;\nx = y/SIZEOF_HEADERS;\n",
+        &["Add spaces around `/`"],
+        &[Same("x", "q")],
     ),
     (
         "//- /main.ld
@@ -1099,34 +1207,44 @@ MEMORY { RAM : ORIGIN = base/2, LENGTH = 0x1000 }
 SECTIONS { .text : { *(.text) } >RAM .data : { *(.data) *(.a) *(.b) } >RAM }
 ",
         &["Add spaces around `/`"],
+        &[],
     ),
     (
         "//- /main.ld\ny = 0x2000;\nSECTIONS { .text y/2 : { *(.text) } }\n",
         &["Add spaces around `/`"],
+        &[],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) _etext=.; } }\n",
         &["Add spaces around `=`"],
+        &[Symbol("_etext", 1)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) x =1; } }\n",
         &["Add spaces around `=`"],
+        &[Symbol("x", 1)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) x= 1; } }\n",
         &["Add spaces around `=`"],
+        &[Symbol("x", 1)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) . =ALIGN(16); } }\n",
         &["Add spaces around `=`"],
+        &[Size(".text", 16)],
     ),
     (
         "//- /main.ld\nx = 2;\nSECTIONS { .text : { *(.text) x+=1; } }\n",
         &["Add spaces around `+=`"],
+        &[Symbol("x", 3)],
     ),
     (
-        "//- /main.ld\nSECTIONS { OVERLAY : { .o1 { *(.a) x=1; } .o2 { *(.b) } } }\n",
+        "//- /main.ld\nSECTIONS { OVERLAY 0x100 : { .o1 { *(.a) x=1; } .o2 { *(.b) } } }\n",
         &["Add spaces around `=`"],
+        // In an output section, ld reads a number assigned as an offset
+        // in it.
+        &[Symbol("x", 0x101)],
     ),
 ];
 
@@ -1147,13 +1265,15 @@ fn errors(an: &Analysis) -> Vec<(PathBuf, &'static str, String)> {
 fn every_quick_fix_resolves_its_diagnostic() {
     let ld = Ld::new("quick-fixes", OBJECT);
     // Each fixture as written, and with CRLF line endings.
-    let fixtures = QUICK_FIX_FIXTURES.iter().flat_map(|&(text, titles)| {
-        [
-            (text.to_string(), titles),
-            (text.replace('\n', "\r\n"), titles),
-        ]
-    });
-    for (text, expected) in fixtures {
+    let fixtures = QUICK_FIX_FIXTURES
+        .iter()
+        .flat_map(|&(text, titles, reads)| {
+            [
+                (text.to_string(), titles, reads),
+                (text.replace('\n', "\r\n"), titles, reads),
+            ]
+        });
+    for (text, expected, reads) in fixtures {
         let (an, file) = multi_fixture(&text);
         let found = code_actions(
             &an,
@@ -1197,8 +1317,23 @@ fn every_quick_fix_resolves_its_diagnostic() {
                 );
             }
             if let Some(ld) = &ld {
-                if let Err(message) = ld.link(&files) {
-                    panic!("{what}: ld fails:\n{message}");
+                let linked = ld
+                    .link(&files)
+                    .unwrap_or_else(|message| panic!("{what}: ld fails:\n{message}"));
+                for read in reads {
+                    match *read {
+                        Symbol(name, value) => {
+                            assert_eq!(linked.symbol(name), Some(value), "{what}: `{name}`");
+                        }
+                        Size(name, size) => {
+                            assert_eq!(linked.section_size(name), Some(size), "{what}: `{name}`");
+                        }
+                        Same(name, other) => {
+                            let value = linked.symbol(other).filter(|&v| v != 0);
+                            assert!(value.is_some(), "{what}: `{other}`");
+                            assert_eq!(linked.symbol(name), value, "{what}: `{name}`");
+                        }
+                    }
                 }
             }
             // The fixed files format, and their formatting is stable.

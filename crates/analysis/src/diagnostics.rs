@@ -172,7 +172,7 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
         return None;
     }
     let text = node.text().to_string();
-    let name = text.strip_suffix(',')?;
+    let name = text.trim_end_matches(',');
     let (what, effect) = if node.kind() == SyntaxKind::SECTION_PATTERN {
         ("sections", "so that no such section is placed here")
     } else if node
@@ -190,7 +190,7 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
         severity: Severity::Warning,
         code: "glued-comma",
         message: format!(
-            "ld reads `{name},` as one pattern, which matches no `{name}` {what}, {effect}; \
+            "ld reads `{text}` as one pattern, which matches no `{name}` {what}, {effect}; \
              separate the patterns with spaces, as ld has no comma here"
         ),
     })

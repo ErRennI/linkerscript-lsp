@@ -935,6 +935,13 @@ fn glued_comma_warning() {
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, ".text,");
     assert!(d.message.contains("`.text,`"), "{}", d.message);
+    assert!(d.message.contains("no `.text` sections"), "{}", d.message);
+    // All the commas glued to the name are part of the pattern.
+    let text = "SECTIONS { .foo : { *(.text,, .data) } }";
+    let (d, covered) = only(text, "glued-comma");
+    assert_eq!(covered, ".text,,");
+    assert!(d.message.contains("`.text,,`"), "{}", d.message);
+    assert!(d.message.contains("no `.text` sections"), "{}", d.message);
 }
 
 #[test]
