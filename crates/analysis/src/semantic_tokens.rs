@@ -38,20 +38,25 @@ pub enum TokenType {
 /// File and section name patterns are left out: their parts are no names.
 pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType)> {
     let model = an.model(file);
-    // What the name at each range of `file` is, as the model knows it.
-    let names: HashMap<TextRange, DefKind> = model
-        .defs()
-        .iter()
-        .filter(|d| d.file == file)
-        .map(|d| (d.name_range, d.kind))
-        .chain(
-            model
-                .refs()
-                .iter()
-                .filter(|r| r.file == file)
-                .map(|r| (r.range, r.kind)),
-        )
-        .collect();
+    // What the name at each range of `file` is, as the model knows it;
+    // made as large as it gets at once, rather than grown step by step.
+    let mut names: HashMap<TextRange, DefKind> =
+        HashMap::with_capacity(model.defs().len() + model.refs().len());
+    names.extend(
+        model
+            .defs()
+            .iter()
+            .filter(|d| d.file == file)
+            .map(|d| (d.name_range, d.kind))
+            .chain(
+                model
+                    .refs()
+                    .iter()
+                    .filter(|r| r.file == file)
+                    .map(|r| (r.range, r.kind)),
+            ),
+    );
+    let text = an.file_text(file);
     let mut tokens = Vec::new();
     let mut preorder = an.parse(file).syntax_node().preorder_with_tokens();
     while let Some(event) = preorder.next() {
@@ -63,7 +68,8 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
                 FILE_PATTERN | SECTION_PATTERN | VERSION_PATTERN => preorder.skip_subtree(),
                 NAME | NAME_REF => {
                     if let Some(ty) = name_type(&node, &names) {
-                        push_lines(&mut tokens, node.text_range(), &node.text().to_string(), ty);
+                        let range = node.text_range();
+                        push_lines(&mut tokens, range, &text[range], ty);
                     }
                     preorder.skip_subtree();
                 }
