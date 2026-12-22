@@ -22,7 +22,14 @@
 //! ld outside expressions, and `x/y` is a symbol in expressions. Where a
 //! character that would continue such a name follows one, the formatter
 //! keeps the space between them, or its absence, as written; it only turns
-//! a space into a line break or back.
+//! a space into a line break or back. So it does after a comment written
+//! right after such a name, which ld reads as no comment (see
+//! [`Piece::name`]),
+//! and after the first word of the address of an output section, which ld
+//! reads as a name (see [`starts_section_address`]). What follows a
+//! pattern that ends in `/*`, and a `:` that follows a quoted name, stay
+//! right after them where so written: apart, the `/*` would open a
+//! comment, and the name and `:` start an output section.
 
 use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 
@@ -35,8 +42,8 @@ pub(crate) const INDENT: &str = "    ";
 /// The text of `file` formatted, or `None` if it has syntax errors or
 /// invalid characters (which GNU ld skips like whitespace, and which would
 /// be moved or lost), other than a byte order mark at its start, which
-/// stays there. Lines end as most of those of `file` do; see
-/// [`line_ending`].
+/// stays there. Lines end with `\r\n` or `\n`, as most line breaks
+/// between the tokens of `file` do, the first of them on a tie.
 pub fn format(an: &Analysis, file: FileId) -> Option<String> {
     let parse = an.parse(file);
     let text = an.file_text(file);
@@ -175,11 +182,28 @@ impl Code {
         self.node()
             .is_some_and(|node| node.ancestors().any(|n| is_expression(&n)))
     }
+}
 
-    /// Whether it directly follows `prev` in the input, with nothing between.
-    fn follows(&self, prev: &Code) -> bool {
-        prev.range().end() == self.range().start()
-    }
+/// Whether `code` starts the address of an output section, as `base` in
+/// `.text base-2 : {`. GNU ld reads this first word before it reads the
+/// rest as an expression (it is the lookahead of its parser), with the
+/// rules of names where it starts with a letter or one of `_ . $ \ / ~`:
+/// `base-2`, `~b-2` and `$1000-2` are symbols there, and `base:` a name.
+/// A number, or an operator such as the `+` of `+0x10`, is read alike
+/// either way (checked with GNU ld 2.42).
+fn starts_section_address(code: &Code) -> bool {
+    let Some(address) = code
+        .node()
+        .and_then(|node| node.ancestors().find(|n| n.kind() == SECTION_ADDR))
+    else {
+        return false;
+    };
+    let first = address
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| !t.kind().is_trivia());
+    address.parent().is_some_and(|p| p.kind() == OUTPUT_SECTION)
+        && first.is_some_and(|first| first.text_range().start() == code.range().start())
 }
 
 /// An expression node. The target of an assignment and the names after
@@ -257,12 +281,22 @@ enum Piece {
         name: Option<NameChars>,
         /// Whether it is the `{` or the `}` of a block.
         brace: Option<Brace>,
+        /// Whether it stays right after the piece before it, as written,
+        /// where they would be read otherwise with a space or a line break
+        /// between them.
+        joined: bool,
     },
     Comment {
         token: SyntaxToken,
         newlines_before: usize,
         /// Its indentation on a line of its own.
         depth: usize,
+        /// The name that GNU ld reads through its end, if it is written
+        /// right after a name: ld reads no comment there, but a `/` that
+        /// goes on with the name (see [`Piece::name`]).
+        name: Option<NameChars>,
+        /// Whether it stays right after the piece before it, as written.
+        joined: bool,
     },
 }
 
@@ -286,6 +320,35 @@ impl Piece {
                 newlines_before, ..
             } => *newlines_before,
         }
+    }
+
+    fn range(&self) -> TextRange {
+        match self {
+            Piece::Code { code, .. } => code.range(),
+            Piece::Comment { token, .. } => token.text_range(),
+        }
+    }
+
+    /// The name that GNU ld reads through the end of the piece, if any: a
+    /// character of this set written right after it would be part of the
+    /// name. A comment written right after such a name is one for this
+    /// crate's lexer where it lexes in another of ld's states than ld (as
+    /// in `x-1/*c*/ = 1;`, which is an assignment to `x-1/*c*/` in a
+    /// section body and a syntax error at the top level), but none for ld,
+    /// whose names go on through `/` in every state: the comment stays
+    /// glued to the name, and what follows it is kept glued or apart as
+    /// written, as after a name.
+    fn name(&self) -> Option<NameChars> {
+        match self {
+            Piece::Code { name, .. } | Piece::Comment { name, .. } => *name,
+        }
+    }
+
+    /// Whether ld would read the name of this piece on into `text`
+    /// written right after it.
+    fn name_goes_on_into(&self, text: &str) -> bool {
+        self.name()
+            .is_some_and(|name| text.starts_with(|c| name.contains(c)))
     }
 }
 
@@ -435,17 +498,57 @@ impl Collector {
         self.newlines += token.text().matches('\n').count();
     }
 
+    /// Whether `code` starts with a `:` written right after a quoted name,
+    /// as the pattern `:KEEP` of `"q":KEEP` in a section body. Written
+    /// apart, they would start an output section, which ends a body or a
+    /// list of patterns left unclosed; GNU ld reads them alike either way.
+    fn colon_after_quoted_name(&self, code: &Code) -> bool {
+        let after_string = matches!(
+            self.pieces.last(),
+            Some(Piece::Code { code, .. }) if code.last_kind() == STRING
+        );
+        code.first_kind() == COLON && after_string && self.follows_last_piece(code.range())
+    }
+
+    /// Whether `range` starts where the last piece ends.
+    fn follows_last_piece(&self, range: TextRange) -> bool {
+        self.pieces
+            .last()
+            .is_some_and(|last| last.range().end() == range.start())
+    }
+
+    /// Whether a piece at `range` is written right after one that ends in
+    /// `/*`, as the comment after the pattern `d/*` of `d/*#c`. With a
+    /// space or a line break after it, that `/*` would open a comment.
+    fn after_open_glob(&self, range: TextRange) -> bool {
+        let open_glob = matches!(
+            self.pieces.last(),
+            Some(Piece::Code { code, .. }) if code.text().ends_with("/*")
+        );
+        open_glob && self.follows_last_piece(range)
+    }
+
     fn comment(&mut self, token: SyntaxToken, depth: usize) {
+        let name = self
+            .pieces
+            .last()
+            .filter(|last| last.name_goes_on_into(token.text()))
+            .and_then(Piece::name)
+            .filter(|_| self.follows_last_piece(token.text_range()));
+        let joined = name.is_some() || self.after_open_glob(token.text_range());
         self.pieces.push(Piece::Comment {
             token,
             newlines_before: std::mem::take(&mut self.newlines),
             depth,
+            name,
+            joined,
         });
     }
 
     fn code(&mut self, code: Code, continuation: usize) {
         let in_expression = code.in_expression();
         let name = self.name_through(&code, in_expression);
+        let joined = self.colon_after_quoted_name(&code) || self.after_open_glob(code.range());
         self.pieces.push(Piece::Code {
             code,
             newlines_before: std::mem::take(&mut self.newlines),
@@ -454,6 +557,7 @@ impl Collector {
             in_expression,
             name,
             brace: None,
+            joined,
         });
     }
 
@@ -469,22 +573,23 @@ impl Collector {
     fn name_through(&self, code: &Code, in_expression: bool) -> Option<NameChars> {
         let text = code.text();
         let (first, last) = (text.chars().next()?, text.chars().last()?);
-        let last_code = self.pieces.iter().rev().find_map(|piece| match piece {
-            Piece::Code {
-                code,
-                in_expression,
-                name,
-                ..
-            } => Some((code, *in_expression, *name)),
-            Piece::Comment { .. } => None,
-        });
         // Written right after a name that goes on through it.
-        if let Some((prev, _, Some(name))) = last_code {
-            if code.follows(prev) && text.chars().all(|c| name.contains(c)) {
+        if let Some(name) = self.pieces.last().and_then(Piece::name) {
+            if self.follows_last_piece(code.range()) && text.chars().all(|c| name.contains(c)) {
                 return Some(name);
             }
         }
-        if in_expression {
+        let last_code = self.pieces.iter().rev().find_map(|piece| match piece {
+            Piece::Code { in_expression, .. } => Some(*in_expression),
+            Piece::Comment { .. } => None,
+        });
+        // The first word of an output section's address, if ld reads it as
+        // a name.
+        let address_name = || {
+            (first.is_ascii_alphabetic() || "_.$\\/~".contains(first))
+                && starts_section_address(code)
+        };
+        if in_expression && !address_name() {
             // A symbol starts with a letter, `_`, `.`, `\` or `$`.
             let starts_symbol = first.is_ascii_alphabetic() || "_.\\$".contains(first);
             return (starts_symbol && NameChars::Symbol.contains(last))
@@ -492,7 +597,7 @@ impl Collector {
         }
         // ld reads the token after an expression with the rules of
         // expressions, so a `,` or `:` there is read alone.
-        let after_expression = last_code.is_some_and(|(_, in_expression, _)| in_expression);
+        let after_expression = last_code == Some(true);
         if (after_expression && matches!(code.first_kind(), COMMA | COLON))
             || code.token().is_some_and(read_alone)
         {
@@ -519,10 +624,15 @@ fn print(pieces: &[Piece], newline: &str) -> String {
         let after_comment = matches!(prev, Some(Piece::Comment { .. }));
         let blank = piece.newlines_before() >= 2 && !after_open;
         match piece {
-            Piece::Comment { token, depth, .. } => {
+            Piece::Comment {
+                token,
+                depth,
+                joined,
+                ..
+            } => {
                 if prev.is_none() || piece.newlines_before() > 0 {
                     out.start_line(prev.is_some(), blank, *depth);
-                } else {
+                } else if !joined {
                     out.out.push(' ');
                 }
                 out.out.push_str(comment_text(token));
@@ -533,24 +643,18 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                 line,
                 continuation,
                 brace,
+                joined,
                 ..
             } => {
                 let close = code.first_kind() == R_CURLY;
                 // `Some(joined)` where GNU ld would read a name of the
                 // previous piece on into this one if they were joined:
                 // then they stay joined, or apart, as written.
-                let kept = match prev {
-                    Some(Piece::Code {
-                        code: prev,
-                        name: Some(name),
-                        ..
-                    }) => code
-                        .text()
-                        .starts_with(|c| name.contains(c))
-                        .then(|| code.follows(prev)),
-                    _ => None,
-                };
+                let kept = prev
+                    .filter(|prev| prev.name_goes_on_into(&code.text()))
+                    .map(|prev| prev.range().end() == code.range().start());
                 match (*line, kept) {
+                    _ if *joined => {}
                     (_, Some(true)) => {}
                     // Code written after a comment that has a line of its
                     // own stays after it.

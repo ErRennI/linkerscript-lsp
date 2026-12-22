@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use expect_test::{expect, Expect};
 use syntax::{lex, parse_fragment, FragmentKind, NodeOrToken, SyntaxKind, WalkEvent};
 
-use crate::test_utils::{corpus, fixture, multi_fixture};
+use crate::test_utils::{corpus, fixture, multi_fixture, Ld};
 use crate::{format, Analysis, FileId};
+
+/// The object that scripts are linked with, where GNU ld runs.
+const OBJECT: &str = ".text\n.globl _start\n_start: nop\n.data\n.long 1\n";
 
 /// The kind and text of each token of `text` that is not trivia.
 fn tokens(text: &str) -> Vec<(SyntaxKind, &str)> {
@@ -346,6 +349,226 @@ fn format_keeps_globs_apart_from_comments() {
                 }
                 x = 2 /* c */;
                 y = (b) /*d*/;
+            }
+        "#]],
+    );
+}
+
+/// Scripts with a comment written right after a name, formatted, and
+/// symbols whose values GNU ld 2.42 must give alike. ld reads the `/` of
+/// such a `/*` as part of the name: in a section body (its WILD state)
+/// the comment too, so that `x-1/*c*/` is a symbol there, and elsewhere a
+/// name ending in `/` and the invalid character `*`, a syntax error. With
+/// a space before the comment, ld reads a comment and links `x-1`; so the
+/// comment stays glued to the name, and so does a name after it.
+const COMMENTS_GLUED_TO_NAMES: &[(&str, &str, &[&str])] = &[
+    (
+        "SECTIONS { .t : { x-1/*c*/ = 1; *(.text) } }",
+        "SECTIONS {\n    .t : {\n        x-1/*c*/ = 1;\n        *(.text)\n    }\n}\n",
+        &["x-1/*c*/", "x-1"],
+    ),
+    (
+        "SECTIONS { .t : { x-1/*c*/y = 1; *(.text) } }",
+        "SECTIONS {\n    .t : {\n        x-1/*c*/y = 1;\n        *(.text)\n    }\n}\n",
+        &["x-1/*c*/y", "y"],
+    ),
+    ("x-1/*c*/ = 1;", "x-1/*c*/ = 1;\n", &["x-1"]),
+    (
+        "PROVIDE(x-1/*c*/ = 1);",
+        "PROVIDE(x-1/*c*/ = 1);\n",
+        &["x-1"],
+    ),
+    ("ENTRY(_start/**/)", "ENTRY(_start/**/)\n", &[]),
+    (
+        "OUTPUT_ARCH(i386:x86-64/*c*/)",
+        "OUTPUT_ARCH(i386:x86-64/*c*/)\n",
+        &[],
+    ),
+    (
+        "MEMORY { RAM-1/*c*/ : ORIGIN = 0x1000, LENGTH = 1M }",
+        "MEMORY {\n    RAM-1/*c*/ : ORIGIN = 0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "MEMORY { R1 (rwx/**/) : ORIGIN = 0x1000, LENGTH = 1M }",
+        "MEMORY {\n    R1 (rwx/**/) : ORIGIN = 0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "MEMORY { R1 : ORIGIN/**/=0x1000, LENGTH = 1M }",
+        "MEMORY {\n    R1 : ORIGIN/**/=0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .te-1/*c*/ : { *(.text) } }",
+        "SECTIONS {\n    .te-1/*c*/ : {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .te-1/*c*/x : { *(.text) } }",
+        "SECTIONS {\n    .te-1/*c*/x : {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { /DISCARD//*c*/ : { *(.data) } }",
+        "SECTIONS {\n    /DISCARD//*c*/ : {\n        *(.data)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .t : AT/**/(0x100) { *(.text) } }",
+        "SECTIONS {\n    .t : AT/**/ (0x100) {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .t : { KEEP/**/(*(.text)) } }",
+        "SECTIONS {\n    .t : {\n        KEEP/**/ (*(.text))\n    }\n}\n",
+        &[],
+    ),
+    (
+        "PHDRS { text PT_LOAD/**/; }",
+        "PHDRS {\n    text PT_LOAD/**/;\n}\n",
+        &[],
+    ),
+    (
+        "PHDRS { text PT_LOAD FLAGS/**/(5); }",
+        "PHDRS {\n    text PT_LOAD FLAGS/**/ (5);\n}\n",
+        &[],
+    ),
+    // After an expression's number or `)`, and after a section's `)`,
+    // ld reads a comment.
+    ("x = 1/*c*/;", "x = 1 /*c*/;\n", &["x"]),
+    (
+        "SECTIONS { .t : { *(.text)/*c*/ } } x = ADDR(.t)/*c*/;",
+        "SECTIONS {\n    .t : {\n        *(.text) /*c*/\n    }\n}\nx = ADDR(.t) /*c*/;\n",
+        &["x"],
+    ),
+];
+
+/// Formats each of `scripts` (the script, its formatted text, symbols),
+/// checking the formatted text, and links both with GNU ld where it runs:
+/// ld must reject both, or link both and give the symbols the same values.
+fn check_ld_reads_alike(test: &str, scripts: &[(&str, &str, &[&str])]) {
+    let ld = Ld::new(test, OBJECT);
+    for &(text, formatted, symbols) in scripts {
+        let (mut an, file, _) = fixture(text);
+        assert_eq!(format_checked(&mut an, file), formatted, "{text:?}");
+        let Some(ld) = &ld else { continue };
+        let script = |text: &str| [("s.ld".to_string(), text.to_string())];
+        match (ld.link(&script(text)), ld.link(&script(formatted))) {
+            (Ok(before), Ok(after)) => {
+                for &name in symbols {
+                    assert_eq!(
+                        before.symbol(name),
+                        after.symbol(name),
+                        "{text:?}: `{name}`"
+                    );
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (before, after) => panic!(
+                "{text:?}: ld links {} as written, {} formatted",
+                if before.is_ok() { "it" } else { "nothing" },
+                if after.is_ok() { "it" } else { "nothing" },
+            ),
+        }
+    }
+}
+
+#[test]
+fn format_keeps_comments_glued_to_names() {
+    check_ld_reads_alike("format-glued-comments", COMMENTS_GLUED_TO_NAMES);
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_section_addresses() {
+    // GNU ld reads the first word of the address of an output section
+    // before the rest, which it reads as an expression (as the lookahead
+    // of its parser), with the rules of names: `base-2`, `~b-2` and
+    // `$1000-2` are symbols there, and `base:` is a name, after which `:`
+    // is missing. The address and `:` of `.t`, as written and formatted:
+    let addresses = [
+        ("base-2 :", "base-2 :"),
+        ("base+2 :", "base+2 :"),
+        ("~b-2 :", "~b-2 :"),
+        ("$1000-2 :", "$1000-2 :"),
+        ("base:", "base:"),
+        ("base -2 :", "base - 2 :"),
+        // A number or an operator first is read alike either way.
+        ("0x1000-2 :", "0x1000 - 2 :"),
+        ("!base-2 :", "!base - 2 :"),
+        ("+0x10:", "+0x10 :"),
+    ];
+    const SYMBOLS: &str =
+        "\"base-2\" = 0x1000;\n\"base+2\" = 0x2000;\n\"~b-2\" = 0x2800;\nbase = 0x3000;\n";
+    let scripts: Vec<(String, String)> = addresses
+        .iter()
+        .map(|(address, formatted)| {
+            (
+                format!("{SYMBOLS}SECTIONS {{ .t {address} {{ s = .; }} }}"),
+                format!(
+                    "{SYMBOLS}SECTIONS {{\n    .t {formatted} {{\n        s = .;\n    }}\n}}\n"
+                ),
+            )
+        })
+        .collect();
+    let scripts: Vec<(&str, &str, &[&str])> = scripts
+        .iter()
+        .map(|(text, formatted)| (text.as_str(), formatted.as_str(), &["s"][..]))
+        .collect();
+    check_ld_reads_alike("format-section-addresses", &scripts);
+}
+
+#[test]
+fn format_keeps_what_follows_a_pattern_ending_in_slash_star() {
+    // A `/*` that ends a pattern opens no comment, as in `CONSTRUCTORS/*`,
+    // which GNU ld reads as a pattern before the `#` comment. With a space
+    // or a line break after it, `/*` would open a comment.
+    check(
+        "SECTIONS { .t : { *(.t) CONSTRUCTORS/*#c\nc*/ } }",
+        expect![[r#"
+            SECTIONS {
+                .t : {
+                    *(.t)
+                    CONSTRUCTORS/*#c
+                    c*/
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_quoted_names_glued_to_colons() {
+    // In a section body, GNU ld reads `"q":KEEP` as the file `q` and the
+    // pattern `:KEEP`, and `*(.a "q":x)` as the sections `.a`, `q` and
+    // `:x`, with or without a space or a line break before the `:`
+    // (checked with ld 2.42: the same map). A quoted name followed by a
+    // `:` that is not glued to it starts the next output section where a
+    // body or a list was left unclosed, so the `:` stays glued to the name.
+    check(
+        "SECTIONS {\n\
+         \x20 .t : { *(.text) \"q\":KEEP \"q\": \"r\":*(.k) *(.a \"q\":x) KEEP(\"q\":k) }\n\
+         \x20 OVERLAY : { .o { \"q\":KEEP } }\n\
+         \x20 \"s\": { *(.s) }\n\
+         }\n",
+        expect![[r#"
+            SECTIONS {
+                .t : {
+                    *(.text)
+                    "q":KEEP
+                    "q":
+                    "r":*(.k)
+                    *(.a "q":x)
+                    KEEP("q":k)
+                }
+                OVERLAY : {
+                    .o {
+                        "q":KEEP
+                    }
+                }
+                "s": {
+                    *(.s)
+                }
             }
         "#]],
     );
