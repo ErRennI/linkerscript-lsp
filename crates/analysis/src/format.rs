@@ -31,7 +31,7 @@
 //! right after them where so written: apart, the `/*` would open a
 //! comment, and the name and `:` start an output section.
 
-use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
+use syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 
 use crate::{Analysis, FileId};
 
@@ -56,8 +56,11 @@ pub fn format(an: &Analysis, file: FileId) -> Option<String> {
         _ => return None,
     };
     let mut collector = Collector {
+        text,
+        pieces: Vec::new(),
+        newlines: 0,
+        line: None,
         one_line: parse.assignments_read_as_files().to_vec(),
-        ..Collector::default()
     };
     let root = parse.syntax_node();
     collector.root(&root);
@@ -75,10 +78,22 @@ pub fn format(an: &Analysis, file: FileId) -> Option<String> {
 fn line_ending(root: &SyntaxNode) -> &'static str {
     let (mut crlf, mut lf) = (0usize, 0usize);
     let mut first = None;
-    let whitespace = root
-        .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == WHITESPACE);
+    // The tokens in text order, read from the green tree, which makes no
+    // node or token handle for each.
+    let green = root.green();
+    let mut stack = vec![green.children()];
+    let whitespace = std::iter::from_fn(|| loop {
+        match stack.last_mut()?.next() {
+            None => {
+                stack.pop();
+            }
+            Some(NodeOrToken::Node(node)) => stack.push(node.children()),
+            Some(NodeOrToken::Token(token)) if token.kind() == WHITESPACE.into() => {
+                return Some(token);
+            }
+            Some(NodeOrToken::Token(_)) => {}
+        }
+    });
     for token in whitespace {
         let text = token.text();
         let both = text.matches("\r\n").count();
@@ -126,53 +141,63 @@ fn is_block(kind: SyntaxKind) -> bool {
     )
 }
 
-/// What is written: a token, or a node written as it is.
-enum Code {
-    Token(SyntaxToken),
-    Node(SyntaxNode),
+/// What is written: a token, or a node written as it is, with what is
+/// asked of it, found once.
+struct Code<'a> {
+    element: SyntaxElement,
+    /// Its text, a slice of the text of the file.
+    text: &'a str,
+    range: TextRange,
+    /// The kinds of its first and last tokens (`EOF` for none).
+    first_kind: SyntaxKind,
+    last_kind: SyntaxKind,
 }
 
-impl Code {
-    fn text(&self) -> String {
-        match self {
-            Code::Token(t) => t.text().to_string(),
-            Code::Node(n) => n.text().to_string(),
+impl<'a> Code<'a> {
+    /// `element` of the tree of `file_text`.
+    fn new(element: SyntaxElement, file_text: &'a str) -> Code<'a> {
+        let range = element.text_range();
+        let (first_kind, last_kind) = match &element {
+            NodeOrToken::Token(t) => (t.kind(), t.kind()),
+            NodeOrToken::Node(n) => (
+                n.first_token().map_or(EOF, |t| t.kind()),
+                n.last_token().map_or(EOF, |t| t.kind()),
+            ),
+        };
+        Code {
+            element,
+            text: &file_text[range],
+            range,
+            first_kind,
+            last_kind,
         }
+    }
+
+    fn text(&self) -> &'a str {
+        self.text
     }
 
     fn first_kind(&self) -> SyntaxKind {
-        match self {
-            Code::Token(t) => t.kind(),
-            Code::Node(n) => n.first_token().map_or(EOF, |t| t.kind()),
-        }
+        self.first_kind
     }
 
     fn last_kind(&self) -> SyntaxKind {
-        match self {
-            Code::Token(t) => t.kind(),
-            Code::Node(n) => n.last_token().map_or(EOF, |t| t.kind()),
-        }
+        self.last_kind
     }
 
     fn token(&self) -> Option<&SyntaxToken> {
-        match self {
-            Code::Token(t) => Some(t),
-            Code::Node(_) => None,
-        }
+        self.element.as_token()
     }
 
     fn range(&self) -> TextRange {
-        match self {
-            Code::Token(t) => t.text_range(),
-            Code::Node(n) => n.text_range(),
-        }
+        self.range
     }
 
     /// The node it is in, or that it is.
     fn node(&self) -> Option<SyntaxNode> {
-        match self {
-            Code::Token(t) => t.parent(),
-            Code::Node(n) => Some(n.clone()),
+        match &self.element {
+            NodeOrToken::Token(t) => t.parent(),
+            NodeOrToken::Node(n) => Some(n.clone()),
         }
     }
 
@@ -191,7 +216,7 @@ impl Code {
 /// `base-2`, `~b-2` and `$1000-2` are symbols there, and `base:` a name.
 /// A number, or an operator such as the `+` of `+0x10`, is read alike
 /// either way (checked with GNU ld 2.42).
-fn starts_section_address(code: &Code) -> bool {
+fn starts_section_address(code: &Code<'_>) -> bool {
     let Some(address) = code
         .node()
         .and_then(|node| node.ancestors().find(|n| n.kind() == SECTION_ADDR))
@@ -263,9 +288,9 @@ fn read_alone(token: &SyntaxToken) -> bool {
     )
 }
 
-enum Piece {
+enum Piece<'a> {
     Code {
-        code: Code,
+        code: Code<'a>,
         /// Line breaks before it in the input.
         newlines_before: usize,
         /// `Some(depth)` if it starts a line indented `depth` times: the
@@ -310,7 +335,7 @@ enum Brace {
     Close,
 }
 
-impl Piece {
+impl Piece<'_> {
     fn newlines_before(&self) -> usize {
         match self {
             Piece::Code {
@@ -354,9 +379,10 @@ impl Piece {
 
 /// Reads the tree into pieces in text order, recording where lines must
 /// start and how deep they are indented.
-#[derive(Default)]
-struct Collector {
-    pieces: Vec<Piece>,
+struct Collector<'a> {
+    /// The text of the file, which the tree holds.
+    text: &'a str,
+    pieces: Vec<Piece<'a>>,
     /// Line breaks in the whitespace since the last piece.
     newlines: usize,
     /// The indentation of the line that the next code piece starts.
@@ -366,7 +392,7 @@ struct Collector {
     one_line: Vec<TextRange>,
 }
 
-impl Collector {
+impl<'a> Collector<'a> {
     /// The root: the items of a script, or of the block the file is
     /// included in, with no braces around them.
     fn root(&mut self, root: &SyntaxNode) {
@@ -376,7 +402,7 @@ impl Collector {
     /// `node`, which starts on a line indented `depth` times.
     fn node(&mut self, node: &SyntaxNode, depth: usize) {
         if is_verbatim(node.kind()) {
-            self.code(Code::Node(node.clone()), depth + 1);
+            self.code(node.clone().into(), depth + 1);
         } else if is_block(node.kind()) {
             self.block(node, depth);
         } else if node.kind() == VERSION_SCOPE {
@@ -398,7 +424,7 @@ impl Collector {
                 COMMENT => self.comment(token, depth + 1),
                 // A byte order mark, which `format` writes first.
                 ERROR => {}
-                _ => self.code(Code::Token(token), depth + 1),
+                _ => self.code(token.into(), depth + 1),
             },
         }
     }
@@ -421,7 +447,7 @@ impl Collector {
             if self.pieces.len() > first_inside {
                 self.line = Some(depth);
             }
-            self.code(Code::Token(close), depth + 1);
+            self.code(close.into(), depth + 1);
             self.mark_brace(Brace::Close);
         }
         for element in children {
@@ -502,7 +528,7 @@ impl Collector {
     /// as the pattern `:KEEP` of `"q":KEEP` in a section body. Written
     /// apart, they would start an output section, which ends a body or a
     /// list of patterns left unclosed; GNU ld reads them alike either way.
-    fn colon_after_quoted_name(&self, code: &Code) -> bool {
+    fn colon_after_quoted_name(&self, code: &Code<'_>) -> bool {
         let after_string = matches!(
             self.pieces.last(),
             Some(Piece::Code { code, .. }) if code.last_kind() == STRING
@@ -545,7 +571,8 @@ impl Collector {
         });
     }
 
-    fn code(&mut self, code: Code, continuation: usize) {
+    fn code(&mut self, element: SyntaxElement, continuation: usize) {
+        let code = Code::new(element, self.text);
         let in_expression = code.in_expression();
         let name = self.name_through(&code, in_expression);
         let joined = self.colon_after_quoted_name(&code) || self.after_open_glob(code.range());
@@ -570,7 +597,7 @@ impl Collector {
 
     /// The name that GNU ld reads through the end of `code`, which is to be
     /// pushed after the pieces so far.
-    fn name_through(&self, code: &Code, in_expression: bool) -> Option<NameChars> {
+    fn name_through(&self, code: &Code<'_>, in_expression: bool) -> Option<NameChars> {
         let text = code.text();
         let (first, last) = (text.chars().next()?, text.chars().last()?);
         // Written right after a name that goes on through it.
@@ -608,7 +635,7 @@ impl Collector {
 }
 
 /// Writes the pieces with the spaces and line breaks between them.
-fn print(pieces: &[Piece], newline: &str) -> String {
+fn print(pieces: &[Piece<'_>], newline: &str) -> String {
     let mut out = Printer {
         out: String::new(),
         newline,
@@ -616,7 +643,7 @@ fn print(pieces: &[Piece], newline: &str) -> String {
         line_depth: 0,
         deeper: Vec::new(),
     };
-    let mut last_code: Option<&Code> = None;
+    let mut last_code: Option<&Code<'_>> = None;
     for (i, piece) in pieces.iter().enumerate() {
         let prev = i.checked_sub(1).map(|i| &pieces[i]);
         let after_open =
@@ -651,7 +678,7 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                 // previous piece on into this one if they were joined:
                 // then they stay joined, or apart, as written.
                 let kept = prev
-                    .filter(|prev| prev.name_goes_on_into(&code.text()))
+                    .filter(|prev| prev.name_goes_on_into(code.text()))
                     .map(|prev| prev.range().end() == code.range().start());
                 match (*line, kept) {
                     _ if *joined => {}
@@ -682,7 +709,7 @@ fn print(pieces: &[Piece], newline: &str) -> String {
                         }
                     }
                 }
-                out.out.push_str(&code.text());
+                out.out.push_str(code.text());
                 out.line_has_code = true;
                 last_code = Some(code);
                 match brace {
@@ -760,7 +787,7 @@ impl Printer<'_> {
 /// read the text: no operator is made of a bracket or separator and another
 /// token, nor of a prefix operator and the first token of an operand
 /// (never `=`), and the parser glues none of these tokens to a name.
-fn space_between(prev: &Code, next: &Code) -> bool {
+fn space_between(prev: &Code<'_>, next: &Code<'_>) -> bool {
     let (after, before) = (prev.last_kind(), next.first_kind());
     if matches!(before, R_PAREN | COMMA | SEMICOLON) || after == L_PAREN {
         return false;
