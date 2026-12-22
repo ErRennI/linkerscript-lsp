@@ -146,6 +146,18 @@ pub fn crossed_defined_chain(links: usize) -> String {
     out
 }
 
+/// `x = a0 ? 0 @ : a1 ? 1 @ : ... : 0;`, the `?:` chain of
+/// [`ternary_chain`] with a character that starts no token in each link,
+/// which ld skips with a warning.
+pub fn invalid_char_chain(links: usize) -> String {
+    let mut out = String::from("x = ");
+    for i in 0..links {
+        out.push_str(&format!("a{i} ? {i} @ : "));
+    }
+    out.push_str("0;\n");
+    out
+}
+
 /// `x = 1+1+...+1;` with `terms` terms.
 pub fn plus_chain(terms: usize) -> String {
     let mut out = String::from("x = 1");

@@ -51,11 +51,12 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         });
     }
     let text = an.file_text(file);
+    let mut covering = Covering::new(&root);
     for &range in parse.invalid_chars() {
         out.push(invalid_chars(
             &text[range],
             range,
-            in_file_list(&root, range),
+            in_file_list(&mut covering, range),
         ));
     }
     for &range in parse.assignments_read_as_files() {
@@ -166,15 +167,17 @@ fn skipped_in_file_list(node: &SyntaxNode) -> Vec<Diagnostic> {
 
 /// Whether `range` is in the files of an `INPUT` or `GROUP` list (which GNU
 /// ld reads in its INPUTLIST state), `AS_NEEDED(...)` in them included.
-fn in_file_list(root: &SyntaxNode, range: TextRange) -> bool {
-    node_covering(root, range).is_some_and(|node| {
-        node.ancestors().any(|n| {
-            n.kind() == SyntaxKind::ARG_LIST
-                && n.parent()
-                    .and_then(|command| command.first_token())
-                    .is_some_and(|kw| matches!(kw.text(), "INPUT" | "GROUP"))
-        })
-    })
+fn in_file_list(covering: &mut Covering, range: TextRange) -> bool {
+    covering.node(range).is_some() && covering.in_file_list()
+}
+
+/// Whether `node` is the argument list of `INPUT` or `GROUP`.
+fn is_file_list(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::ARG_LIST
+        && node
+            .parent()
+            .and_then(|command| command.first_token())
+            .is_some_and(|kw| matches!(kw.text(), "INPUT" | "GROUP"))
 }
 
 /// The warning for a pattern `node` that ends in a comma. GNU ld (2.42)
@@ -1126,8 +1129,9 @@ fn strtoul(text: &str, base: u32) -> u64 {
 /// of names in a `DEFINED(c) ? c : ...` chain are as deep as the chain is
 /// long; for ranges in text order, the searches from one to the next walk
 /// each edge of the tree at most twice in all. What exempts a use of a
-/// name from a definition there (see [`is_exempt_symbol`]) is kept along
-/// these nodes, so that no use looks at all the nodes around it either.
+/// name from a definition there (see [`is_exempt_symbol`]), and whether
+/// they are in a file list (see [`in_file_list`]), is kept along these
+/// nodes, so that no use looks at all the nodes around it either.
 struct Covering<'a> {
     root: &'a SyntaxNode,
     /// The nodes from the root down to the one found last, each with the
@@ -1135,6 +1139,8 @@ struct Covering<'a> {
     path: Vec<(SyntaxNode, Vec<String>)>,
     /// How many nodes of `path` are [`is_exempting`].
     exempting: usize,
+    /// How many nodes of `path` are [`is_file_list`].
+    file_lists: usize,
     /// The names that nodes of `path` guard, with how many guard each.
     guarded: HashMap<String, usize>,
 }
@@ -1145,6 +1151,7 @@ impl<'a> Covering<'a> {
             root,
             path: Vec::new(),
             exempting: 0,
+            file_lists: 0,
             guarded: HashMap::new(),
         };
         covering.push(root.clone());
@@ -1181,6 +1188,12 @@ impl<'a> Covering<'a> {
         self.exempting > 0 || self.guarded.contains_key(name)
     }
 
+    /// Whether the node found last is in the files of an `INPUT` or
+    /// `GROUP` list: it or one around it [`is_file_list`].
+    fn in_file_list(&self) -> bool {
+        self.file_lists > 0
+    }
+
     fn innermost(&self) -> &SyntaxNode {
         &self.path.last().expect("the root is always there").0
     }
@@ -1194,12 +1207,14 @@ impl<'a> Covering<'a> {
             *self.guarded.entry(name.clone()).or_default() += 1;
         }
         self.exempting += usize::from(is_exempting(&node));
+        self.file_lists += usize::from(is_file_list(&node));
         self.path.push((node, guarded));
     }
 
     fn pop(&mut self) {
         let (node, guarded) = self.path.pop().expect("a node to pop");
         self.exempting -= usize::from(is_exempting(&node));
+        self.file_lists -= usize::from(is_file_list(&node));
         for name in guarded {
             let count = self.guarded.get_mut(&name).expect("pushed");
             *count -= 1;

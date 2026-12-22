@@ -12,7 +12,8 @@ use analysis::{
 };
 use perf_inputs::{
     cortex_m_rt_edit, crossed_defined_chain, deep_parens, defined_chain, generate_include_chain,
-    generate_large_script, plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
+    generate_large_script, invalid_char_chain, plus_chain, stm32f4_edit, ternary_chain, TypingEdit,
+    CORTEX_M_MEMORY,
 };
 
 /// An analysis of `generate_large_script(lines)` as `/bench/main.ld` and an
@@ -241,17 +242,21 @@ fn deep_expression_format_budget() {
 /// nest 10 000 levels deep, take less than 200 ms: the node of each use is
 /// found from that of the use before, not from the root, and what exempts
 /// it from a definition is kept along the nodes around it, not looked up
-/// in them, so that the uses walk the tree about once in all. Runs on a
-/// thread with the stack the server gives the analysis; checks nothing in
-/// a debug build.
+/// in them, so that the uses walk the tree about once in all. So do those
+/// of a `?:` chain with an invalid character in each link, whose nodes are
+/// found and told in or out of a file list the same way. Runs on a thread
+/// with the stack the server gives the analysis; checks nothing in a debug
+/// build.
 #[test]
 fn deep_expression_diagnostics_budget() {
     let links = 10_000;
     // The input, and how many warnings it has: one for each use in the
-    // crossed chain, none in the other.
+    // crossed chain, none in the other, and one for each use and each
+    // invalid character in the chain of those.
     for (text, warnings) in [
         (defined_chain(links), 0),
         (crossed_defined_chain(links), links),
+        (invalid_char_chain(links), 2 * links),
     ] {
         let median = std::thread::Builder::new()
             .stack_size(ANALYSIS_STACK_SIZE)
