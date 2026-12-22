@@ -772,7 +772,7 @@ fn replacement(an: &Analysis, r: &Ref, name: &str) -> FileEdit {
 /// used, and, for a region, where it is declared in MEMORY after another
 /// one: ld reads such a name in an expression, so that it reads `BBB` there
 /// as a number (see [`check_not_reserved`]).
-fn is_bare_name(kind: DefKind, name: &str) -> bool {
+pub(crate) fn is_bare_name(kind: DefKind, name: &str) -> bool {
     let starts_a_name = |c: char| c.is_ascii_alphabetic() || "_.\\$".contains(c);
     let goes_on = |others: &str| {
         name.chars()

@@ -210,6 +210,41 @@ fn completion_word_follows_the_lexer_mode() {
     assert_word("SECTIONS { .t : { } >\"my reg$0", "\"my reg");
 }
 
+/// Asserts what accepting `label` at `$0` in `text` inserts: the label
+/// itself for `None`.
+#[track_caller]
+fn assert_inserts(text: &str, label: &str, quoted: Option<&str>) {
+    assert_eq!(
+        item(text, label).insert_snippet.as_deref(),
+        quoted,
+        "{text:?}"
+    );
+}
+
+#[test]
+fn a_name_is_inserted_bare_where_ld_reads_it_bare() {
+    for rest in [
+        " SECTIONS{.d:{} >RAM-$0",
+        " SECTIONS{.d:{} AT>RAM-$0",
+        " x = ORIGIN(RAM-$0);",
+        " x = LENGTH($0",
+    ] {
+        assert_inserts(&format!("{MINUS_REGIONS}{rest}"), "RAM-2", None);
+    }
+    assert_inserts("PHDRS{a-b PT_LOAD;} SECTIONS{.d:{} :$0", "a-b", None);
+    // Names ld reads as numbers keep their quotes.
+    for name in ["BBB", "FD-CAN", "$AB"] {
+        let text = format!("MEMORY{{RAM:o=0,l=1 \"{name}\":o=1,l=1}} SECTIONS{{.d:{{}} >$0");
+        let quoted = item(&text, name).insert_snippet;
+        assert!(
+            quoted.is_some_and(|q| q.starts_with('"')),
+            "{name} is not quoted"
+        );
+    }
+    // `-` is an operator in an expression.
+    assert_inserts("\"a-b\" = 1; x = $0", "a-b", Some("\"a-b\""));
+}
+
 #[test]
 fn completion_word_is_the_whole_name_at_the_cursor() {
     assert_word("SECTIONS { .data : { } >CC$0X }", "CCX");
@@ -255,10 +290,9 @@ fn section_name_needing_quotes() {
         ".note.gnu.build-id",
     );
     assert_eq!(item.kind, CompletionKind::Section);
-    assert_eq!(
-        item.insert_snippet.as_deref(),
-        Some("\".note.gnu.build-id\"")
-    );
+    // ld reads the argument of a section function as a name in commands.
+    assert_eq!(item.insert_snippet, None);
+    assert_inserts("SECTIONS{\"a b\":{} x = SIZEOF($0", "a b", Some("\"a b\""));
 }
 
 #[test]

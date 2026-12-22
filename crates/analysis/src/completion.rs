@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use syntax::ast::{Assignment, AstNode, CallExpr};
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
+use crate::code_actions::is_bare_name;
 use crate::docs::{self, DocKind};
 use crate::model::name_arg_kind;
 use crate::workspace::BLOCK_STATEMENTS;
@@ -222,7 +223,7 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
             .defs()
             .iter()
             .filter(|d| d.kind == kind && !(kind == DefKind::Section && d.name == "/DISCARD/"))
-            .map(|d| name_item(item_kind, &d.name))
+            .map(|d| name_item(kind, item_kind, &d.name))
             .collect()
     };
     let items = match context {
@@ -565,17 +566,15 @@ fn snippet(name: &str, body: &str) -> CompletionItem {
     }
 }
 
-/// An item for a defined name, quoted when inserted if it is not a single
-/// identifier, as in `"CC RAM"` or `".note.gnu.build-id"` (which reads as
-/// a subtraction in an expression).
-fn name_item(kind: CompletionKind, name: &str) -> CompletionItem {
-    let tokens = syntax::lex(name);
-    let plain = tokens.len() == 1 && tokens[0].kind == IDENT;
+/// An item for the name of a `def`, quoted when inserted if ld would not
+/// read it bare where it is offered: `RAM-2` is a region name after `>`,
+/// but `a-b` is a subtraction in an expression, and `BBB` a number.
+fn name_item(def: DefKind, kind: CompletionKind, name: &str) -> CompletionItem {
     CompletionItem {
         label: name.to_string(),
         kind,
         detail: None,
-        insert_snippet: (!plain).then(|| format!("\"{}\"", escape_snippet(name))),
+        insert_snippet: (!is_bare_name(def, name)).then(|| format!("\"{}\"", escape_snippet(name))),
     }
 }
 
