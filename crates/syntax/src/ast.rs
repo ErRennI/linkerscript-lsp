@@ -48,6 +48,10 @@ fn unquote(text: &str) -> &str {
 fn name_text(node: &SyntaxNode) -> String {
     match node.first_token() {
         Some(t) if t.kind() == SyntaxKind::STRING => unquote(t.text()).to_string(),
+        // A token that spans the node is all its text: taken as it is,
+        // without the walk over the tokens of the node that `SyntaxText`
+        // makes.
+        Some(t) if t.text_range() == node.text_range() => t.text().to_string(),
         _ => node.text().to_string(),
     }
 }
