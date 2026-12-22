@@ -200,3 +200,152 @@ MEMORY { RAM : o = 0, l = 1 }
     assert_eq!(titles(&found), ["Change to `RAM`"]);
     assert_eq!(found[0].edits[0].file, file);
 }
+
+/// The titles of the fixes of `text` once its `@` is `func(.dat)`.
+fn section_titles(text: &str, func: &str) -> Vec<String> {
+    let text = text.replace('@', &format!("{func}(.dat)"));
+    actions(&text).into_iter().map(|a| a.title).collect()
+}
+
+const SECTION_FUNCS: [&str; 4] = ["ADDR", "LOADADDR", "SIZEOF", "ALIGNOF"];
+
+#[test]
+fn a_section_address_is_not_offered_a_section_ld_has_not_placed() {
+    // ld needs the address or load address there when it reads the header.
+    for header in [
+        ".data @ + 8 : {}",
+        ".data ALIGN(@, 8) : {}",
+        ".data (@) : {}",
+        ".data @ (NOLOAD) : {}",
+        ".data : SUBALIGN(@) {}",
+        "OVERLAY @ : { .data {} }",
+        "OVERLAY : SUBALIGN(@) { .data {} }",
+    ] {
+        for func in ["ADDR", "LOADADDR"] {
+            // The section itself.
+            let own = format!("SECTIONS {{ {header} }}");
+            assert_eq!(section_titles(&own, func), Vec::<String>::new(), "{own}");
+            // A later one.
+            let later = format!(
+                "SECTIONS {{ {} .data : {{}} }}",
+                header.replace(".data", ".text")
+            );
+            assert_eq!(
+                section_titles(&later, func),
+                Vec::<String>::new(),
+                "{later}"
+            );
+            // An earlier one.
+            let earlier = format!(
+                "SECTIONS {{ .data : {{}} {} }}",
+                header.replace(".data", ".text")
+            );
+            assert_eq!(
+                section_titles(&earlier, func),
+                ["Change to `.data`"],
+                "{earlier}"
+            );
+        }
+        for func in ["SIZEOF", "ALIGNOF"] {
+            let own = format!("SECTIONS {{ {header} }}");
+            assert_eq!(section_titles(&own, func), ["Change to `.data`"], "{own}");
+        }
+    }
+}
+
+#[test]
+fn a_load_address_is_offered_the_sections_ld_has_placed() {
+    for (own, later) in [
+        (
+            "SECTIONS { .data : AT(@) {} }",
+            "SECTIONS { .text : AT(@) {} .data : {} }",
+        ),
+        (
+            "SECTIONS { OVERLAY : AT(@) { .data {} } }",
+            "SECTIONS { OVERLAY : AT(@) { .text {} } .data : {} }",
+        ),
+    ] {
+        assert_eq!(section_titles(own, "ADDR"), ["Change to `.data`"]);
+        assert_eq!(section_titles(own, "LOADADDR"), Vec::<String>::new());
+        for func in ["ADDR", "LOADADDR"] {
+            assert_eq!(section_titles(later, func), Vec::<String>::new());
+        }
+        for func in ["SIZEOF", "ALIGNOF"] {
+            assert_eq!(section_titles(later, func), ["Change to `.data`"]);
+        }
+    }
+}
+
+#[test]
+fn no_section_is_offered_where_ld_takes_no_section_function() {
+    for text in [
+        "SECTIONS { .data : {} .text : ALIGN(@) {} }",
+        "SECTIONS { .data : {} .text : {} =@ }",
+        "SECTIONS { .data : {} OVERLAY : { .text {} =@ } }",
+    ] {
+        for func in SECTION_FUNCS {
+            assert_eq!(section_titles(text, func), Vec::<String>::new(), "{text}");
+        }
+    }
+}
+
+#[test]
+fn every_section_is_offered_in_bodies_and_assignments() {
+    for text in [
+        "SECTIONS { .text : { x = @; } .data : {} }",
+        "SECTIONS { x = @; .data : {} }",
+        "SECTIONS { .text : { LONG(@) FILL(@) } .data : {} }",
+    ] {
+        let fills = text.matches('@').count();
+        for func in SECTION_FUNCS {
+            assert_eq!(
+                section_titles(text, func),
+                vec!["Change to `.data`"; fills],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_earlier_section_of_an_included_file_is_offered() {
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+SECTIONS { INCLUDE first.ld .text ADDR(.dat) : {} INCLUDE last.ld }
+//- /first.ld
+.data : {}
+//- /last.ld
+.datb : {}
+",
+    );
+    let found = code_actions(
+        &an,
+        file,
+        TextRange::up_to(TextSize::of(an.file_text(file))),
+    );
+    assert_eq!(titles(&found), ["Change to `.data`"]);
+}
+
+#[test]
+fn names_ld_reads_whole_stay_unquoted() {
+    assert_fix(
+        "SECTIONS { .note.gnu.build-id : {} x = SIZEOF(.note.gnu.build_id); }",
+        "Change to `.note.gnu.build-id`",
+        "SECTIONS { .note.gnu.build-id : {} x = SIZEOF(.note.gnu.build-id); }",
+    );
+    assert_fix(
+        "SECTIONS { .a+b : {} x = ADDR(.a_b); }",
+        "Change to `.a+b`",
+        "SECTIONS { .a+b : {} x = ADDR(.a+b); }",
+    );
+    assert_fix(
+        "MEMORY { RAM-2 : o = 0, l = 1 } x = ORIGIN(RAM_2);",
+        "Change to `RAM-2`",
+        "MEMORY { RAM-2 : o = 0, l = 1 } x = ORIGIN(RAM-2);",
+    );
+    assert_fix(
+        "MEMORY { RAM-2 : o = 0, l = 1 } SECTIONS { .t : {} >RAM_2 }",
+        "Change to `RAM-2`",
+        "MEMORY { RAM-2 : o = 0, l = 1 } SECTIONS { .t : {} >RAM-2 }",
+    );
+}

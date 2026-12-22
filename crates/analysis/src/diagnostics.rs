@@ -321,14 +321,15 @@ fn undefined_names(
 }
 
 /// The message of a use in `ADDR`, `SIZEOF` and the like of the section
-/// `name`, which the script does not define. GNU ld stops at it unless it
-/// is an output section after all, as that of an input section the script
-/// does not place is, which the script cannot tell.
+/// `name`, which the script does not define. GNU ld stops where it evaluates
+/// it (not in an unused `PROVIDE`, say) unless it is an output section after
+/// all, as that of an input section the script does not place is, which the
+/// script cannot tell.
 fn undefined_section(name: &str, maybe: &str) -> String {
     if maybe.is_empty() {
         format!(
-            "section `{name}` is not an output section of the script; ld stops with an \
-             error unless an input file has a section of that name"
+            "`{name}` is not an output section; ld stops with an error if it evaluates \
+             this, unless an input section of that name ends up as an orphan output section"
         )
     } else {
         format!("section `{name}` is not defined{maybe}")
@@ -349,11 +350,16 @@ fn names_an_output_section(root: &SyntaxNode, r: &Ref) -> bool {
 
 /// Whether the output sections are those the script of `file` names: it has
 /// a `SECTIONS` command, and no `INSERT`. Without the one, or with the
-/// other, those of ld's default script are there too.
+/// other, those of ld's default script are there too. Nor can they be told
+/// after a syntax error, which may have swallowed one.
 fn lays_out_all_sections(an: &Analysis, file: FileId) -> bool {
     let mut sections = false;
     for f in an.include_closure(file) {
-        for node in an.parse(f).syntax_node().descendants() {
+        let parse = an.parse(f);
+        if !parse.errors().is_empty() {
+            return false;
+        }
+        for node in parse.syntax_node().descendants() {
             match node.kind() {
                 SyntaxKind::SECTIONS_CMD => sections = true,
                 SyntaxKind::INSERT_CMD => return false,
@@ -646,7 +652,7 @@ fn implies_defined(condition: &Expr, name: &str, truth: bool) -> bool {
 /// The scripts that `file` is part of: the files in its include closure
 /// that no file includes, or `file` itself when an include cycle leaves
 /// none.
-fn roots(an: &Analysis, file: FileId) -> Vec<FileId> {
+pub(crate) fn roots(an: &Analysis, file: FileId) -> Vec<FileId> {
     let roots: Vec<FileId> = an
         .include_closure(file)
         .into_iter()
@@ -777,7 +783,7 @@ fn duplicate_region(an: &Analysis, def: &Def) -> Diagnostic {
 /// is first read, and an include cycle is not followed around. Files that
 /// `root` does not reach (only in an include cycle with no root, see
 /// [`roots`]) follow, read the same way.
-fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> ReadOrder<'m> {
+pub(crate) fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> ReadOrder<'m> {
     let mut by_file: HashMap<FileId, Vec<&Def>> = HashMap::new();
     // The model holds the files in id order.
     let mut files = vec![root];
@@ -802,9 +808,9 @@ fn read_order<'m>(an: &Analysis, root: FileId, model: &'m Model) -> ReadOrder<'m
 }
 
 /// What [`read_order`] finds.
-struct ReadOrder<'m> {
+pub(crate) struct ReadOrder<'m> {
     /// The definitions, in the order GNU ld reads them.
-    defs: Vec<&'m Def>,
+    pub(crate) defs: Vec<&'m Def>,
     /// The `INCLUDE`s that read a file again, in the order GNU ld reads
     /// them.
     repeats: Vec<Repeat>,
@@ -1080,7 +1086,7 @@ fn strtoul(text: &str, base: u32) -> u64 {
 }
 
 /// The innermost node covering `range`.
-fn node_covering(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
+pub(crate) fn node_covering(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
     if !root.text_range().contains_range(range) {
         return None;
     }

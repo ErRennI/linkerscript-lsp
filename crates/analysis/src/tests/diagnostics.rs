@@ -1564,3 +1564,31 @@ fn undefined_section_says_where_it_may_be() {
     let (d, _) = only(text, "undefined-section");
     assert!(d.message.contains("`gone.ld`"), "{}", d.message);
 }
+
+#[test]
+fn undefined_section_message_says_when_ld_stops() {
+    let (d, _) = only("SECTIONS { x = ADDR(.nosuch); }", "undefined-section");
+    assert_eq!(
+        d.message,
+        "`.nosuch` is not an output section; ld stops with an error if it evaluates this, \
+         unless an input section of that name ends up as an orphan output section"
+    );
+}
+
+#[test]
+fn undefined_section_not_after_a_syntax_error() {
+    // The error may have swallowed the definition.
+    let text = "SECTIONS { x =\n .data : {} y = ADDR(.data); z = ADDR(.nosuch); }";
+    let d = diags(text);
+    assert!(codes(&d).contains(&"syntax"), "{d:#?}");
+    assert!(!codes(&d).contains(&"undefined-section"), "{d:#?}");
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+SECTIONS { x = ADDR(.nosuch); }
+INCLUDE broken.ld
+//- /broken.ld
+y = ;
+",
+    );
+    assert_eq!(diagnostics(&an, file), []);
+}

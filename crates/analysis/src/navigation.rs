@@ -223,6 +223,12 @@ pub(crate) fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String
     if !single_ident || name == "." {
         return Err(format!("`{name}` is not a valid name"));
     }
+    check_not_reserved(kind, name)
+}
+
+/// Why the one name `name` cannot be written unquoted for a `kind`, if ld
+/// or the grammar reads it as something else.
+pub(crate) fn check_not_reserved(kind: DefKind, name: &str) -> Result<(), String> {
     // A keyword would change the meaning of the script (the letters of
     // memory attributes are keywords only inside attribute lists).
     if docs::lookup(name).is_some_and(|d| d.kind != DocKind::MemoryAttr) {

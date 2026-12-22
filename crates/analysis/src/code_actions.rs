@@ -1,10 +1,13 @@
 //! Quick fixes for the diagnostics of a file. Each fix removes the
 //! diagnostic it is offered for.
 
+use std::collections::HashSet;
+
+use syntax::ast::{AstNode, CallExpr};
 use syntax::{lex, SyntaxKind, TextRange};
 
-use crate::diagnostics::{diagnostics, Diagnostic};
-use crate::navigation::{inner_range, validate_bare_name};
+use crate::diagnostics::{diagnostics, node_covering, read_order, roots, Diagnostic};
+use crate::navigation::{check_not_reserved, inner_range, validate_bare_name};
 use crate::{Analysis, DefKind, FileId, Ref};
 
 /// A replacement of the text at `range` in `file` with `new_text`.
@@ -61,12 +64,18 @@ fn change_to(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
     };
     let written: Vec<char> = r.name.chars().collect();
     let limit = (written.len() / 3).max(1);
+    let usable = if r.kind == DefKind::Section {
+        usable_sections(an, r)
+    } else {
+        None
+    };
     let mut close: Vec<(usize, &str)> = model
         .defs()
         .iter()
         .filter(|def| def.kind == r.kind && def.name != r.name)
         // `. = ...` defines no name, and `/DISCARD/` is no section.
         .filter(|def| def.name != "." && def.name != "/DISCARD/")
+        .filter(|def| usable.as_ref().is_none_or(|u| u.contains(&def.name)))
         // A symbol or alias cannot be used in its own definition. A
         // section's definition holds other things, so it is left in.
         .filter(|def| {
@@ -98,6 +107,73 @@ fn change_to(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
         .collect()
 }
 
+/// The output sections that GNU ld (2.42) takes where `r`, the argument of
+/// a section function, is; `None` if it takes all of them. In the header of
+/// an output section or overlay it needs some of them to be placed already,
+/// which is so only of those it has read before.
+fn usable_sections(an: &Analysis, r: &Ref) -> Option<HashSet<String>> {
+    let node = node_covering(&an.parse(r.file).syntax_node(), r.range)?;
+    let func = node
+        .ancestors()
+        .find_map(CallExpr::cast)?
+        .func_name()
+        .to_string();
+    let address = matches!(func.as_str(), "ADDR" | "LOADADDR");
+    let part = node.ancestors().find(|n| {
+        matches!(
+            n.kind(),
+            SyntaxKind::SECTION_BODY
+                | SyntaxKind::SECTION_ADDR
+                | SyntaxKind::SUBALIGN_SPEC
+                | SyntaxKind::AT_LMA
+                | SyntaxKind::ALIGN_SPEC
+                | SyntaxKind::FILL_EXPR
+        )
+    })?;
+    // Whether the sections of the statement itself are among them.
+    let own = match part.kind() {
+        SyntaxKind::SECTION_ADDR | SyntaxKind::SUBALIGN_SPEC if address => false,
+        // The load address of a section may use its own address.
+        SyntaxKind::AT_LMA if address => func == "ADDR",
+        // No section function is constant enough there.
+        SyntaxKind::ALIGN_SPEC | SyntaxKind::FILL_EXPR => return Some(HashSet::new()),
+        _ => return None,
+    };
+    let statement = part.ancestors().find(|n| {
+        matches!(
+            n.kind(),
+            SyntaxKind::OUTPUT_SECTION | SyntaxKind::OVERLAY_CMD
+        )
+    })?;
+    let span = statement.text_range();
+    let mut usable: Option<HashSet<String>> = None;
+    for root in roots(an, r.file) {
+        let model = an.model(root);
+        let mut names: HashSet<String> = read_order(an, root, &model)
+            .defs
+            .into_iter()
+            .take_while(|d| d.file != r.file || d.name_range.start() < span.start())
+            .filter(|d| d.kind == DefKind::Section)
+            .map(|d| d.name.clone())
+            .collect();
+        if own {
+            names.extend(
+                model
+                    .defs()
+                    .iter()
+                    .filter(|d| d.kind == DefKind::Section && d.file == r.file)
+                    .filter(|d| span.contains_range(d.name_range))
+                    .map(|d| d.name.clone()),
+            );
+        }
+        match &mut usable {
+            Some(usable) => usable.retain(|n| names.contains(n)),
+            None => usable = Some(names),
+        }
+    }
+    usable
+}
+
 /// The edit that makes the use `r` name `name`. A quoted use keeps its
 /// quotes, and a name that would not be read as one gets them.
 fn replacement(an: &Analysis, r: &Ref, name: &str) -> FileEdit {
@@ -119,17 +195,25 @@ fn replacement(an: &Analysis, r: &Ref, name: &str) -> FileEdit {
 /// Whether `name`, unquoted, is read as this one name where a `kind` is
 /// used.
 fn is_bare_name(kind: DefKind, name: &str) -> bool {
-    if validate_bare_name(kind, name).is_err() {
+    let starts_a_name = |c: char| c.is_ascii_alphabetic() || "_.\\$".contains(c);
+    let goes_on = |others: &str| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
+    };
+    if !name.starts_with(starts_a_name) {
         return false;
     }
-    // In an expression, ld ends a symbol name at more characters, such as
-    // `-`, than elsewhere.
-    kind != DefKind::Symbol
-        || (name.starts_with(|c: char| c.is_ascii_alphabetic() || "_.\\$".contains(c))
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_/.\\$~".contains(c))
-            && matches!(lex(name).as_slice(), [t] if t.kind == SyntaxKind::IDENT))
+    if kind == DefKind::Symbol {
+        // A symbol is used in expressions, where ld ends a name at `-`,
+        // `+` and more.
+        goes_on("_/.\\$~")
+            && validate_bare_name(kind, name).is_ok()
+            && matches!(lex(name).as_slice(), [t] if t.kind == SyntaxKind::IDENT)
+    } else {
+        // Regions, segments and the arguments of section functions are
+        // read as other names are, which go on through `-` and `+`.
+        goes_on("_/.\\$~-+") && check_not_reserved(kind, name).is_ok()
+    }
 }
 
 /// How many characters must be inserted, removed or replaced to make `b`
