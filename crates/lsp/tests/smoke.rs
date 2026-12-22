@@ -825,6 +825,35 @@ fn completion_replaces_the_dot_typed_so_far() {
 }
 
 #[test]
+fn completion_replaces_the_name_as_ld_reads_it() {
+    // `ğ` is one UTF-16 unit and `🙂` two, both before the cursor on its
+    // line; the lines end in CRLF.
+    let text = "MEMORY { RAM-2 : ORIGIN = 0, LENGTH = 1 }\r\n\
+                SECTIONS {\r\n\
+                /* ğ🙂 */ .t : { } >RAM-\r\n\
+                .u : { build/ }\r\n\
+                }\r\n";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, text);
+    for (line, typed, end, label) in [(2, 20, 24, "RAM-2"), (3, 7, 13, "KEEP")] {
+        let completion = client.request("textDocument/completion", at(URI, line, end));
+        let items = completion.get("items").unwrap_or(&completion);
+        let items = items.as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["label"] == label),
+            "no {label:?} in {completion}"
+        );
+        for item in items {
+            assert_eq!(
+                item["textEdit"]["range"],
+                json!({ "start": position(line, typed), "end": position(line, end) }),
+                "{item}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hover_roundtrip() {
     let text = "SECTIONS\n{\n    .vectors : { KEEP(*(.vectors)) }\n}\n";
     let (mut client, _) = Client::start(json!({}));
