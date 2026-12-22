@@ -10,8 +10,9 @@
 
 use std::cell::{Cell, RefCell};
 
-use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
+use rowan::{GreenNode, TextRange, TextSize};
 
+use crate::green::GreenBuilder;
 use crate::lexer::{next_token, Before, LexMode, Token, OPERATORS};
 use crate::SyntaxKind::{self, *};
 use crate::{grammar, SyntaxError};
@@ -795,7 +796,7 @@ pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Bu
         tokens,
         pos: 0,
         offset: TextSize::from(0),
-        builder: GreenNodeBuilder::new(),
+        builder: GreenBuilder::new(),
         errors: Vec::new(),
         invalid_chars: Vec::new(),
     };
@@ -879,12 +880,12 @@ struct Sink<'a> {
     tokens: &'a [Token],
     pos: usize,
     offset: TextSize,
-    builder: GreenNodeBuilder<'static>,
+    builder: GreenBuilder<'a>,
     errors: Vec<SyntaxError>,
     invalid_chars: Vec<TextRange>,
 }
 
-impl Sink<'_> {
+impl<'a> Sink<'a> {
     fn eat_trivia(&mut self) {
         while self
             .tokens
@@ -898,7 +899,8 @@ impl Sink<'_> {
     fn token(&mut self) {
         let Token { kind, len } = self.tokens[self.pos];
         let range = TextRange::at(self.offset, len);
-        let text = &self.text[range];
+        let text: &'a str = self.text;
+        let text = &text[range];
         let unterminated = match kind {
             // A `#` comment ends at the end of the line.
             COMMENT => text.starts_with("/*") && !(text.len() >= 4 && text.ends_with("*/")),

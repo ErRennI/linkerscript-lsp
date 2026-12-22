@@ -2,6 +2,7 @@
 
 pub mod ast;
 mod grammar;
+mod green;
 mod kind;
 mod lexer;
 mod parser;

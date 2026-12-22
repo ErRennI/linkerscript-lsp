@@ -286,3 +286,39 @@ fn deep_expression_diagnostics_budget() {
         assert!(median < Duration::from_millis(200), "median {median:?}");
     }
 }
+
+/// Parsing parentheses nested 4 900 deep, about as deep as the parser
+/// takes them, takes less than 20 ms: the green tree's cache of nodes
+/// keeps the hash of each, so that it hashes no node again as it grows.
+/// Runs on a thread with the stack the server gives the analysis; checks
+/// nothing in a debug build.
+#[test]
+fn deep_parens_parse_budget() {
+    let text = deep_parens(4_900);
+    let median = std::thread::Builder::new()
+        .stack_size(ANALYSIS_STACK_SIZE)
+        .spawn(move || {
+            // Dropped after the timing, on the large stack: dropping a tree
+            // recurses as deep as it nests.
+            let mut done = Vec::new();
+            let median = median_time(
+                5,
+                || (),
+                |()| {
+                    let parse = syntax::parse(&text);
+                    assert!(parse.errors().is_empty());
+                    done.push(parse);
+                },
+            );
+            drop(done);
+            median
+        })
+        .expect("spawn")
+        .join()
+        .expect("the thread ran");
+    let Some(median) = median else {
+        eprintln!("deep_parens_parse_budget: skipped in a debug build");
+        return;
+    };
+    assert!(median < Duration::from_millis(20), "median {median:?}");
+}
