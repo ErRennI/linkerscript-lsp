@@ -11,8 +11,8 @@ use analysis::{
     completions, diagnostics, format, Analysis, FileId, Severity, TextSize, ANALYSIS_STACK_SIZE,
 };
 use perf_inputs::{
-    cortex_m_rt_edit, deep_parens, defined_chain, generate_include_chain, generate_large_script,
-    plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
+    cortex_m_rt_edit, crossed_defined_chain, deep_parens, defined_chain, generate_include_chain,
+    generate_large_script, plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
 };
 
 /// An analysis of `generate_large_script(lines)` as `/bench/main.ld` and an
@@ -235,4 +235,54 @@ fn deep_expression_format_budget() {
         return;
     };
     assert!(median < Duration::from_millis(400), "median {median:?}");
+}
+
+/// The diagnostics of `DEFINED(c) ? c : ...` chains of 10 000 links, which
+/// nest 10 000 levels deep, take less than 200 ms: the node of each use is
+/// found from that of the use before, not from the root, and what exempts
+/// it from a definition is kept along the nodes around it, not looked up
+/// in them, so that the uses walk the tree about once in all. Runs on a
+/// thread with the stack the server gives the analysis; checks nothing in
+/// a debug build.
+#[test]
+fn deep_expression_diagnostics_budget() {
+    let links = 10_000;
+    // The input, and how many warnings it has: one for each use in the
+    // crossed chain, none in the other.
+    for (text, warnings) in [
+        (defined_chain(links), 0),
+        (crossed_defined_chain(links), links),
+    ] {
+        let median = std::thread::Builder::new()
+            .stack_size(ANALYSIS_STACK_SIZE)
+            .spawn(move || {
+                // Dropped after the timing, on the large stack: dropping a
+                // tree recurses as deep as it nests.
+                let mut done = Vec::new();
+                let median = median_time(
+                    3,
+                    || {
+                        let mut an = Analysis::default();
+                        let file = an.set_file("/bench/long.ld".into(), text.clone());
+                        (an, file)
+                    },
+                    |(an, file)| {
+                        let found = diagnostics(&an, file);
+                        assert_eq!(found.len(), warnings);
+                        assert!(found.iter().all(|d| d.severity == Severity::Warning));
+                        done.push(an);
+                    },
+                );
+                drop(done);
+                median
+            })
+            .expect("spawn")
+            .join()
+            .expect("the thread ran");
+        let Some(median) = median else {
+            eprintln!("deep_expression_diagnostics_budget: skipped in a debug build");
+            return;
+        };
+        assert!(median < Duration::from_millis(200), "median {median:?}");
+    }
 }

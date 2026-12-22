@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
-use syntax::{SyntaxError, SyntaxKind, SyntaxNode, TextRange};
+use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -301,13 +301,14 @@ fn undefined_names(
     };
     let text = an.file_text(file);
     let sections_known = OnceCell::new();
+    let mut covering = Covering::new(root);
     for r in model.refs().iter().filter(|r| r.file == file) {
         if model.defs_named(r.kind, &r.name).next().is_some() {
             continue;
         }
         let (severity, code, message) = match r.kind {
             DefKind::Region => {
-                let (severity, message) = undefined_region(root, r, severity, &maybe);
+                let (severity, message) = undefined_region(&mut covering, r, severity, &maybe);
                 (severity, "undefined-region", message)
             }
             DefKind::Phdr => (
@@ -323,12 +324,12 @@ fn undefined_names(
                     format!("segment `{}` is not defined{maybe}", r.name)
                 },
             ),
-            DefKind::Symbol if !is_exempt_symbol(root, r, exempting) => {
+            DefKind::Symbol if !is_exempt_symbol(&mut covering, r, exempting) => {
                 let (code, message) = undefined_symbol(&text[r.range], &r.name);
                 (Severity::Warning, code, message)
             }
             DefKind::Section
-                if names_an_output_section(root, r)
+                if names_an_output_section(&mut covering, r)
                     && *sections_known.get_or_init(|| lays_out_all_sections(an, file)) =>
             {
                 (
@@ -368,8 +369,9 @@ fn undefined_section(name: &str, maybe: &str) -> String {
 /// section: not a name in `NOCROSSREFS` or `INSERT`, and not the
 /// `NEXT_SECTION` that `SIZEOF` and `ALIGNOF` take for the output section
 /// that follows.
-fn names_an_output_section(root: &SyntaxNode, r: &Ref) -> bool {
-    node_covering(root, r.range)
+fn names_an_output_section(covering: &mut Covering, r: &Ref) -> bool {
+    covering
+        .node(r.range)
         .and_then(|node| node.ancestors().find_map(CallExpr::cast))
         .is_some_and(|call| {
             r.name != "NEXT_SECTION" || !matches!(call.func_name().as_str(), "SIZEOF" | "ALIGNOF")
@@ -435,13 +437,13 @@ fn undefined_symbol(written: &str, name: &str) -> (&'static str, String) {
 /// about such a region and makes one up, which starts at 0 and has the
 /// largest length, except in a `REGION_ALIAS`, which it rejects.
 fn undefined_region(
-    root: &SyntaxNode,
+    covering: &mut Covering,
     r: &Ref,
     unseen: Severity,
     maybe: &str,
 ) -> (Severity, String) {
     let name = &r.name;
-    let used = region_use(root, r);
+    let used = region_use(covering, r);
     if !maybe.is_empty() {
         let severity = if used == RegionUse::Alias {
             unseen
@@ -489,8 +491,8 @@ enum RegionUse {
 }
 
 /// Where `r`, a use of a region, is.
-fn region_use(root: &SyntaxNode, r: &Ref) -> RegionUse {
-    let Some(node) = node_covering(root, r.range) else {
+fn region_use(covering: &mut Covering, r: &Ref) -> RegionUse {
+    let Some(node) = covering.node(r.range) else {
         return RegionUse::Other;
     };
     node.ancestors()
@@ -547,17 +549,21 @@ fn file_name(an: &Analysis, file: FileId) -> String {
 /// Whether an undefined symbol is fine where `r` uses it: a known symbol of
 /// a Rust embedded runtime, a name in `ENTRY(...)`, `EXTERN(...)` or
 /// `DEFINED(...)`, or a use guarded by `DEFINED(name) ? name : ...`.
-/// `exempting` holds the nodes of the file whose names need no definition.
-fn is_exempt_symbol(root: &SyntaxNode, r: &Ref, exempting: &Exempting) -> bool {
+/// `exempting` holds the nodes of the file whose names need no definition;
+/// `covering` finds the node of `r`, and knows what exempts a use there.
+fn is_exempt_symbol(covering: &mut Covering, r: &Ref, exempting: &Exempting) -> bool {
     if lookup_known(&r.name).is_some() {
         return true;
     }
     if !exempting.may_exempt(&r.name) {
         return false;
     }
-    let Some(node) = node_covering(root, r.range) else {
+    let Some(node) = covering.node(r.range) else {
         return false;
     };
+    if !r.range.is_empty() {
+        return covering.exempts(&r.name);
+    }
     node.ancestors().any(|n| {
         is_exempting(&n) || TernaryExpr::cast(n).is_some_and(|t| is_guarded_by_defined(&t, r))
     })
@@ -1111,6 +1117,131 @@ fn strtoul(text: &str, base: u32) -> u64 {
             .unwrap_or(u64::MAX);
     }
     value
+}
+
+/// Finds [`node_covering`] one range after another in a tree, keeping the
+/// nodes that hold the range found last, from the root down: the search
+/// for the next range goes up from there as far as needed, and down again.
+/// A search from the root goes as deep as the node it finds, and the uses
+/// of names in a `DEFINED(c) ? c : ...` chain are as deep as the chain is
+/// long; for ranges in text order, the searches from one to the next walk
+/// each edge of the tree at most twice in all. What exempts a use of a
+/// name from a definition there (see [`is_exempt_symbol`]) is kept along
+/// these nodes, so that no use looks at all the nodes around it either.
+struct Covering<'a> {
+    root: &'a SyntaxNode,
+    /// The nodes from the root down to the one found last, each with the
+    /// names that its parent guards in it (see [`guarded_in`]).
+    path: Vec<(SyntaxNode, Vec<String>)>,
+    /// How many nodes of `path` are [`is_exempting`].
+    exempting: usize,
+    /// The names that nodes of `path` guard, with how many guard each.
+    guarded: HashMap<String, usize>,
+}
+
+impl<'a> Covering<'a> {
+    fn new(root: &'a SyntaxNode) -> Self {
+        let mut covering = Covering {
+            root,
+            path: Vec::new(),
+            exempting: 0,
+            guarded: HashMap::new(),
+        };
+        covering.push(root.clone());
+        covering
+    }
+
+    /// `node_covering(root, range)`.
+    fn node(&mut self, range: TextRange) -> Option<SyntaxNode> {
+        if !self.root.text_range().contains_range(range) {
+            return None;
+        }
+        // The nodes that hold a range that is not empty are the ancestors of
+        // the one that covers it, so the search from one of them ends where
+        // the search from the root does. An empty range may be at the end
+        // of one node and the start of another: it is looked up from the
+        // root.
+        while self.path.len() > 1
+            && (range.is_empty() || !self.innermost().text_range().contains_range(range))
+        {
+            self.pop();
+        }
+        // As `SyntaxNode::covering_element` goes down, with the parent of
+        // the token it may end at.
+        while let Some(NodeOrToken::Node(child)) = self.innermost().child_or_token_at_range(range) {
+            self.push(child);
+        }
+        Some(self.innermost().clone())
+    }
+
+    /// Whether a use of `name` in the node found last needs no definition:
+    /// that node or one around it [`is_exempting`], or guards `name` in
+    /// it.
+    fn exempts(&self, name: &str) -> bool {
+        self.exempting > 0 || self.guarded.contains_key(name)
+    }
+
+    fn innermost(&self) -> &SyntaxNode {
+        &self.path.last().expect("the root is always there").0
+    }
+
+    fn push(&mut self, node: SyntaxNode) {
+        let guarded = self
+            .path
+            .last()
+            .map_or_else(Vec::new, |(parent, _)| guarded_in(parent, &node));
+        for name in &guarded {
+            *self.guarded.entry(name.clone()).or_default() += 1;
+        }
+        self.exempting += usize::from(is_exempting(&node));
+        self.path.push((node, guarded));
+    }
+
+    fn pop(&mut self) {
+        let (node, guarded) = self.path.pop().expect("a node to pop");
+        self.exempting -= usize::from(is_exempting(&node));
+        for name in guarded {
+            let count = self.guarded.get_mut(&name).expect("pushed");
+            *count -= 1;
+            if *count == 0 {
+                self.guarded.remove(&name);
+            }
+        }
+    }
+}
+
+/// The names that `parent` guards in its child `child`: if it is a `?:`,
+/// those that [`is_guarded_by_defined`] in `child` as a branch of it. They
+/// are among the names given to `DEFINED` in its condition.
+fn guarded_in(parent: &SyntaxNode, child: &SyntaxNode) -> Vec<String> {
+    let Some(t) = TernaryExpr::cast(parent.clone()) else {
+        return Vec::new();
+    };
+    let truth = if t.then_branch().is_some_and(|e| e.syntax() == child) {
+        true
+    } else if t.else_branch().is_some_and(|e| e.syntax() == child) {
+        false
+    } else {
+        return Vec::new();
+    };
+    let Some(condition) = t.condition() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = condition
+        .syntax()
+        .descendants()
+        .filter_map(CallExpr::cast)
+        .filter(|c| c.func_name() == "DEFINED")
+        .flat_map(|c| c.args().collect::<Vec<_>>())
+        .filter_map(|arg| match arg {
+            Expr::NameRef(n) => Some(n.text()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names.retain(|name| implies_defined(&condition, name, truth));
+    names
 }
 
 /// The innermost node covering `range`.

@@ -134,6 +134,18 @@ pub fn defined_chain(links: usize) -> String {
     out
 }
 
+/// `x = DEFINED(c0) ? c1 : DEFINED(c1) ? c2 : ... : 0;`, a chain of `links`
+/// uses of symbols that no script defines, each guarded by the `DEFINED`
+/// of another name, which exempts none of them: each gets a warning.
+pub fn crossed_defined_chain(links: usize) -> String {
+    let mut out = String::from("x = ");
+    for i in 0..links {
+        out.push_str(&format!("DEFINED(c{i}) ? c{} : ", i + 1));
+    }
+    out.push_str("0;\n");
+    out
+}
+
 /// `x = 1+1+...+1;` with `terms` terms.
 pub fn plus_chain(terms: usize) -> String {
     let mut out = String::from("x = 1");
