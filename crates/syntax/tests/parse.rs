@@ -694,6 +694,44 @@ fn assignments_in_section_bodies_follow_the_wild_state_of_ld() {
             "{text}"
         );
     }
+    // ld skips `<`, `>`, `|` and `%` there with a warning ("ignoring
+    // invalid character"), so that `x >= 1;` assigns 1 to `x`, also in
+    // `PROVIDE` (probe accept_body_assignment_skipped_operator_chars).
+    for (body, target, value) in [
+        ("x >= 1;", "x", "1"),
+        ("x > = 1;", "x", "1"),
+        ("x <= 1 + 2;", "x", "1 + 2"),
+        ("x>= 1;", "x", "1"),
+        ("x >> = 1;", "x", "1"),
+        ("x % = 1;", "x", "1"),
+        ("x | = 1;", "x", "1"),
+        ("x=a >= b;", "x=a", "b"),
+        ("x > += 1;", "x", "1"),
+        ("PROVIDE(x >= 1);", "x", "1"),
+        ("PROVIDE_HIDDEN(x <= 1);", "x", "1"),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}");
+        assert_no_errors(&text);
+        assert_eq!(assignment_targets(&text), [target], "{text}");
+        let assignment = parse(&text)
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::ASSIGNMENT)
+            .unwrap();
+        let value_text = assignment
+            .children()
+            .last()
+            .map(|n| n.text().to_string())
+            .unwrap();
+        assert_eq!(value_text, value, "{text}");
+        assert!(!parse(&text).invalid_chars().is_empty(), "{text}");
+    }
+    // `x` is a file there, and `=1` the symbol assigned (ld stops with
+    // "cannot find x").
+    let text = "SECTIONS { .t : { x =1 >= 2; } }";
+    assert_no_errors(text);
+    assert_eq!(assignment_targets(text), ["=1"]);
+    assert_eq!(node_texts(text, SyntaxKind::FILE_PATTERN), ["x"]);
     assert_eq!(
         node_texts("SECTIONS { .t : { . = .; } }", SyntaxKind::DOT_EXPR),
         [".", "."]
@@ -1267,6 +1305,23 @@ fn phdr_nodes() {
 }
 
 #[test]
+fn quoted_segment_names() {
+    // GNU ld 2.42 reads a quoted segment name in `PHDRS`, as it does in
+    // `:"p"` after a section.
+    let s = "PHDRS { \"p\" PT_LOAD ; \"p q\" PT_NULL FILEHDR; } \
+             SECTIONS { .t : { } :\"p\" :p }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::PHDR),
+        ["\"p\" PT_LOAD ;", "\"p q\" PT_NULL FILEHDR;"]
+    );
+    assert_eq!(
+        node_texts("PHDRS { \"p\" PT_LOAD ; }", SyntaxKind::NAME),
+        ["\"p\""]
+    );
+}
+
+#[test]
 fn version_forms() {
     assert_no_errors("VERSION { { global: a; b*; local: *; }; }");
     assert_no_errors("VERSION { V1 { \"a b\"; ns::*; }; V2 { } V1; }");
@@ -1646,6 +1701,35 @@ fn pattern_lists_follow_the_wild_state_of_ld() {
             "{text}"
         );
     }
+    // A pattern starts with any character of names of the WILD state
+    // (probe accept_pattern_punctuation_starts), but `=`, `[` and `]`
+    // alone, which are tokens of their own.
+    for pattern in [
+        "!foo", "+foo", "^foo", "]foo", "=foo", ":foo", "!", "+", "^", ":", "!=",
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ *({pattern}) KEEP({pattern}*(.k)) }} }}");
+        assert_no_errors(&text);
+        assert_eq!(
+            node_texts(&text, SyntaxKind::SECTION_PATTERN),
+            [pattern, ".k"],
+            "{text}"
+        );
+        assert_eq!(
+            node_texts(&text, SyntaxKind::FILE_PATTERN),
+            ["*", &format!("{pattern}*")],
+            "{text}"
+        );
+    }
+    // A comma written right before a pattern starts it in `KEEP(...)`.
+    let text = "SECTIONS { .t : { KEEP(,foo*(.k)) } }";
+    assert_no_errors(text);
+    assert_eq!(node_texts(text, SyntaxKind::FILE_PATTERN), [",foo*"]);
+    let text = "SECTIONS { .t : { INPUT_SECTION_FLAGS/**/(!SHF_WRITE) *(.text) } }";
+    assert_no_errors(text);
+    assert_eq!(
+        node_texts(text, SyntaxKind::FILE_PATTERN),
+        ["INPUT_SECTION_FLAGS/**/", "*"]
+    );
     // ld ignores characters such as `>`, `<`, `|` and `%` there, with a
     // warning.
     let text = "SECTIONS { .t : { *(.a >> .b | .c % .d < .e) } }";
@@ -1716,6 +1800,32 @@ fn file_lists_follow_the_input_list_state_of_ld() {
     ] {
         assert_no_errors(text);
         assert_eq!(node_texts(text, SyntaxKind::NAME), names, "{text}");
+    }
+    // ld skips `;`, `{` and `}` in a file list, as it skips `#`, and reads
+    // on (probe accept_input_list_skipped_punctuation): they end a list
+    // only where no `)` closes it before the next command.
+    for (text, names) in [
+        ("INPUT(a.o ; b.o)", &["a.o", "b.o"][..]),
+        ("INPUT(a.o;b.o)", &["a.o", "b.o"]),
+        ("INPUT(a.o { b.o })", &["a.o", "b.o"]),
+        ("GROUP(a.o } b.o {)", &["a.o", "b.o"]),
+        ("INPUT(; a.o ;)", &["a.o"]),
+        ("INPUT(a.o AS_NEEDED(b.o ;) c.o)", &["a.o", "b.o", "c.o"]),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(node_texts(text, SyntaxKind::NAME), names, "{text}");
+    }
+    // Past the names it looks at for the `)`, the list goes on, as for ld.
+    assert_no_errors(&format!("INPUT(a.o ;{})", " b.o".repeat(300)));
+    for text in [
+        "INPUT(a.o ;\nSECTIONS { .t : { *(.t) } }",
+        "INPUT(a.o ;\nENTRY(main)",
+        "GROUP(a.o ;\nMEMORY { R : ORIGIN = 0, LENGTH = 1 }",
+    ] {
+        let p = parse(text);
+        assert_eq!(p.errors().len(), 1, "{}", debug_tree(text));
+        assert_eq!(node_texts(text, SyntaxKind::NAME)[0], "a.o", "{text}");
+        assert_eq!(p.syntax_node().children().count(), 2, "{text}");
     }
     // `STARTUP` takes its file name as other commands do (ld's SCRIPT
     // state), where `#` starts a comment.

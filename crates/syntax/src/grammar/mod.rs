@@ -219,10 +219,14 @@ fn top_level_cmd(p: &Parser) -> Option<Cmd> {
     if !p.at(IDENT) {
         return None;
     }
-    let text = p.current_text();
+    top_level_cmd_named(p.current_text())
+}
+
+/// The top-level command of the keyword `word`, if it is one.
+fn top_level_cmd_named(word: &str) -> Option<Cmd> {
     TOP_LEVEL
         .iter()
-        .find(|&&(kw, _)| kw == text)
+        .find(|&&(kw, _)| kw == word)
         .map(|&(_, cmd)| cmd)
 }
 
@@ -346,8 +350,10 @@ fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
 
 /// The names in parentheses, up to `)`, where commas between them are
 /// optional (as in `INPUT` and `GROUP`) and `AS_NEEDED(...)` nests as a
-/// `COMMAND`.
+/// `COMMAND`. In a file list, `;`, `{` and `}` are taken in where a `)`
+/// closes the list after them; see [`file_list_goes_on`].
 fn args(p: &mut Parser, names: &[SyntaxKind]) {
+    let files = p.lex_mode() == LexMode::FileList;
     loop {
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
             if !p.enter() {
@@ -363,12 +369,49 @@ fn args(p: &mut Parser, names: &[SyntaxKind]) {
             name(p, names);
         } else if p.at(COMMA) {
             p.bump(COMMA);
+        } else if files && p.at_any(&[SEMICOLON, L_CURLY, R_CURLY]) && file_list_goes_on(p) {
+            p.bump_any();
         } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
             break;
         } else {
             p.err_and_bump("expected a name");
         }
     }
+}
+
+/// How many tokens [`file_list_goes_on`] looks at.
+const FILE_LIST_LOOKAHEAD: usize = 256;
+
+/// Whether the file list goes on after the `;`, `{` or `}` here, which GNU
+/// ld skips in its INPUTLIST state (printing it), as it skips `#`: whether
+/// a `)` closes the list after it, before a `(` other than that of an
+/// `AS_NEEDED`, a block command such as `SECTIONS {` or the end of the
+/// input. Otherwise the list was left unclosed, and ends here, so that the
+/// commands after it are parsed as such. Past [`FILE_LIST_LOOKAHEAD`]
+/// tokens, the list is taken to go on, as it does for ld.
+fn file_list_goes_on(p: &Parser) -> bool {
+    let mut depth = 0u32;
+    let mut n = 1;
+    while n < FILE_LIST_LOOKAHEAD {
+        match p.nth(n) {
+            R_PAREN if depth == 0 => return true,
+            R_PAREN => depth -= 1,
+            IDENT if p.nth(n + 1) == L_PAREN && p.nth_text(n) == "AS_NEEDED" => {
+                depth += 1;
+                n += 1;
+            }
+            IDENT
+                if p.nth(n + 1) == L_CURLY
+                    && matches!(top_level_cmd_named(p.nth_text(n)), Some(Cmd::Block(_))) =>
+            {
+                return false
+            }
+            L_PAREN | EOF => return false,
+            _ => {}
+        }
+        n += 1;
+    }
+    true
 }
 
 fn at_name_start(p: &Parser) -> bool {
@@ -470,18 +513,25 @@ fn assignment(p: &mut Parser, only_eq: bool, target: LexMode) {
     // Most targets read the same in both states, and are read without
     // lexing the text again.
     let lexed = p.lex_mode();
-    let has_target = if target == LexMode::Wild
-        && (lexed == LexMode::Wild || !sections::reads_the_same_in_wild(p))
-    {
+    let wild =
+        target == LexMode::Wild && (lexed == LexMode::Wild || !sections::reads_the_same_in_wild(p));
+    let has_target = if wild {
         if lexed != LexMode::Wild {
             p.relex(LexMode::Wild);
         }
-        let has_target = sections::wild_target(p);
-        p.relex(LexMode::Script);
-        has_target
+        sections::wild_target(p)
     } else {
         script_target(p)
     };
+    // ld reads the operator in the state it reads the target in. In its
+    // WILD state `<`, `>`, `|` and `%` are no tokens: it skips them with a
+    // warning, so that `x >= 1` assigns 1 (where commands are lexed, `>=`
+    // is one token). Where it reads no operator there, as after the name
+    // `x` of `PROVIDE(x+=1)`, the operator is looked for as in commands.
+    let op_in_wild = wild && p.at_any(ASSIGN_OPS);
+    if wild && !op_in_wild {
+        p.relex(LexMode::Script);
+    }
     if !p.at_any(ASSIGN_OPS) {
         p.error(if has_target {
             "expected `=`"
@@ -497,6 +547,9 @@ fn assignment(p: &mut Parser, only_eq: bool, target: LexMode) {
         p.err_and_bump("only `=` is allowed here");
     } else {
         p.bump_any();
+    }
+    if op_in_wild {
+        p.relex(LexMode::Script);
     }
     expr::expr(p);
 }

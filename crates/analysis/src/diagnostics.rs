@@ -85,6 +85,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
                 exempting.add(node);
             }
             SyntaxKind::COMMAND => exempting.add(node),
+            SyntaxKind::ARG_LIST => walked.extend(skipped_in_file_list(&node)),
             SyntaxKind::LITERAL => number(&node, &mut numbers),
             SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
                 walked.extend(glued_comma(&node));
@@ -140,6 +141,27 @@ fn invalid_chars(chars: &str, range: TextRange, in_file_list: bool) -> Diagnosti
         code: "invalid-character",
         message,
     }
+}
+
+/// The warnings for the `;`, `{` and `}` in the argument list `node`, if it
+/// is the file list of `INPUT`, `GROUP` or `AS_NEEDED`: GNU ld (2.42) skips
+/// them there, printing them, as it does the characters that start no file
+/// name. The parser takes them into such a list only, where a `)` closes
+/// it after them.
+fn skipped_in_file_list(node: &SyntaxNode) -> Vec<Diagnostic> {
+    if node.parent().map(|p| p.kind()) != Some(SyntaxKind::COMMAND) {
+        return Vec::new();
+    }
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| {
+            matches!(
+                token.kind(),
+                SyntaxKind::SEMICOLON | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY
+            )
+        })
+        .map(|token| invalid_chars(token.text(), token.text_range(), true))
+        .collect()
 }
 
 /// Whether `range` is in the files of an `INPUT` or `GROUP` list (which GNU

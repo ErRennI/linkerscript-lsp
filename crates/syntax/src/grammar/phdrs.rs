@@ -1,4 +1,5 @@
-//! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`.
+//! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`,
+//! where a name may be quoted.
 
 use super::{at_command_start, expr, script_name};
 use crate::parser::Parser;
@@ -12,16 +13,20 @@ pub(super) fn block(p: &mut Parser) {
             R_CURLY | EOF => break,
             IDENT if !at_command_start(p) => phdr(p),
             IDENT => break,
+            STRING => phdr(p),
             _ => p.err_and_bump("expected a segment name"),
         }
     }
     p.expect(R_CURLY);
 }
 
+/// A segment, named by a name or a quoted string, as GNU ld reads it.
 fn phdr(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
-    script_name(p);
+    if !p.eat(STRING) {
+        script_name(p);
+    }
     name.complete(p, NAME);
     segment_type(p);
     loop {

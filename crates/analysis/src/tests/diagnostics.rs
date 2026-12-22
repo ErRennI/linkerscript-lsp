@@ -236,6 +236,16 @@ fn undefined_phdr() {
 }
 
 #[test]
+fn quoted_phdr_is_defined() {
+    // GNU ld 2.42 links this: `"p"` defines the segment `p`.
+    assert_codes(
+        "PHDRS { \"p\" PT_LOAD ; } \
+         SECTIONS { .text : { *(.text) } :p .data : { *(.data) } :\"p\" }",
+        &[],
+    );
+}
+
+#[test]
 fn defined_phdr_and_none() {
     assert_codes(
         "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text .u : {} :NONE }",
@@ -1431,6 +1441,43 @@ fn skipped_characters_in_file_lists_are_warnings() {
     assert_eq!(
         invalid[2].message,
         "`@` is not valid here; ld ignores it with a warning"
+    );
+}
+
+#[test]
+fn skipped_punctuation_in_file_lists_is_a_warning() {
+    // GNU ld 2.42 skips `;`, `{` and `}` in a file list too, printing them,
+    // and links `a.o` and `b.o` (probe
+    // accept_input_list_skipped_punctuation).
+    let text = "INPUT(a.o ; b.o)\nGROUP(a.o { b.o })\n";
+    let d = diags(text);
+    assert_eq!(errors(d.clone()), []);
+    let invalid: Vec<&Diagnostic> = d.iter().filter(|d| d.code == "invalid-character").collect();
+    let covered: Vec<&str> = invalid.iter().map(|d| &text[d.range]).collect();
+    assert_eq!(covered, [";", "{", "}"]);
+    assert!(invalid.iter().all(|d| d.severity == Severity::Warning));
+    assert_eq!(
+        invalid[0].message,
+        "`;` is not valid in a file list; ld skips it, printing it"
+    );
+}
+
+#[test]
+fn skipped_characters_before_a_body_operator_are_warnings() {
+    // In a section body GNU ld 2.42 skips `>` and `<`, warning "ignoring
+    // invalid character", and assigns 1 to `x` (probe
+    // accept_body_assignment_skipped_operator_chars).
+    let text = "SECTIONS { .t : { *(.t) x >= 1; PROVIDE(y <= 2); } }";
+    let d = diags(text);
+    assert_eq!(errors(d.clone()), []);
+    assert_eq!(codes(&d), ["invalid-character", "invalid-character"]);
+    assert_eq!(
+        d.iter().map(|d| &text[d.range]).collect::<Vec<_>>(),
+        [">", "<"]
+    );
+    assert_eq!(
+        d[0].message,
+        "`>` is not valid here; ld ignores it with a warning"
     );
 }
 

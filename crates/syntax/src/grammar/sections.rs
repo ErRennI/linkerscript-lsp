@@ -38,7 +38,8 @@ const PATTERN_TOKENS: &[SyntaxKind] = &[
 ];
 
 /// Tokens that start a pattern. A `:` starts one only when a member name
-/// follows it without spaces, as in `:printf.o`.
+/// follows it without spaces, as in `:printf.o`. In a list, a pattern may
+/// start with other characters of patterns too; see [`at_wild_name`].
 const PATTERN_START: &[SyntaxKind] = &[
     IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE,
 ];
@@ -47,12 +48,14 @@ const PATTERN_START: &[SyntaxKind] = &[
 /// here, it holds only tokens that its loop consumes or ends at, since
 /// [`Parser::err_recover`] does not move from a stop token.
 const PATTERN_LIST_RECOVERY: &[SyntaxKind] = &[
-    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE, R_PAREN, COMMA,
+    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, PLUS, SLASH, L_BRACK, BANG, CARET, COLON, TILDE,
+    R_PAREN, COMMA,
 ];
 
 /// Where skipping bad tokens in `KEEP(...)` stops.
 const KEEP_RECOVERY: &[SyntaxKind] = &[
-    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, SLASH, L_BRACK, TILDE, R_PAREN,
+    IDENT, NUMBER, STRING, STAR, QUESTION, MINUS, PLUS, SLASH, L_BRACK, BANG, CARET, COLON, TILDE,
+    R_PAREN,
 ];
 
 /// Tokens that start an output section name.
@@ -784,7 +787,10 @@ fn keep(p: &mut Parser) {
         if at_list_end(p) {
             break;
         }
-        if at_pattern_start(p) {
+        // A comma starts a pattern there only when written right before
+        // more of it, as in `,foo*`.
+        let lone_comma = p.at(COMMA) && !(p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)));
+        if at_wild_name(p) && !lone_comma {
             input_section(p);
         } else {
             p.err_recover("expected an input section description", KEEP_RECOVERY);
@@ -826,7 +832,7 @@ fn at_sort(p: &Parser) -> bool {
 
 /// `[INPUT_SECTION_FLAGS(...)] [EXCLUDE_FILE(...)] file [(sections)]`, where
 /// the file pattern may be wrapped in a sorting keyword, as in
-/// `SORT(*)(.text)`. Callers check [`at_pattern_start`] first.
+/// `SORT(*)(.text)`. Callers check [`at_wild_name`] first.
 fn input_section(p: &mut Parser) {
     let m = p.start();
     if p.at_kw("INPUT_SECTION_FLAGS") && p.nth(1) == L_PAREN {
@@ -875,7 +881,10 @@ fn section_flags(p: &mut Parser) {
 
 /// Patterns of `kind` (`FILE_PATTERN` or `SECTION_PATTERN`) up to `)`,
 /// optionally separated by commas. `EXCLUDE_FILE(...)` may precede one, and
-/// sorting keywords may wrap them.
+/// sorting keywords may wrap them. A pattern is a name of GNU ld's WILD
+/// state, which may start with any character of patterns, as `!foo`, `+`
+/// and `:` do (see [`at_wild_name`]). A comma is read as a separator here,
+/// also where ld reads it as the start of a pattern, as in `,foo`.
 fn patterns(p: &mut Parser, kind: SyntaxKind) {
     loop {
         if at_list_end(p) {
@@ -887,7 +896,7 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
             sort_spec(p, kind);
         } else if p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN {
             exclude_file(p);
-        } else if at_pattern_start(p) {
+        } else if at_wild_name(p) {
             pattern(p, kind);
         } else if kind == FILE_PATTERN {
             p.err_recover("expected a file name pattern", PATTERN_LIST_RECOVERY);
@@ -942,7 +951,7 @@ fn pattern_len(p: &Parser) -> usize {
 }
 
 /// A pattern as a node of `kind`: a quoted string, or pattern tokens written
-/// without spaces between them. Callers check [`at_pattern_start`] first.
+/// without spaces between them. Callers check [`at_wild_name`] first.
 fn pattern(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
     if !p.eat(STRING) {
