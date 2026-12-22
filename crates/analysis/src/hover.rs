@@ -8,6 +8,7 @@ use crate::docs::{self, DocKind};
 use crate::eval::symbol_value;
 use crate::known_symbols::lookup_known;
 use crate::model::{assignment_of, defining_node};
+use crate::tree::{left_token_at, right_token_at};
 use crate::{eval, region_bounds, Analysis, Def, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -52,10 +53,7 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
 /// The token to hover at `offset`: a word next to it, else any token that
 /// is no trivia.
 pub(crate) fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
-    let (left, right) = (
-        root.token_at_offset(offset).left_biased(),
-        root.token_at_offset(offset).right_biased(),
-    );
+    let (left, right) = (left_token_at(root, offset), right_token_at(root, offset));
     let candidates = [right, left]
         .into_iter()
         .flatten()

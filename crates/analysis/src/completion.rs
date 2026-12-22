@@ -14,6 +14,7 @@ use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::code_actions::is_bare_name;
 use crate::docs::{self, DocKind};
 use crate::model::name_arg_kind;
+use crate::tree::left_token_at;
 use crate::workspace::BLOCK_STATEMENTS;
 use crate::{Analysis, DefKind, FileId, FragmentKind, TextRange, TextSize};
 
@@ -179,7 +180,7 @@ impl Name {
         if offset == TextSize::from(0) || offset > root.text_range().end() {
             return None;
         }
-        let token = root.token_at_offset(offset).left_biased()?;
+        let token = left_token_at(root, offset)?;
         if token.kind().is_trivia() {
             return None;
         }
@@ -305,7 +306,7 @@ impl Cursor {
         let left = if offset == TextSize::from(0) {
             None
         } else {
-            root.token_at_offset(offset).left_biased()
+            left_token_at(root, offset)
         };
         if let Some(token) = &left {
             if matches!(token.kind(), COMMENT | STRING) && is_inside(token, offset) {

@@ -9,6 +9,7 @@ use syntax::ast::{
 };
 use syntax::{Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
+use crate::tree::right_token_at;
 use crate::{Analysis, FileId};
 
 /// What a name stands for.
@@ -163,9 +164,7 @@ pub(crate) fn command_args(node: &SyntaxNode, keyword: &str) -> Vec<Name> {
 pub(crate) fn defining_node(an: &Analysis, def: &Def) -> Option<SyntaxNode> {
     use SyntaxKind::*;
     let root = an.parse(def.file).syntax_node();
-    let token = root
-        .token_at_offset(def.name_range.start())
-        .right_biased()?;
+    let token = right_token_at(&root, def.name_range.start())?;
     token.parent_ancestors().find(|n| {
         matches!(
             n.kind(),

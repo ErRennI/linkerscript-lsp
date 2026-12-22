@@ -17,6 +17,7 @@ mod navigation;
 mod semantic_tokens;
 mod signature;
 mod symbols;
+mod tree;
 mod workspace;
 
 #[cfg(test)]

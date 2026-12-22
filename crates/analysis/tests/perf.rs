@@ -1,4 +1,5 @@
-//! The inputs of the benchmarks, and the latency budget of an edit.
+//! The inputs of the benchmarks, and the latency budgets of an edit and of
+//! what grows with the size of a script.
 
 mod perf_inputs;
 
@@ -130,4 +131,72 @@ fn edit_latency_budget() {
             edit.path
         );
     }
+}
+
+/// The median of `runs` timings of `f`, after `setup` for each; nothing is
+/// timed in a debug build, where this returns `None`.
+fn median_time<T>(
+    runs: usize,
+    mut setup: impl FnMut() -> T,
+    mut f: impl FnMut(T),
+) -> Option<Duration> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    let mut times: Vec<Duration> = (0..runs)
+        .map(|_| {
+            let input = setup();
+            let start = Instant::now();
+            f(input);
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    Some(times[runs / 2])
+}
+
+/// The diagnostics of the 50 000-line script and its include chain, with no
+/// model cached (as after an edit of it), take less than 400 ms: they look
+/// up the tokens of thousands of definitions, and each lookup costs as much
+/// as the depth of the tree, not as the number of items in the script.
+/// Like [`edit_latency_budget`], it checks nothing in a debug build.
+#[test]
+fn large_script_diagnostics_budget() {
+    let median = median_time(
+        5,
+        || load(50_000, 4),
+        |(an, files)| {
+            black_box(diagnostics(&an, files[0]));
+        },
+    );
+    let Some(median) = median else {
+        eprintln!("large_script_diagnostics_budget: skipped in a debug build");
+        return;
+    };
+    assert!(median < Duration::from_millis(400), "median {median:?}");
+}
+
+/// Completions in the 50 000-line script, whose model is cached (as after
+/// an edit of another file), take less than 100 µs: finding the
+/// token at the cursor costs as much as the depth of the tree, not as the
+/// number of items in the script. Checks nothing in a debug build.
+#[test]
+fn large_script_completion_budget() {
+    let (an, files) = load(50_000, 4);
+    let main = files[0];
+    let cursor = an.file_text(main).find(">FLASH").expect("a region use") + 1;
+    let cursor = TextSize::try_from(cursor).expect("offset fits");
+    assert!(!completions(&an, main, cursor).is_empty());
+    let median = median_time(
+        51,
+        || (),
+        |()| {
+            black_box(completions(&an, main, cursor));
+        },
+    );
+    let Some(median) = median else {
+        eprintln!("large_script_completion_budget: skipped in a debug build");
+        return;
+    };
+    assert!(median < Duration::from_micros(100), "median {median:?}");
 }

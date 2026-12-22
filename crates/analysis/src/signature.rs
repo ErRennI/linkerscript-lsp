@@ -5,6 +5,7 @@ use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::completion::{child_token, is_inside};
 use crate::docs;
+use crate::tree::left_token_at;
 use crate::{Analysis, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -48,7 +49,7 @@ pub fn signature_help(an: &Analysis, file: FileId, offset: TextSize) -> Option<S
     if offset == TextSize::from(0) || offset > root.text_range().end() {
         return None;
     }
-    let mut token = root.token_at_offset(offset).left_biased()?;
+    let mut token = left_token_at(&root, offset)?;
     if token.kind() == COMMENT && is_inside(&token, offset) {
         return None;
     }
