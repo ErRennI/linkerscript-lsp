@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use syntax::ast::{AstNode, IncludeCmd, Name};
-use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange};
+use syntax::{FragmentKind, NodeOrToken, Parse, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::model::command_args;
 use crate::FileId;
@@ -142,7 +142,7 @@ impl File {
         let dir = parent_dir(path);
         self.includes.clear();
         self.search_dirs.clear();
-        for node in self.parse.syntax_node().descendants() {
+        for node in include_and_search_dir_commands(&self.parse.syntax_node()) {
             if let Some(cmd) = IncludeCmd::cast(node.clone()) {
                 if let Some(name) = cmd.syntax().children().find_map(Name::cast) {
                     self.includes.push(Include {
@@ -158,6 +158,71 @@ impl File {
             }
         }
     }
+}
+
+/// The `INCLUDE` commands and the `SEARCH_DIR` commands (`COMMAND` nodes
+/// whose first token is `SEARCH_DIR`) of the tree `root`, in preorder,
+/// `root` included. They are found in the green tree, which makes no
+/// handle for each node it walks, as `SyntaxNode::descendants` does; a
+/// handle is made for each command found, from the root down.
+pub(crate) fn include_and_search_dir_commands(root: &SyntaxNode) -> Vec<SyntaxNode> {
+    let mut found = Vec::new();
+    let is_search_dir = |node: &SyntaxNode| {
+        node.kind() == SyntaxKind::COMMAND
+            && node.first_token().is_some_and(|t| t.text() == "SEARCH_DIR")
+    };
+    if root.kind() == SyntaxKind::INCLUDE_CMD || is_search_dir(root) {
+        found.push(root.clone());
+    }
+    let green = root.green();
+    // The ranges of the nodes from below the root down to the one being
+    // walked, and the children left to walk of each node from the root
+    // down, with where the next of them starts.
+    let mut path: Vec<TextRange> = Vec::new();
+    let mut stack = vec![(green.children(), root.text_range().start())];
+    while let Some((children, start)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            path.pop();
+            continue;
+        };
+        let range = TextRange::at(*start, child.text_len());
+        *start = range.end();
+        let NodeOrToken::Node(node) = child else {
+            continue;
+        };
+        path.push(range);
+        stack.push((node.children(), range.start()));
+        let wanted = if node.kind() == SyntaxKind::INCLUDE_CMD.into() {
+            true
+        } else if node.kind() == SyntaxKind::COMMAND.into() {
+            // The first token, as `SyntaxNode::first_token` finds it.
+            let mut first = node;
+            let text = loop {
+                match first.children().next() {
+                    Some(NodeOrToken::Node(child)) => first = child,
+                    Some(NodeOrToken::Token(token)) => break Some(token.text()),
+                    None => break None,
+                }
+            };
+            text == Some("SEARCH_DIR")
+        } else {
+            false
+        };
+        if wanted {
+            // Each range of the path is that of a child of the node before,
+            // which no other child holds: none of them is empty.
+            let mut found_node = root.clone();
+            for &range in &path {
+                found_node = match found_node.child_or_token_at_range(range) {
+                    Some(NodeOrToken::Node(child)) => child,
+                    _ => unreachable!("the path is one of nodes of the tree"),
+                };
+            }
+            found.push(found_node);
+        }
+    }
+    found
 }
 
 /// Statements written the same at the top level, directly in `SECTIONS`
