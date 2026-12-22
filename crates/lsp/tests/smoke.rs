@@ -697,6 +697,60 @@ fn code_action_adds_a_region_to_the_memory_file_in_the_workspace() {
 }
 
 #[test]
+fn document_link_and_highlight() {
+    let dir = test_dir("document_link_and_highlight");
+    let memory = dir.join("memory map.ld");
+    let text = "INCLUDE \"memory map.ld\"\r\nINCLUDE missing.ld\r\n\
+        SECTIONS\r\n{\r\n    /* ğ */ .t : {} >RAM\r\n}\r\nx = ORIGIN(RAM);\r\n";
+    fs::write(&memory, "MEMORY { RAM : o = 0, l = 1 }\r\n").unwrap();
+    let uri = file_uri(&dir.join("main.ld"));
+    let (mut client, result) = Client::start(json!({}));
+    let capabilities = &result["capabilities"];
+    assert_eq!(
+        capabilities["documentLinkProvider"],
+        json!({ "resolveProvider": false })
+    );
+    assert_eq!(capabilities["documentHighlightProvider"], json!(true));
+    client.open(&uri, text);
+
+    let span =
+        |line, start, end| json!({ "start": position(line, start), "end": position(line, end) });
+    let links = client.request(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": uri } }),
+    );
+    // The path inside the quotes, and no link for the file not found.
+    // The server writes the space of the file name as `%20`.
+    assert_eq!(
+        links,
+        json!([{
+            "range": span(0, 9, 22),
+            "target": file_uri(&memory).replace(' ', "%20")
+        }])
+    );
+
+    // `/* ğ */ .t : {} >` is 17 UTF-16 units after the indentation.
+    let highlights = client.request("textDocument/documentHighlight", at(&uri, 4, 22));
+    assert_eq!(
+        highlights,
+        json!([
+            { "range": span(4, 21, 24), "kind": 2 },
+            { "range": span(6, 11, 14), "kind": 2 },
+        ])
+    );
+    // In the file that defines the name, it is a write. The included file
+    // is answered for without being opened.
+    let highlights = client.request(
+        "textDocument/documentHighlight",
+        at(&file_uri(&memory).replace(' ', "%20"), 0, 10),
+    );
+    assert_eq!(highlights, json!([{ "range": span(0, 9, 12), "kind": 3 }]));
+    // On a keyword there is nothing.
+    let highlights = client.request("textDocument/documentHighlight", at(&uri, 2, 2));
+    assert_eq!(highlights, json!([]));
+}
+
+#[test]
 fn completion_roundtrip() {
     let (mut client, _) = Client::start(json!({
         "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } }

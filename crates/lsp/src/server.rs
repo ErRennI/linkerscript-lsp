@@ -551,6 +551,11 @@ fn capabilities(config: Config) -> lsp::ServerCapabilities {
         definition_provider: Some(lsp::OneOf::Left(true)),
         references_provider: Some(lsp::OneOf::Left(true)),
         rename_provider: Some(rename),
+        document_link_provider: Some(lsp::DocumentLinkOptions {
+            resolve_provider: Some(false),
+            work_done_progress_options: Default::default(),
+        }),
+        document_highlight_provider: Some(lsp::OneOf::Left(true)),
         document_symbol_provider: Some(lsp::OneOf::Left(true)),
         workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
         folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
@@ -757,6 +762,50 @@ impl LanguageServer for Backend {
             let found = analysis::references(q.an, q.file, offset, include_declaration);
             Some(q.locations(found))
         })
+        .await
+    }
+
+    async fn document_highlight(
+        &self,
+        params: lsp::DocumentHighlightParams,
+    ) -> jsonrpc::Result<Option<Vec<lsp::DocumentHighlight>>> {
+        let at = params.text_document_position_params;
+        self.query_file(
+            "textDocument/documentHighlight",
+            &at.text_document.uri,
+            |q| {
+                let found = analysis::document_highlights(q.an, q.file, q.offset(at.position));
+                Some(
+                    found
+                        .into_iter()
+                        .map(|(range, write)| convert::document_highlight(&q.index, range, write))
+                        .collect(),
+                )
+            },
+        )
+        .await
+    }
+
+    async fn document_link(
+        &self,
+        params: lsp::DocumentLinkParams,
+    ) -> jsonrpc::Result<Option<Vec<lsp::DocumentLink>>> {
+        self.query_file(
+            "textDocument/documentLink",
+            &params.text_document.uri,
+            |q| {
+                Some(
+                    analysis::document_links(q.an, q.file)
+                        .into_iter()
+                        // A file without a URI cannot be linked to.
+                        .filter_map(|(range, target)| {
+                            let target = q.state.uri(target)?;
+                            Some(convert::document_link(&q.index, range, target))
+                        })
+                        .collect(),
+                )
+            },
+        )
         .await
     }
 

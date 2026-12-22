@@ -137,6 +137,41 @@ fn occurrences(
     (defs, found)
 }
 
+/// The path of each `INCLUDE` of `file` whose file was found, and that
+/// file, in document order. A link covers the path only, not the quotes of
+/// a quoted one, so that an editor underlines just the file name.
+pub fn document_links(an: &Analysis, file: FileId) -> Vec<(TextRange, FileId)> {
+    an.resolved_includes(file)
+        .into_iter()
+        .map(|(range, target)| (inner_range(an, file, range), target))
+        .collect()
+}
+
+/// The ranges in `file` of what [`references`] finds for the name at
+/// `offset`, its definitions included, in document order; with each,
+/// whether it is a definition (a write) and not a use (a read). Empty off
+/// a name.
+pub fn document_highlights(
+    an: &Analysis,
+    file: FileId,
+    offset: TextSize,
+) -> Vec<(TextRange, bool)> {
+    let Some(at) = name_at(an, file, offset) else {
+        return Vec::new();
+    };
+    let (defs, found) = occurrences(an, file, &at, true);
+    let defined: HashSet<TextRange> = defs
+        .iter()
+        .filter(|d| d.file == file)
+        .map(|d| d.name_range)
+        .collect();
+    found
+        .into_iter()
+        .filter(|r| r.file == file)
+        .map(|r| (r.range, defined.contains(&r.range)))
+        .collect()
+}
+
 /// Why the name at `offset` cannot be renamed.
 fn renameable(an: &Analysis, file: FileId, offset: TextSize) -> Result<NameAt, String> {
     let root = an.parse(file).syntax_node();

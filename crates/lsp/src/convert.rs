@@ -59,6 +59,32 @@ pub fn code_action(
     }
 }
 
+/// A link over `range` to the file at `target`.
+pub fn document_link(index: &LineIndex, range: TextRange, target: lsp::Uri) -> lsp::DocumentLink {
+    lsp::DocumentLink {
+        range: index.range(range),
+        target: Some(target),
+        tooltip: None,
+        data: None,
+    }
+}
+
+/// A highlight over `range`: of a definition if `write`, else of a use.
+pub fn document_highlight(
+    index: &LineIndex,
+    range: TextRange,
+    write: bool,
+) -> lsp::DocumentHighlight {
+    lsp::DocumentHighlight {
+        range: index.range(range),
+        kind: Some(if write {
+            lsp::DocumentHighlightKind::WRITE
+        } else {
+            lsp::DocumentHighlightKind::READ
+        }),
+    }
+}
+
 pub fn completion_kind(kind: CompletionKind) -> lsp::CompletionItemKind {
     match kind {
         CompletionKind::Keyword => lsp::CompletionItemKind::KEYWORD,

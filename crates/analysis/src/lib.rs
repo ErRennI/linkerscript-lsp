@@ -37,7 +37,9 @@ pub use format::format;
 pub use hover::{hover, HoverResult};
 pub use inlay::{inlay_hints, InlayHint};
 pub use model::{Def, DefKind, Model, Ref};
-pub use navigation::{goto_definition, prepare_rename, references, rename};
+pub use navigation::{
+    document_highlights, document_links, goto_definition, prepare_rename, references, rename,
+};
 pub use semantic_tokens::{semantic_tokens, TokenType};
 pub use signature::{signature_help, SignatureHelp};
 pub use symbols::{document_symbols, workspace_symbols, DocumentSymbol, SymbolKind};
