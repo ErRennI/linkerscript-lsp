@@ -219,21 +219,25 @@ pub(crate) struct Parser<'t> {
 
 impl<'t> Parser<'t> {
     /// A parser at the start of `text`, lexing it in [`LexMode::Script`].
+    ///
+    /// The vectors start as large as scripts most often need, so that they
+    /// rarely grow: in real scripts, a token for every 2.5 to 4 bytes, one
+    /// that is no trivia for every 4 to 6, and an event for every 1.6 to 2.5.
     pub(crate) fn new(text: &'t str) -> Self {
         Parser {
             text,
             lexer: RefCell::new(Lexer {
                 text,
-                all: Vec::new(),
+                all: Vec::with_capacity(text.len() / 2),
                 end: 0,
-                tokens: Vec::new(),
+                tokens: Vec::with_capacity(text.len() / 4),
                 before: Before::default(),
                 mode: LexMode::Script,
                 list: None,
                 kept: 0,
             }),
             pos: 0,
-            events: Vec::new(),
+            events: Vec::with_capacity(text.len() * 2 / 3),
             steps: Cell::new(0),
             depth: 0,
             in_expression: false,

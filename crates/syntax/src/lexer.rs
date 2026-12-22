@@ -78,7 +78,18 @@ pub(crate) fn is_wild_char(c: char) -> bool {
 /// it starts with a character of names there: the longest run of the
 /// characters of patterns.
 pub(crate) fn wild_name_len(text: &str) -> usize {
-    text.find(|c: char| !is_wild_char(c)).unwrap_or(text.len())
+    ascii_run(text, is_wild_char)
+}
+
+/// The length of the run of characters at the start of `text` that `class`
+/// takes, for a `class` that takes ASCII characters only. It looks at
+/// bytes: a character that is not ASCII starts with a byte that is not
+/// either, which `class` does not take, so the run ends at the same place
+/// as a run of `char`s.
+fn ascii_run(text: &str, class: impl Fn(char) -> bool) -> usize {
+    text.bytes()
+        .position(|b| !(b.is_ascii() && class(char::from(b))))
+        .unwrap_or(text.len())
 }
 
 /// The characters that start a file name in ld's INPUTLIST state.
@@ -235,10 +246,7 @@ fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     if c.is_ascii_digit() || is_ident_start(c) {
         return word(rest);
     }
-    if let Some((op, kind)) = operator(rest) {
-        return (*kind, op.len());
-    }
-    invalid(rest, starts_token)
+    operator(rest).unwrap_or_else(|| invalid(rest, starts_token))
 }
 
 /// A token of [`LexMode::Expression`], as GNU ld's EXPRESSION state reads
@@ -271,10 +279,7 @@ fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
         let (kind, len) = word(rest);
         return (kind, len, kind == IDENT);
     }
-    let (kind, len) = match operator(rest) {
-        Some((op, kind)) => (*kind, op.len()),
-        None => invalid(rest, starts_token),
-    };
+    let (kind, len) = operator(rest).unwrap_or_else(|| invalid(rest, starts_token));
     (kind, len, false)
 }
 
@@ -284,8 +289,7 @@ fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
 fn trivia_or_string(rest: &str, before: Before) -> Option<(SyntaxKind, usize)> {
     let c = rest.chars().next().expect("non-empty input");
     if is_whitespace(c) {
-        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
-        return Some((WHITESPACE, len));
+        return Some((WHITESPACE, ascii_run(rest, is_whitespace)));
     }
     if c == '#' {
         // Up to the `\n` that ends the line, as in ld; that and a `\r`
@@ -321,15 +325,10 @@ fn string(rest: &str) -> (SyntaxKind, usize) {
 fn word(rest: &str) -> (SyntaxKind, usize) {
     let c = rest.chars().next().expect("non-empty input");
     if c.is_ascii_digit() {
-        let len = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
+        let len = ascii_run(rest, |c| c.is_ascii_alphanumeric() || c == '_');
         return (NUMBER, len);
     }
-    let len = rest
-        .find(|c: char| !is_ident_continue(c))
-        .unwrap_or(rest.len());
-    (IDENT, len)
+    (IDENT, ascii_run(rest, is_ident_continue))
 }
 
 /// The next small token of a name in [`LexMode::Wild`] or
@@ -376,8 +375,7 @@ fn wild_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
         let (kind, len) = comment(rest);
         return (kind, len, false);
     }
-    // All characters of names are ASCII, so this counts bytes.
-    let name = rest.find(|c: char| !is_wild_char(c)).unwrap_or(rest.len());
+    let name = wild_name_len(rest);
     if let Some((op, kind)) = wild_operator(rest) {
         if op.len() >= name {
             return (*kind, op.len(), false);
@@ -424,8 +422,7 @@ fn file_list_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
         return name_piece(rest);
     }
     if is_whitespace(c) {
-        let len = rest.find(|c: char| !is_whitespace(c)).unwrap_or(rest.len());
-        return (WHITESPACE, len, false);
+        return (WHITESPACE, ascii_run(rest, is_whitespace), false);
     }
     if c == BOM && before.last.is_none() {
         return (ERROR, BOM.len_utf8(), false);
@@ -501,14 +498,66 @@ fn starts_token(rest: &str) -> bool {
         || operator(rest).is_some()
 }
 
-/// The operator of [`OPERATORS`] at the start of `rest`, if any: the first
-/// in the table that `rest` starts with. The first byte is compared before
-/// the whole operator, which saves comparing most of the table.
-fn operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
-    let first = *rest.as_bytes().first()?;
-    OPERATORS
-        .iter()
-        .find(|(op, _)| op.as_bytes()[0] == first && rest.starts_with(op))
+/// The kind and length of the operator of [`OPERATORS`] at the start of
+/// `rest`, if any: the first in the table that `rest` starts with, which is
+/// the longest. It is found by its first bytes, without a walk over the
+/// table.
+fn operator(rest: &str) -> Option<(SyntaxKind, usize)> {
+    let bytes = rest.as_bytes();
+    let second = bytes.get(1).copied();
+    // An operator of one character, or of two if `with_eq` follows it
+    // before a `=`.
+    let or_eq = |alone: SyntaxKind, with_eq: SyntaxKind| match second {
+        Some(b'=') => (with_eq, 2),
+        _ => (alone, 1),
+    };
+    let token = match *bytes.first()? {
+        b'<' | b'>' => {
+            let (shift, shift_eq, cmp, cmp_eq) = if bytes[0] == b'<' {
+                (SHL, SHL_EQ, LT, LTEQ)
+            } else {
+                (SHR, SHR_EQ, GT, GTEQ)
+            };
+            match (second, bytes.get(2)) {
+                (Some(s), Some(b'=')) if s == bytes[0] => (shift_eq, 3),
+                (Some(s), _) if s == bytes[0] => (shift, 2),
+                (Some(b'='), _) => (cmp_eq, 2),
+                _ => (cmp, 1),
+            }
+        }
+        b'&' | b'|' => {
+            let (alone, double, with_eq) = if bytes[0] == b'&' {
+                (AMP, AMP2, AMP_EQ)
+            } else {
+                (PIPE, PIPE2, PIPE_EQ)
+            };
+            match second {
+                Some(s) if s == bytes[0] => (double, 2),
+                _ => or_eq(alone, with_eq),
+            }
+        }
+        b'=' => or_eq(EQ, EQ2),
+        b'!' => or_eq(BANG, NEQ),
+        b'+' => or_eq(PLUS, PLUS_EQ),
+        b'-' => or_eq(MINUS, MINUS_EQ),
+        b'*' => or_eq(STAR, STAR_EQ),
+        b'/' => or_eq(SLASH, SLASH_EQ),
+        b'^' => or_eq(CARET, CARET_EQ),
+        b'(' => (L_PAREN, 1),
+        b')' => (R_PAREN, 1),
+        b'{' => (L_CURLY, 1),
+        b'}' => (R_CURLY, 1),
+        b'[' => (L_BRACK, 1),
+        b']' => (R_BRACK, 1),
+        b',' => (COMMA, 1),
+        b';' => (SEMICOLON, 1),
+        b':' => (COLON, 1),
+        b'?' => (QUESTION, 1),
+        b'%' => (PERCENT, 1),
+        b'~' => (TILDE, 1),
+        _ => return None,
+    };
+    Some(token)
 }
 
 /// Splits `text` into tokens covering every byte, in `mode`. Never panics.
@@ -558,6 +607,29 @@ mod tests {
     fn lex_dot_ident() {
         assert_eq!(kinds(".text.*"), [IDENT, STAR]);
     }
+    /// [`operator`] finds what the first entry of [`OPERATORS`] that `rest`
+    /// starts with gives, for every text of up to three characters made of
+    /// the characters of operators and a few others.
+    #[test]
+    fn operator_is_the_first_of_the_table() {
+        let chars: Vec<char> = "<>=!&|+-*/^(){}[],;:?%~a 1\"\u{e9}".chars().collect();
+        let mut texts = vec![String::new()];
+        for _ in 0..3 {
+            let longer: Vec<String> = texts
+                .iter()
+                .flat_map(|t| chars.iter().map(move |&c| format!("{t}{c}")))
+                .collect();
+            texts.extend(longer);
+        }
+        for text in texts {
+            let by_table = OPERATORS
+                .iter()
+                .find(|(op, _)| text.starts_with(op))
+                .map(|&(op, kind)| (kind, op.len()));
+            assert_eq!(operator(&text), by_table, "{text:?}");
+        }
+    }
+
     #[test]
     fn lex_unterminated_comment() {
         assert_eq!(kinds("/* abc"), [COMMENT]);
