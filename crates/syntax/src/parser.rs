@@ -257,8 +257,10 @@ impl<'t> Parser<'t> {
 
     /// Enters one level of a recursive construct. Returns `false` (after
     /// reporting it once) when nesting is too deep to recurse further, so
-    /// that no input can overflow the stack. Every `true` must be paired
-    /// with [`Parser::leave`].
+    /// that the nesting the parser recurses through, and that of the tree,
+    /// stays bounded. `?:` chains enter no level: the parser takes them in
+    /// a loop, but each link still nests one level deeper in the tree.
+    /// Every `true` must be paired with [`Parser::leave`].
     pub(crate) fn enter(&mut self) -> bool {
         // The outermost level of an expression is the expression itself,
         // not nesting; see `Parser::expression`.

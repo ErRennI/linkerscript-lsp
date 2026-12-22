@@ -24,8 +24,10 @@ Options:
 
 /// The stack size of the server thread where one of
 /// [`analysis::ANALYSIS_STACK_SIZE`] cannot be had, as with strict
-/// overcommit or little address space: still far more than the deepest
-/// nesting the parser takes needs, about 4 MiB in a debug build.
+/// overcommit or little address space. In a debug build it still covers
+/// the parser's limit of 5 000 levels of nesting (about 4 MiB) and `?:`
+/// chains far longer than the 2 497 links GNU ld 2.42 takes (the analysis
+/// needs about 800 bytes per link, so about 80 000 links fit).
 const FALLBACK_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 fn main() -> ExitCode {
