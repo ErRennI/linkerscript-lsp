@@ -215,6 +215,18 @@ fn uri_to_path(uri: &lsp::Uri) -> PathBuf {
     PathBuf::from(uri.as_str())
 }
 
+/// The directories of the workspace folders that the client opened, or else
+/// of its root.
+fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+    let uris: Vec<&lsp::Uri> = match &params.workspace_folders {
+        Some(folders) if !folders.is_empty() => folders.iter().map(|f| &f.uri).collect(),
+        // Clients without workspace folders send the root.
+        #[allow(deprecated)]
+        _ => params.root_uri.iter().collect(),
+    };
+    uris.into_iter().map(uri_to_path).collect()
+}
+
 /// What a request on one file is answered from.
 struct FileQuery<'a> {
     state: &'a State,
@@ -569,6 +581,8 @@ impl LanguageServer for Backend {
         let config = Config::new(&params.capabilities);
         // The service answers a second `initialize` itself, with an error.
         let _ = self.config.set(config);
+        let roots = workspace_roots(&params);
+        self.state.write().await.analysis.set_workspace_roots(roots);
         Ok(lsp::InitializeResult {
             capabilities: capabilities(config),
             server_info: Some(lsp::ServerInfo {
@@ -1030,6 +1044,33 @@ mod tests {
             catch(|| panic!("index {index} out of range")),
             Err::<(), _>("index 3 out of range".to_string())
         );
+    }
+
+    #[test]
+    fn workspace_roots_are_the_folders_else_the_root() {
+        let params = |value: serde_json::Value| -> lsp::InitializeParams {
+            serde_json::from_value(value).unwrap()
+        };
+        let folder = |uri: &str| serde_json::json!({ "uri": uri, "name": "f" });
+        let roots = workspace_roots(&params(serde_json::json!({
+            "capabilities": {},
+            "rootUri": "file:///root",
+            "workspaceFolders": [folder("file:///a"), folder("file:///b%20c")],
+        })));
+        assert_eq!(roots, [PathBuf::from("/a"), PathBuf::from("/b c")]);
+        for folders in [serde_json::json!(null), serde_json::json!([])] {
+            let roots = workspace_roots(&params(serde_json::json!({
+                "capabilities": {},
+                "rootUri": "file:///root",
+                "workspaceFolders": folders,
+            })));
+            assert_eq!(roots, [PathBuf::from("/root")]);
+        }
+        let roots = workspace_roots(&params(serde_json::json!({
+            "capabilities": {},
+            "rootUri": null,
+        })));
+        assert_eq!(roots, Vec::<PathBuf>::new());
     }
 
     #[test]

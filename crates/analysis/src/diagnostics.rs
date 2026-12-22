@@ -203,15 +203,7 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
 /// assigned, and the link fails unless the names match no file or only
 /// patterns that match none, as `x*=1` does.
 fn assignment_as_file(root: &SyntaxNode, written: &str, range: TextRange) -> Diagnostic {
-    let op = syntax::lex(written)
-        .into_iter()
-        .scan(0usize, |start, token| {
-            let at = *start;
-            *start += usize::from(token.len);
-            Some((token.kind, at..*start))
-        })
-        .find(|(kind, _)| ASSIGN_OPS.contains(kind))
-        .map_or("=", |(_, at)| &written[at]);
+    let op = assignment_operator(written).map_or("=", |at| &written[at]);
     let names = node_covering(root, range).map_or(0, |node| {
         node.descendants()
             .filter(|n| n.kind() == SyntaxKind::INPUT_SECTION)
@@ -232,6 +224,20 @@ fn assignment_as_file(root: &SyntaxNode, written: &str, range: TextRange) -> Dia
              spaces around `{op}`, ld reads an assignment"
         ),
     }
+}
+
+/// Where the first assignment operator is in `written`, text that reads as
+/// an assignment but that GNU ld reads as file names.
+pub(crate) fn assignment_operator(written: &str) -> Option<Range<usize>> {
+    syntax::lex(written)
+        .into_iter()
+        .scan(0usize, |start, token| {
+            let at = *start;
+            *start += usize::from(token.len);
+            Some((token.kind, at..*start))
+        })
+        .find(|(kind, _)| ASSIGN_OPS.contains(kind))
+        .map(|(_, at)| at)
 }
 
 /// The assignment operators.
@@ -485,7 +491,7 @@ fn region_use(root: &SyntaxNode, r: &Ref) -> RegionUse {
 /// found, or a file that is parsed in another context than this `INCLUDE`
 /// reads it in, or a file of the closure is a fragment that no open script
 /// includes. The reason is worded to end a message.
-fn unseen_definitions(an: &Analysis, file: FileId) -> Option<String> {
+pub(crate) fn unseen_definitions(an: &Analysis, file: FileId) -> Option<String> {
     an.include_closure(file).into_iter().find_map(|f| {
         if let Some((_, path)) = an.unresolved_includes(f).into_iter().next() {
             Some(format!(

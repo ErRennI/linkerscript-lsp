@@ -1,6 +1,10 @@
 //! Fixtures for tests: script texts with an optional `$0` cursor marker.
 
+use std::cell::Cell;
+use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use crate::{Analysis, FileId, TextSize};
 
@@ -102,4 +106,92 @@ pub(crate) fn corpus() -> Vec<(String, String)> {
             (name, text)
         })
         .collect()
+}
+
+/// GNU ld with an object to link scripts with, in a directory of its own
+/// that is removed when dropped.
+pub(crate) struct Ld {
+    dir: PathBuf,
+    /// The links made so far, each in a directory of its own.
+    links: Cell<usize>,
+}
+
+impl Ld {
+    /// GNU ld with the object that `as` assembles from `source`, for the
+    /// test `test`; `None`, after a note, if `ld` is not GNU ld or `as`
+    /// cannot assemble it.
+    pub(crate) fn new(test: &str, source: &str) -> Option<Ld> {
+        let gnu = Command::new("ld")
+            .arg("--version")
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("GNU ld")
+            });
+        if !gnu {
+            eprintln!("skipped: GNU ld is not on the PATH");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("analysis-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a temporary directory");
+        let ld = Ld {
+            dir,
+            links: Cell::new(0),
+        };
+        let assembled = Command::new("as")
+            .arg("-o")
+            .arg(ld.dir.join("t.o"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok_and(|mut child| {
+                let written = child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut stdin| stdin.write_all(source.as_bytes()).is_ok());
+                child.wait().is_ok_and(|status| status.success()) && written
+            });
+        if !assembled {
+            eprintln!("skipped: `as` cannot assemble a test object");
+            return None;
+        }
+        Some(ld)
+    }
+
+    /// Links the object with the script that is the first of `files`
+    /// (paths relative to a new directory, and texts), written there; ld
+    /// runs in that directory, so that `INCLUDE`s find the files. Returns
+    /// what ld printed if the link fails.
+    pub(crate) fn link(&self, files: &[(String, String)]) -> Result<(), String> {
+        let n = self.links.get();
+        self.links.set(n + 1);
+        let dir = self.dir.join(n.to_string());
+        for (path, text) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().expect("a file in the directory")).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let out = Command::new("ld")
+            .current_dir(&dir)
+            .arg("-T")
+            .arg(&files[0].0)
+            .arg(self.dir.join("t.o"))
+            .arg("-o")
+            .arg(dir.join("a.out"))
+            .output()
+            .expect("ld runs");
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+impl Drop for Ld {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }

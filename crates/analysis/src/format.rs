@@ -27,7 +27,7 @@ use crate::{Analysis, FileId};
 
 use SyntaxKind::*;
 
-const INDENT: &str = "    ";
+pub(crate) const INDENT: &str = "    ";
 
 /// The text of `file` formatted, or `None` if it has syntax errors or
 /// invalid characters (which GNU ld skips like whitespace, and which would

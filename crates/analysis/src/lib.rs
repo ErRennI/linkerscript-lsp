@@ -77,6 +77,9 @@ pub struct Analysis {
     /// The files whose results may have changed since
     /// [`Analysis::take_changed`] last ran.
     changed: HashSet<FileId>,
+    /// The root directories of the workspace, normalized; none if they are
+    /// not known.
+    workspace_roots: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -95,6 +98,23 @@ impl Analysis {
         let (id, affected) = self.workspace.set_file(path, text);
         self.invalidate(affected);
         id
+    }
+
+    /// Sets the root directories of the workspace. A quick fix edits a file
+    /// other than the one it is asked for only if the file is in one of
+    /// them; with none, the roots are not known, and it may edit any file.
+    pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
+        self.workspace_roots = roots
+            .iter()
+            .map(|root| workspace::normalize(root))
+            .collect();
+    }
+
+    /// Whether `file` is in a root directory of the workspace, or the roots
+    /// are not known.
+    pub(crate) fn in_workspace(&self, file: FileId) -> bool {
+        let path = self.file_path(file);
+        self.workspace_roots.is_empty() || self.workspace_roots.iter().any(|r| path.starts_with(r))
     }
 
     /// Forgets the text given for `file`. If another file still includes

@@ -1,7 +1,12 @@
 //! Quick fixes.
 
-use crate::test_utils::{fixture, multi_fixture};
-use crate::{code_actions, diagnostics, CodeAction, TextRange, TextSize};
+use std::path::PathBuf;
+
+use crate::test_utils::{fixture, multi_fixture, Ld};
+use crate::{
+    code_actions, diagnostics, format, Analysis, CodeAction, FileEdit, FileId, Severity, TextRange,
+    TextSize,
+};
 
 /// The quick fixes anywhere in `text`.
 fn actions(text: &str) -> Vec<CodeAction> {
@@ -17,6 +22,19 @@ fn titles(actions: &[CodeAction]) -> Vec<&str> {
     actions.iter().map(|a| a.title.as_str()).collect()
 }
 
+/// The kind of a fix titled `title`: its title up to the first name.
+fn kind(title: &str) -> &str {
+    title.split('`').next().unwrap_or(title)
+}
+
+/// The titles of the "Change to" fixes of `actions`.
+fn change_titles(actions: &[CodeAction]) -> Vec<&str> {
+    titles(actions)
+        .into_iter()
+        .filter(|t| kind(t) == "Change to ")
+        .collect()
+}
+
 /// `text` with the only edit of `action` made.
 fn apply(text: &str, action: &CodeAction) -> String {
     let [edit] = action.edits.as_slice() else {
@@ -27,11 +45,14 @@ fn apply(text: &str, action: &CodeAction) -> String {
     text
 }
 
-/// The only fix of `text`: it is titled `title`, and making it gives
-/// `fixed`, which has no diagnostic.
+/// The only fix of its kind of `text`: it is titled `title`, and making it
+/// gives `fixed`, which has no diagnostic.
 #[track_caller]
 fn assert_fix(text: &str, title: &str, fixed: &str) {
-    let found = actions(text);
+    let found: Vec<CodeAction> = actions(text)
+        .into_iter()
+        .filter(|a| kind(&a.title) == kind(title))
+        .collect();
     assert_eq!(titles(&found), [title], "{text:?}");
     let got = apply(text, &found[0]);
     assert_eq!(got, fixed);
@@ -55,7 +76,7 @@ fn did_you_mean_region() {
 #[test]
 fn no_suggestion_when_far() {
     let text = "MEMORY { RAM : o = 0, l = 1 } SECTIONS { .t : {} >XYZQ }";
-    assert_eq!(titles(&actions(text)), Vec::<&str>::new());
+    assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
 }
 
 #[test]
@@ -98,7 +119,7 @@ fn at_most_three_suggestions_by_distance_then_name() {
     }
     SECTIONS { .t : {} >region_x }";
     assert_eq!(
-        titles(&actions(text)),
+        change_titles(&actions(text)),
         [
             "Change to `region_a`",
             "Change to `region_x1`",
@@ -117,8 +138,10 @@ fn a_distance_over_a_third_of_the_length_is_too_far() {
     );
     // Characters count, not bytes.
     assert_eq!(
-        actions("MEMORY { \"ğğğ\" : o = 0, l = 1 } x = ORIGIN(\"ğab\");"),
-        []
+        change_titles(&actions(
+            "MEMORY { \"ğğğ\" : o = 0, l = 1 } x = ORIGIN(\"ğab\");"
+        )),
+        Vec::<&str>::new()
     );
 }
 
@@ -144,10 +167,9 @@ fn a_name_that_needs_quotes_gets_them() {
 fn the_definition_around_the_use_is_not_suggested() {
     assert_eq!(actions("count = counts + 1;"), []);
     assert_eq!(
-        actions("MEMORY { RAM : o = 0, l = 1 } REGION_ALIAS(\"RAM1\", RAM2)")
-            .iter()
-            .map(|a| a.title.clone())
-            .collect::<Vec<_>>(),
+        change_titles(&actions(
+            "MEMORY { RAM : o = 0, l = 1 } REGION_ALIAS(\"RAM1\", RAM2)"
+        )),
         ["Change to `RAM`"]
     );
 }
@@ -163,7 +185,10 @@ fn dot_and_discard_are_not_suggested() {
 
 #[test]
 fn glued_names_get_no_change_to() {
-    assert_eq!(actions("y = 8; y2 = 1; x = y/2;"), []);
+    assert_eq!(
+        change_titles(&actions("y = 8; y2 = 1; x = y/2;")),
+        Vec::<&str>::new()
+    );
 }
 
 #[test]
@@ -178,7 +203,8 @@ fn only_actions_of_diagnostics_in_the_range() {
         (TextRange::empty(at(".b")), 0),
         (TextRange::new(at("RAN"), at("RAMM") + TextSize::from(1)), 2),
     ] {
-        assert_eq!(code_actions(&an, file, range).len(), expected, "{range:?}");
+        let found = code_actions(&an, file, range);
+        assert_eq!(change_titles(&found).len(), expected, "{range:?}");
     }
 }
 
@@ -197,7 +223,7 @@ MEMORY { RAM : o = 0, l = 1 }
         file,
         TextRange::up_to(TextSize::of(an.file_text(file))),
     );
-    assert_eq!(titles(&found), ["Change to `RAM`"]);
+    assert_eq!(change_titles(&found), ["Change to `RAM`"]);
     assert_eq!(found[0].edits[0].file, file);
 }
 
@@ -348,4 +374,841 @@ fn names_ld_reads_whole_stay_unquoted() {
         "Change to `RAM-2`",
         "MEMORY { RAM-2 : o = 0, l = 1 } SECTIONS { .t : {} >RAM-2 }",
     );
+}
+
+/// The texts of the files of `an` that `action` edits, with its edits
+/// made.
+fn edited(an: &Analysis, action: &CodeAction) -> Vec<(FileId, String)> {
+    let mut files: Vec<FileId> = action.edits.iter().map(|e| e.file).collect();
+    files.sort_by_key(|&f| an.file_path(f).to_path_buf());
+    files.dedup();
+    files
+        .into_iter()
+        .map(|file| {
+            let mut edits: Vec<&FileEdit> =
+                action.edits.iter().filter(|e| e.file == file).collect();
+            edits.sort_by_key(|e| std::cmp::Reverse(e.range.start()));
+            let mut text = an.file_text(file).to_string();
+            for edit in edits {
+                text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
+            }
+            (file, text)
+        })
+        .collect()
+}
+
+/// The fix titled `title` among those of the diagnostics of `file`.
+#[track_caller]
+fn find_fix(an: &Analysis, file: FileId, title: &str) -> CodeAction {
+    let found = code_actions(an, file, TextRange::up_to(TextSize::of(an.file_text(file))));
+    let mut matching = found.iter().filter(|a| a.title == title);
+    let action = matching
+        .next()
+        .unwrap_or_else(|| panic!("no {title:?} in {:?}", titles(&found)));
+    assert!(matching.next().is_none(), "{title:?} twice");
+    action.clone()
+}
+
+/// The fix titled `title` of `text` edits it only, into `fixed`, which
+/// has no diagnostic.
+#[track_caller]
+fn assert_edit(text: &str, title: &str, fixed: &str) {
+    assert_edit_leaving(text, title, fixed, &[]);
+}
+
+/// The fix titled `title` of `text` edits it only, into `fixed`, which
+/// has no diagnostics but those with the codes `left`.
+#[track_caller]
+fn assert_edit_leaving(text: &str, title: &str, fixed: &str, left: &[&str]) {
+    let (an, file, _) = fixture(text);
+    let action = find_fix(&an, file, title);
+    assert_eq!(
+        edited(&an, &action),
+        [(file, fixed.to_string())],
+        "{text:?}"
+    );
+    let (an, file, _) = fixture(fixed);
+    let codes: Vec<&str> = diagnostics(&an, file).iter().map(|d| d.code).collect();
+    assert_eq!(codes, left, "{fixed:?}");
+}
+
+/// The titles of the fixes of `text` that are not "Change to".
+fn other_titles(text: &str) -> Vec<String> {
+    actions(text)
+        .into_iter()
+        .map(|a| a.title)
+        .filter(|t| kind(t) != "Change to ")
+        .collect()
+}
+
+// Add to MEMORY
+
+#[test]
+fn add_region_at_the_end_of_memory() {
+    let text = "MEMORY\n{\n    RAM : ORIGIN = 0, LENGTH = 1K\n}\nSECTIONS\n{\n    .t : { *(.t) } >CCM\n}\n";
+    let (an, file, _) = fixture(text);
+    let action = find_fix(&an, file, "Add `CCM` to MEMORY");
+    assert_eq!(action.diagnostic_code, "undefined-region");
+    assert_eq!(&text[action.diagnostic_range], "CCM");
+    let at = TextSize::try_from(text.find("}\nSECTIONS").unwrap()).unwrap();
+    assert_eq!(
+        action.edits,
+        [FileEdit {
+            file,
+            range: TextRange::empty(at),
+            new_text: "    CCM : ORIGIN = 0, LENGTH = 0\n".to_string(),
+        }]
+    );
+    assert_edit(
+        text,
+        "Add `CCM` to MEMORY",
+        "MEMORY\n{\n    RAM : ORIGIN = 0, LENGTH = 1K\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n\
+         SECTIONS\n{\n    .t : { *(.t) } >CCM\n}\n",
+    );
+}
+
+#[test]
+fn add_region_to_a_memory_block_on_one_line() {
+    for (memory, fixed) in [
+        (
+            "MEMORY { RAM : o = 0, l = 1 }",
+            "MEMORY { RAM : o = 0, l = 1\n    CCM : ORIGIN = 0, LENGTH = 0\n}",
+        ),
+        ("MEMORY {}", "MEMORY {\n    CCM : ORIGIN = 0, LENGTH = 0\n}"),
+        (
+            "MEMORY { }",
+            "MEMORY {\n    CCM : ORIGIN = 0, LENGTH = 0\n}",
+        ),
+        (
+            "MEMORY\n{\n    RAM : o = 0, l = 1 /* main */ }",
+            "MEMORY\n{\n    RAM : o = 0, l = 1 /* main */\n    CCM : ORIGIN = 0, LENGTH = 0\n}",
+        ),
+    ] {
+        let uses = " SECTIONS { .t : {} >CCM }";
+        assert_edit(
+            &format!("{memory}{uses}"),
+            "Add `CCM` to MEMORY",
+            &format!("{fixed}{uses}"),
+        );
+    }
+}
+
+#[test]
+fn add_region_keeps_the_line_ending_of_the_file() {
+    assert_edit(
+        "MEMORY\r\n{\r\n    RAM : ORIGIN = 0, LENGTH = 1K\r\n}\r\nSECTIONS { .t : {} >CCM }\r\n",
+        "Add `CCM` to MEMORY",
+        "MEMORY\r\n{\r\n    RAM : ORIGIN = 0, LENGTH = 1K\r\n    CCM : ORIGIN = 0, LENGTH = 0\r\n}\r\n\
+         SECTIONS { .t : {} >CCM }\r\n",
+    );
+    assert_edit(
+        "MEMORY { } SECTIONS\r\n{\r\n    .t : {} >CCM\r\n}\r\n",
+        "Add `CCM` to MEMORY",
+        "MEMORY {\r\n    CCM : ORIGIN = 0, LENGTH = 0\r\n} SECTIONS\r\n{\r\n    .t : {} >CCM\r\n}\r\n",
+    );
+}
+
+#[test]
+fn add_region_quotes_the_names_that_need_it() {
+    let memory = "MEMORY { RAM : o = 0, l = 1 }\n";
+    let line = |name: &str| {
+        format!("MEMORY {{ RAM : o = 0, l = 1\n    {name} : ORIGIN = 0, LENGTH = 0\n}}\n")
+    };
+    for (uses, title, name) in [
+        (
+            "SECTIONS { .t : {} >\"CC RAM\" }",
+            "Add `CC RAM` to MEMORY",
+            "\"CC RAM\"",
+        ),
+        // Quoted where it is used, quoted where it is defined.
+        ("x = ORIGIN(\"CCM\");", "Add `CCM` to MEMORY", "\"CCM\""),
+        (
+            "SECTIONS { .t : {} >RAM-2 }",
+            "Add `RAM-2` to MEMORY",
+            "RAM-2",
+        ),
+        ("x = LENGTH(RAM-2);", "Add `RAM-2` to MEMORY", "RAM-2"),
+        (
+            "SECTIONS { .t : {} AT>ROM2 }",
+            "Add `ROM2` to MEMORY",
+            "ROM2",
+        ),
+    ] {
+        assert_edit(
+            &format!("{memory}{uses}"),
+            title,
+            &format!("{}{uses}", line(name)),
+        );
+    }
+}
+
+#[test]
+fn add_region_makes_a_memory_block_after_leading_comments() {
+    let block = "MEMORY\n{\n    RAM : ORIGIN = 0, LENGTH = 0\n}\n";
+    let uses = "SECTIONS\n{\n    .t : {} >RAM\n}\n";
+    for (before, after) in [
+        (String::new(), format!("{block}\n")),
+        ("\n\n".to_string(), format!("{block}\n")),
+        (
+            "/* Firmware. */\n".to_string(),
+            format!("/* Firmware. */\n\n{block}\n"),
+        ),
+        ("/* a */ ".to_string(), format!("/* a */\n\n{block}\n")),
+        (
+            "/* a */\n\n# b\n\n\n".to_string(),
+            format!("/* a */\n\n# b\n\n{block}\n"),
+        ),
+        // After a byte order mark, which ld warns about.
+        ("\u{feff}".to_string(), format!("\u{feff}{block}\n")),
+        (
+            "\u{feff}/* a */\n".to_string(),
+            format!("\u{feff}/* a */\n\n{block}\n"),
+        ),
+    ] {
+        let left: &[&str] = if before.starts_with('\u{feff}') {
+            &["invalid-character"]
+        } else {
+            &[]
+        };
+        assert_edit_leaving(
+            &format!("{before}{uses}"),
+            "Add `RAM` to MEMORY",
+            &format!("{after}{uses}"),
+            left,
+        );
+    }
+    // A character that ld skips stays after the comments.
+    assert_edit_leaving(
+        "/* a */\n\u{1}\nx = ORIGIN(RAM);",
+        "Add `RAM` to MEMORY",
+        &format!("/* a */\n\n{block}\n\u{1}\nx = ORIGIN(RAM);"),
+        &["invalid-character"],
+    );
+    // A file of comments and the use.
+    assert_edit(
+        "/* a */\nx = ORIGIN(RAM);",
+        "Add `RAM` to MEMORY",
+        &format!("/* a */\n\n{block}\nx = ORIGIN(RAM);"),
+    );
+    assert_edit(
+        "/* a */\r\nSECTIONS { .t : {} >RAM }\r\n",
+        "Add `RAM` to MEMORY",
+        "/* a */\r\n\r\nMEMORY\r\n{\r\n    RAM : ORIGIN = 0, LENGTH = 0\r\n}\r\n\r\nSECTIONS { .t : {} >RAM }\r\n",
+    );
+}
+
+#[test]
+fn add_region_to_the_first_memory_block_ld_reads() {
+    // The block of this file, then the first that ld reads.
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+INCLUDE b.ld
+MEMORY { RAM : o = 0, l = 1 }
+SECTIONS { .t : {} >CCM }
+//- /b.ld
+MEMORY { ROM : o = 0, l = 1 }
+",
+    );
+    let action = find_fix(&an, file, "Add `CCM` to MEMORY");
+    assert_eq!(action.edits[0].file, file);
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+SECTIONS { .t : {} >CCM }
+INCLUDE b.ld
+INCLUDE a.ld
+//- /a.ld
+MEMORY { RAM : o = 0, l = 1 }
+//- /b.ld
+INCLUDE c.ld
+//- /c.ld
+MEMORY { ROM : o = 0, l = 1 }
+",
+    );
+    let action = find_fix(&an, file, "Add `CCM` to MEMORY");
+    let c = an
+        .file_for_path(std::path::Path::new("/fixture/c.ld"))
+        .unwrap();
+    assert_eq!(
+        edited(&an, &action),
+        [(
+            c,
+            "MEMORY { ROM : o = 0, l = 1\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n".to_string()
+        )]
+    );
+}
+
+#[test]
+fn add_region_to_a_memory_block_that_includes_the_regions() {
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+MEMORY
+{
+    INCLUDE regions.ld
+}
+SECTIONS { .t : {} >CCM }
+//- /regions.ld
+RAM : ORIGIN = 0, LENGTH = 1K
+",
+    );
+    let action = find_fix(&an, file, "Add `CCM` to MEMORY");
+    assert_eq!(
+        edited(&an, &action),
+        [(
+            file,
+            "MEMORY\n{\n    INCLUDE regions.ld\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n\
+             SECTIONS { .t : {} >CCM }\n"
+                .to_string()
+        )]
+    );
+}
+
+#[test]
+fn add_region_not_to_a_file_read_twice() {
+    for fixture_text in [
+        "//- /main.ld
+INCLUDE mem.ld
+INCLUDE mem.ld
+SECTIONS { .t : {} >CCM }
+//- /mem.ld
+MEMORY { RAM : o = 0, l = 1 }
+",
+        // Read twice through the file that includes it.
+        "//- /main.ld
+INCLUDE a.ld
+INCLUDE a.ld
+SECTIONS { .t : {} >CCM }
+//- /a.ld
+INCLUDE mem.ld
+//- /mem.ld
+MEMORY { }
+",
+        // The first file with a MEMORY block is read twice: the next one is
+        // not taken instead.
+        "//- /main.ld
+INCLUDE mem.ld
+INCLUDE other.ld
+INCLUDE mem.ld
+SECTIONS { .t : {} >CCM }
+//- /mem.ld
+MEMORY { RAM : o = 0, l = 1 }
+//- /other.ld
+MEMORY { ROM : o = 0, l = 1 }
+",
+        // This file, read twice by the script that includes it.
+        "//- /sections.ld
+SECTIONS { .t : {} >CCM }
+//- /main.ld
+INCLUDE sections.ld
+INCLUDE sections.ld
+",
+    ] {
+        let (an, file) = multi_fixture(fixture_text);
+        let found = code_actions(
+            &an,
+            file,
+            TextRange::up_to(TextSize::of(an.file_text(file))),
+        );
+        assert_eq!(titles(&found), Vec::<&str>::new(), "{fixture_text}");
+    }
+}
+
+#[test]
+fn add_region_stays_in_the_workspace() {
+    let text = "//- /project/main.ld
+INCLUDE ../mem.ld
+INCLUDE other.ld
+SECTIONS { .t : {} >CCM }
+//- /mem.ld
+MEMORY { RAM : o = 0, l = 1 }
+//- /project/other.ld
+MEMORY { ROM : o = 0, l = 1 }
+";
+    let (mut an, file) = multi_fixture(text);
+    let mem = an
+        .file_for_path(std::path::Path::new("/fixture/mem.ld"))
+        .unwrap();
+    let all = TextRange::up_to(TextSize::of(an.file_text(file)));
+    let targets = |an: &Analysis| -> Vec<FileId> {
+        code_actions(an, file, all)
+            .iter()
+            .flat_map(|a| a.edits.iter().map(|e| e.file))
+            .collect()
+    };
+    // With no root known, any file.
+    assert_eq!(targets(&an), [mem]);
+    an.set_workspace_roots(vec![PathBuf::from("/fixture")]);
+    assert_eq!(targets(&an), [mem]);
+    // The first file with a MEMORY block is outside the workspace: the
+    // next one is not taken instead.
+    an.set_workspace_roots(vec![
+        PathBuf::from("/other"),
+        PathBuf::from("/fixture/project/"),
+    ]);
+    assert_eq!(targets(&an), Vec::<FileId>::new());
+    // This file is edited wherever it is.
+    let (mut an, file) =
+        multi_fixture("//- /main.ld\nMEMORY { RAM : o = 0, l = 1 }\nSECTIONS { .t : {} >CCM }\n");
+    an.set_workspace_roots(vec![PathBuf::from("/elsewhere")]);
+    let all = TextRange::up_to(TextSize::of(an.file_text(file)));
+    assert_eq!(
+        titles(&code_actions(&an, file, all)),
+        ["Add `CCM` to MEMORY"]
+    );
+}
+
+#[test]
+fn add_region_only_before_a_region_alias_of_it() {
+    // GNU ld (2.42) stops at a `REGION_ALIAS` of a region it has not read
+    // yet: "memory region `CCM' for alias `A' does not exist".
+    for text in [
+        "REGION_ALIAS(\"A\", CCM)\nMEMORY { RAM : o = 0, l = 1 }\n",
+        "SECTIONS { .t : {} >CCM }\nREGION_ALIAS(\"A\", CCM)\nMEMORY { RAM : o = 0, l = 1 }\n",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+    let (an, file) = multi_fixture(
+        "//- /main.ld
+REGION_ALIAS(\"A\", CCM)
+INCLUDE mem.ld
+//- /mem.ld
+MEMORY { RAM : o = 0, l = 1 }
+",
+    );
+    let all = TextRange::up_to(TextSize::of(an.file_text(file)));
+    assert_eq!(titles(&code_actions(&an, file, all)), Vec::<&str>::new());
+    // Before it, it is.
+    assert_edit(
+        "MEMORY { RAM : o = 0, l = 1 }\nREGION_ALIAS(\"A\", CCM)\n",
+        "Add `CCM` to MEMORY",
+        "MEMORY { RAM : o = 0, l = 1\n    CCM : ORIGIN = 0, LENGTH = 0\n}\nREGION_ALIAS(\"A\", CCM)\n",
+    );
+    assert_edit(
+        "REGION_ALIAS(\"A\", CCM)\n",
+        "Add `CCM` to MEMORY",
+        "MEMORY\n{\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n\nREGION_ALIAS(\"A\", CCM)\n",
+    );
+}
+
+#[test]
+fn add_region_only_before_a_memory_region_that_uses_it() {
+    // In a memory region, GNU ld (2.42) reads `ORIGIN(CCM)` as 0 and
+    // `LENGTH(CCM)` as the largest length if it has not read `CCM` yet,
+    // without a warning.
+    for text in [
+        "MEMORY { R : ORIGIN = ORIGIN(CCM), LENGTH = 1K }\n",
+        "MEMORY { R : ORIGIN = 0, LENGTH = LENGTH(CCM) }\n",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+    assert_edit(
+        "MEMORY { R : ORIGIN = 4K, LENGTH = 1K }\nMEMORY { Q : ORIGIN = ORIGIN(CCM), LENGTH = 1K }\n",
+        "Add `CCM` to MEMORY",
+        "MEMORY { R : ORIGIN = 4K, LENGTH = 1K\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n\
+         MEMORY { Q : ORIGIN = ORIGIN(CCM), LENGTH = 1K }\n",
+    );
+    // A use outside MEMORY gets the region that ld reads after it.
+    assert_edit(
+        "x = ORIGIN(CCM);\nMEMORY { R : ORIGIN = 0, LENGTH = 1K }\n",
+        "Add `CCM` to MEMORY",
+        "x = ORIGIN(CCM);\nMEMORY { R : ORIGIN = 0, LENGTH = 1K\n    CCM : ORIGIN = 0, LENGTH = 0\n}\n",
+    );
+}
+
+#[test]
+fn add_region_not_where_its_definition_may_be_unseen() {
+    // In a file that was not found, or in the script that includes this
+    // fragment.
+    for text in [
+        "INCLUDE missing.ld\nMEMORY { RAM : o = 0, l = 1 }\nSECTIONS { .t : {} >CCM }\n",
+        ".t : {} >CCM\n",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+    // A fragment gets no MEMORY block of its own.
+    let (an, file) = multi_fixture(
+        "//- /body.ld
+.t : {} >CCM
+//- /main.ld
+SECTIONS { INCLUDE body.ld }
+",
+    );
+    let all = TextRange::up_to(TextSize::of(an.file_text(file)));
+    assert_eq!(titles(&code_actions(&an, file, all)), Vec::<&str>::new());
+}
+
+// glued-comma
+
+#[test]
+fn remove_a_glued_comma() {
+    for (text, fixed) in [
+        ("*(.a, .b)", "*(.a .b)"),
+        ("*(.a,)", "*(.a)"),
+        ("KEEP(*(.a, .b))", "KEEP(*(.a .b))"),
+        ("*(SORT(.a,) .b)", "*(SORT(.a) .b)"),
+        (
+            "*(EXCLUDE_FILE(a.o, b.o) .t)",
+            "*(EXCLUDE_FILE(a.o b.o) .t)",
+        ),
+        (
+            "EXCLUDE_FILE(a.o, b.o) *(.t)",
+            "EXCLUDE_FILE(a.o b.o) *(.t)",
+        ),
+        ("*, (.t)", "* (.t)"),
+        ("x.*,(.t)", "x.*(.t)"),
+    ] {
+        let wrap = |body: &str| format!("SECTIONS {{ .o : {{ {body} }} }}");
+        let text = wrap(text);
+        // A comma glued to the pattern before it stays in it with a space
+        // after it, and one alone is a pattern of its own for ld.
+        assert_eq!(titles(&actions(&text)), ["Remove the comma"], "{text}");
+        assert_edit(&text, "Remove the comma", &wrap(fixed));
+    }
+}
+
+#[test]
+fn no_fix_for_a_glued_comma_ld_rejects_either_way() {
+    // ld takes one pattern in `SORT(...)`: it stops with a syntax error at
+    // `SORT(.a, .b)` and at `SORT(.a .b)`.
+    assert_eq!(actions("SECTIONS { .o : { *(SORT(.a, .b)) } }"), []);
+}
+
+// glued-operator
+
+#[test]
+fn add_spaces_around_glued_slashes() {
+    for (text, fixed) in [
+        ("y = 8; x = y/2;", "y = 8; x = y / 2;"),
+        (
+            "a = 1; b = 2; c = 3; x = a/b/c;",
+            "a = 1; b = 2; c = 3; x = a / b / c;",
+        ),
+        ("x = ./2;", "x = . / 2;"),
+        ("y = 8; x = y/0x10;", "y = 8; x = y / 0x10;"),
+        ("y = 8; x = y/4K;", "y = 8; x = y / 4K;"),
+        // A number with a base suffix, as ld reads it.
+        ("y = 8; x = y/10x;", "y = 8; x = y / 10x;"),
+        // A complement after the slash.
+        ("a = 1; b = 2; x = a/~b;", "a = 1; b = 2; x = a / ~b;"),
+        // A name that ends in the slash, read up to what follows.
+        ("y = 8; x = y/ 2;", "y = 8; x = y / 2;"),
+        ("y = 8; x = y/-1;", "y = 8; x = y / -1;"),
+        ("y = 8; x = y/(2);", "y = 8; x = y / (2);"),
+        ("y = 8; x = y/MAX(1, 2);", "y = 8; x = y / MAX(1, 2);"),
+        (
+            "base = 8; MEMORY { R : ORIGIN = base/2, LENGTH = 1K }",
+            "base = 8; MEMORY { R : ORIGIN = base / 2, LENGTH = 1K }",
+        ),
+        (
+            "y = 8; SECTIONS { .t y/2 : { *(.t) } }",
+            "y = 8; SECTIONS { .t y / 2 : { *(.t) } }",
+        ),
+    ] {
+        assert_edit(text, "Add spaces around `/`", fixed);
+    }
+}
+
+#[test]
+fn no_spaces_where_ld_would_reject_them() {
+    // `~` is only a prefix operator for ld: `a ~ b` and `a ~b` are syntax
+    // errors. A name that does not read as an operand after the slash, or
+    // nothing that does after a name ending in it, would be one too.
+    for text in [
+        "a = 1; b = 2; x = a~b;",
+        "a = 1; b = 2; c = 3; x = a/b~c;",
+        "a = 1; x = a~;",
+        "y = 8; x = y/*2;",
+        "y = 8; x = y/;",
+        "y = 8; x = y//2;",
+        "y = 8; x = y/2q;",
+        "y = 8; x = y/abs(2);",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+}
+
+// assignment-as-file
+
+#[test]
+fn add_spaces_around_an_assignment_read_as_files() {
+    for (body, title, fixed) in [
+        ("_etext=.;", "Add spaces around `=`", "_etext = .;"),
+        ("x=1;", "Add spaces around `=`", "x = 1;"),
+        ("x =1;", "Add spaces around `=`", "x = 1;"),
+        ("x= 1;", "Add spaces around `=`", "x = 1;"),
+        (". =ALIGN(4);", "Add spaces around `=`", ". = ALIGN(4);"),
+        ("x+=1;", "Add spaces around `+=`", "x += 1;"),
+        ("x*=1;", "Add spaces around `*=`", "x *= 1;"),
+        ("*(.t) x-=1;", "Add spaces around `-=`", "*(.t) x -= 1;"),
+    ] {
+        let wrap = |body: &str| format!("x = 0; SECTIONS {{ .t : {{ {body} }} }}");
+        let text = wrap(body);
+        assert_eq!(titles(&actions(&text)), [title], "{text}");
+        assert_edit(&text, title, &wrap(fixed));
+    }
+    assert_edit(
+        "SECTIONS { OVERLAY : { .o { x=1; } } }",
+        "Add spaces around `=`",
+        "SECTIONS { OVERLAY : { .o { x = 1; } } }",
+    );
+}
+
+/// The object that [`every_quick_fix_resolves_its_diagnostic`] links the
+/// fixed scripts with: code with an entry point, and data in `.data`, `.a`
+/// and `.b`.
+const OBJECT: &str =
+    ".text\n.globl _start\n_start: nop\n.data\n.long 1\n.section .a,\"aw\"\n.long 2\n.section .b,\"aw\"\n.long 3\n";
+
+/// Scripts with one diagnostic each that a quick fix is offered for (the
+/// first file is the script), and the titles of the fixes of the first
+/// file. The fixed scripts link with GNU ld 2.42; a region added to MEMORY
+/// is empty (a section placed in it would overflow its length 0).
+const QUICK_FIX_FIXTURES: &[(&str, &[&str])] = &[
+    (
+        "//- /main.ld
+MEMORY
+{
+    ROM : ORIGIN = 0x1000, LENGTH = 0x1000
+}
+SECTIONS
+{
+    .text : { *(.text) } >ROM
+    .data : { *(.data) *(.a) *(.b) } >ROM
+    .x : { *(.nosuch) } >RON
+}
+",
+        &["Change to `ROM`", "Add `RON` to MEMORY"],
+    ),
+    (
+        "//- /main.ld
+INCLUDE mem.ld
+SECTIONS
+{
+    .text : { *(.text) } >ROM
+    .data : { *(.data) *(.a) *(.b) } >ROM
+    .x : { *(.nosuch) } >CCM
+}
+//- /mem.ld
+MEMORY
+{
+    ROM : ORIGIN = 0x1000, LENGTH = 0x1000
+}
+",
+        &["Add `CCM` to MEMORY"],
+    ),
+    (
+        "//- /main.ld
+/* No MEMORY yet. */
+SECTIONS
+{
+    /DISCARD/ : { *(.text) *(.data) *(.a) *(.b) }
+    .x : { *(.nosuch) } >CCM
+}
+",
+        &["Add `CCM` to MEMORY"],
+    ),
+    (
+        "//- /main.ld
+MEMORY { ROM : ORIGIN = 0x1000, LENGTH = 0x1000 }
+REGION_ALIAS(\"TEXT\", \"CC RAM\")
+SECTIONS
+{
+    .text : { *(.text) } >ROM
+    .data : { *(.data) *(.a) *(.b) } >ROM
+    .x : { *(.nosuch) } >TEXT
+}
+",
+        &["Add `CC RAM` to MEMORY"],
+    ),
+    (
+        "//- /main.ld
+MEMORY { ROM : ORIGIN = 0x1000, LENGTH = 0x1000 }
+MEMORY { RAM : ORIGIN = ORIGIN(CCM) + 0x8000, LENGTH = 0x1000 }
+SECTIONS { .text : { *(.text) } >ROM .data : { *(.data) *(.a) *(.b) } >RAM }
+",
+        &["Add `CCM` to MEMORY"],
+    ),
+    (
+        "//- /main.ld
+PHDRS { text PT_LOAD; }
+SECTIONS { .text : { *(.text) } :txt .data : { *(.data) *(.a) *(.b) } :text }
+",
+        &["Change to `text`"],
+    ),
+    (
+        "//- /main.ld\n_stack_top = 8;\nx = _stack_tpo;\n",
+        &["Change to `_stack_top`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data) } x = SIZEOF(.dat); }\n",
+        &["Change to `.data`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data, .a) *(.b) } }\n",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { KEEP(*(.data, .a)) } }\n",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(SORT(.a,) .data) } }\n",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld
+SECTIONS { .text : { *(.text) } .data : { *(EXCLUDE_FILE(a.o, b.o) .data) } }
+",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { EXCLUDE_FILE(a.o, b.o) *(.data) } }\n",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *, (.data) } }\n",
+        &["Remove the comma"],
+    ),
+    (
+        "//- /main.ld\ny = 8;\nx = y/2;\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\ny = 8;\nx = y/ 2;\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\na = 64;\nb = 4;\nc = 2;\nx = a/b/c;\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\ny = 8;\nx = y/-1;\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\na = 64;\nb = 0xf0;\nx = a/~b;\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\ny = 8;\nx = y/MAX(1, 2);\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld
+base = 0x2000;
+MEMORY { RAM : ORIGIN = base/2, LENGTH = 0x1000 }
+SECTIONS { .text : { *(.text) } >RAM .data : { *(.data) *(.a) *(.b) } >RAM }
+",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\ny = 0x2000;\nSECTIONS { .text y/2 : { *(.text) } }\n",
+        &["Add spaces around `/`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) _etext=.; } }\n",
+        &["Add spaces around `=`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) x =1; } }\n",
+        &["Add spaces around `=`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) x= 1; } }\n",
+        &["Add spaces around `=`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) . =ALIGN(16); } }\n",
+        &["Add spaces around `=`"],
+    ),
+    (
+        "//- /main.ld\nx = 2;\nSECTIONS { .text : { *(.text) x+=1; } }\n",
+        &["Add spaces around `+=`"],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { OVERLAY : { .o1 { *(.a) x=1; } .o2 { *(.b) } } }\n",
+        &["Add spaces around `=`"],
+    ),
+];
+
+/// `(path, code, message)` of the errors in the files of `an`.
+fn errors(an: &Analysis) -> Vec<(PathBuf, &'static str, String)> {
+    an.files()
+        .into_iter()
+        .flat_map(|f| {
+            diagnostics(an, f)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(move |d| (an.file_path(f).to_path_buf(), d.code, d.message))
+        })
+        .collect()
+}
+
+#[test]
+fn every_quick_fix_resolves_its_diagnostic() {
+    let ld = Ld::new("quick-fixes", OBJECT);
+    // Each fixture as written, and with CRLF line endings.
+    let fixtures = QUICK_FIX_FIXTURES.iter().flat_map(|&(text, titles)| {
+        [
+            (text.to_string(), titles),
+            (text.replace('\n', "\r\n"), titles),
+        ]
+    });
+    for (text, expected) in fixtures {
+        let (an, file) = multi_fixture(&text);
+        let found = code_actions(
+            &an,
+            file,
+            TextRange::up_to(TextSize::of(an.file_text(file))),
+        );
+        assert_eq!(titles(&found), expected, "{text}");
+        let errors_before = errors(&an);
+        for action in &found {
+            let what = format!("{:?} in\n{text}", action.title);
+            let changed = edited(&an, action);
+            // The analysis of the fixed files.
+            let mut fixed = Analysis::default();
+            let mut files = Vec::new();
+            for f in an.files() {
+                let text = changed
+                    .iter()
+                    .find(|(c, _)| *c == f)
+                    .map_or(an.file_text(f), |(_, text)| text.as_str());
+                let path = an.file_path(f).to_path_buf();
+                let relative = path.strip_prefix("/fixture").unwrap().to_path_buf();
+                files.push((relative.display().to_string(), text.to_string()));
+                fixed.set_file(path, text.to_string());
+            }
+            let main = fixed.file_for_path(an.file_path(file)).unwrap();
+            let count = |an: &Analysis, file| {
+                diagnostics(an, file)
+                    .iter()
+                    .filter(|d| d.code == action.diagnostic_code)
+                    .count()
+            };
+            assert!(
+                count(&fixed, main) < count(&an, file),
+                "{what}: {:#?}",
+                diagnostics(&fixed, main)
+            );
+            for error in errors(&fixed) {
+                assert!(
+                    errors_before.contains(&error),
+                    "{what}: new error {error:?}"
+                );
+            }
+            if let Some(ld) = &ld {
+                if let Err(message) = ld.link(&files) {
+                    panic!("{what}: ld fails:\n{message}");
+                }
+            }
+            // The fixed files format, and their formatting is stable.
+            for (f, _) in &changed {
+                let path = an.file_path(*f).to_path_buf();
+                let f = fixed.file_for_path(&path).unwrap();
+                let once = format(&fixed, f).unwrap_or_else(|| panic!("{what}: no format"));
+                fixed.set_file(path, once.clone());
+                assert_eq!(format(&fixed, f), Some(once), "{what}");
+            }
+        }
+    }
 }

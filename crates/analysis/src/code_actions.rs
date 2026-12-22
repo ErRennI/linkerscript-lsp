@@ -1,14 +1,22 @@
 //! Quick fixes for the diagnostics of a file. Each fix removes the
-//! diagnostic it is offered for.
+//! diagnostic it is offered for, and makes the text read, for GNU ld
+//! (2.42), as what was evidently meant; where that cannot be told, or ld
+//! would not read the fixed text either, none is offered.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use syntax::ast::{AstNode, CallExpr};
-use syntax::{lex, SyntaxKind, TextRange};
+use syntax::{lex, FragmentKind, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
-use crate::diagnostics::{diagnostics, node_covering, read_order, roots, Diagnostic};
+use crate::diagnostics::{
+    assignment_operator, diagnostics, node_covering, read_order, roots, unseen_definitions,
+    Diagnostic,
+};
+use crate::docs::{self, DocKind};
+use crate::format::INDENT;
 use crate::navigation::{check_not_reserved, inner_range, validate_bare_name};
-use crate::{Analysis, DefKind, FileId, Ref};
+use crate::{parse_number, Analysis, DefKind, FileId, Ref};
 
 /// A replacement of the text at `range` in `file` with `new_text`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,12 +48,450 @@ pub fn code_actions(an: &Analysis, file: FileId, range: TextRange) -> Vec<CodeAc
 
 /// The fixes of the diagnostic `d` of `file`, by its code.
 fn fixes(an: &Analysis, file: FileId, d: &Diagnostic) -> Vec<CodeAction> {
-    match d.code {
-        "undefined-region" | "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
-            change_to(an, file, d)
+    let fix = match d.code {
+        "undefined-region" => {
+            let mut found = change_to(an, file, d);
+            found.extend(checked(an, d, add_to_memory(an, file, d)));
+            return found;
         }
-        _ => Vec::new(),
+        "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
+            return change_to(an, file, d)
+        }
+        "glued-comma" => remove_comma(an, file, d),
+        "glued-operator" => space_slashes(an, file, d),
+        "assignment-as-file" => space_assignment(an, file, d),
+        _ => None,
+    };
+    checked(an, d, fix).into_iter().collect()
+}
+
+/// The fix for `d` that `fix` titles and makes, unless the text its edit
+/// makes has more syntax errors than its file has: GNU ld would then most
+/// likely not read it either.
+fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Option<CodeAction> {
+    let (title, edit) = fix?;
+    let mut text = an.file_text(edit.file).to_string();
+    text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
+    let errors = syntax::parse_fragment(&text, an.fragment_kind(edit.file))
+        .errors()
+        .len();
+    (errors <= an.parse(edit.file).errors().len()).then(|| CodeAction {
+        title,
+        diagnostic_code: d.code,
+        diagnostic_range: d.range,
+        edits: vec![edit],
+    })
+}
+
+/// "Add `name` to MEMORY" for the use, which `d` is about, of a region that
+/// is not defined: the line `name : ORIGIN = 0, LENGTH = 0`, for the user
+/// to fill in, at the end of the first MEMORY block of the file, else of the
+/// first one that GNU ld reads in the script, else in a new MEMORY block at
+/// the start of the file (a script, not a fragment).
+///
+/// The region has no attributes. ld (2.42) puts each output section that
+/// has no region of its own into the first region whose attributes match
+/// its flags, so a region with `(rwx)` would take in such sections, and
+/// they would overflow its length.
+///
+/// None is offered where a definition may be in a file not seen, where the
+/// scripts that the file is part of read different MEMORY blocks first,
+/// where the file to edit is read more than once (ld would read the region
+/// twice) or is another one outside the workspace, or where ld would read
+/// the region after a use that it looks the region up at (see
+/// [`looked_up_where_read`]).
+fn add_to_memory(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
+    if unseen_definitions(an, file).is_some() {
+        return None;
     }
+    let model = an.model(file);
+    let r = model
+        .refs()
+        .iter()
+        .find(|r| r.kind == DefKind::Region && r.file == file && r.range == d.range)?;
+    let quoted = an.file_text(file)[r.range].starts_with('"');
+    let name = if quoted || !is_bare_name(DefKind::Region, &r.name) {
+        format!("\"{}\"", r.name)
+    } else {
+        r.name.clone()
+    };
+    let region = format!("{name} : ORIGIN = 0, LENGTH = 0");
+    let readings: Vec<Reading> = roots(an, file)
+        .into_iter()
+        .map(|root| Reading::of(an, root))
+        .collect();
+    let (target, edit) = match memory_block(an, file, &readings)? {
+        Some((target, memory)) => (target, append_region(an, target, &memory, &region)?),
+        None if an.fragment_kind(file) == FragmentKind::Script => {
+            (file, new_memory_block(an, file, &region))
+        }
+        None => return None,
+    };
+    if readings
+        .iter()
+        .any(|reading| reading.again.contains(&target))
+        || (target != file && !an.in_workspace(target))
+    {
+        return None;
+    }
+    let early_uses = model
+        .refs()
+        .iter()
+        .filter(|u| u.kind == DefKind::Region && u.name == r.name && looked_up_where_read(an, u));
+    for early in early_uses {
+        for reading in &readings {
+            let added = reading.place(target, edit.range.start());
+            let used = reading.place(early.file, early.range.start());
+            if added.is_some() && used.is_some() && added > used {
+                return None;
+            }
+        }
+    }
+    Some((format!("Add `{}` to MEMORY", r.name), edit))
+}
+
+/// Whether GNU ld (2.42) looks up the region that `r` uses where it reads
+/// `r`, so that a region declared later is not the one used: the region of
+/// a `REGION_ALIAS`, where ld stops ("memory region ... for alias ... does
+/// not exist"), and an `ORIGIN` or `LENGTH` in a memory region, which ld
+/// silently reads as 0 or the largest length. Other uses get the region
+/// declared after them.
+fn looked_up_where_read(an: &Analysis, r: &Ref) -> bool {
+    node_covering(&an.parse(r.file).syntax_node(), r.range).is_some_and(|node| {
+        node.ancestors().any(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::REGION_ALIAS_CMD | SyntaxKind::MEMORY_REGION
+            )
+        })
+    })
+}
+
+/// How GNU ld reads the files of a script: each where its `INCLUDE` is, an
+/// include cycle not followed around.
+struct Reading {
+    /// The offsets of the `INCLUDE`s through which ld first reads each file
+    /// it reads, from the script on.
+    first: HashMap<FileId, Vec<TextSize>>,
+    /// The files that ld reads more than once.
+    again: HashSet<FileId>,
+}
+
+impl Reading {
+    fn of(an: &Analysis, root: FileId) -> Reading {
+        let mut reading = Reading {
+            first: HashMap::new(),
+            again: HashSet::new(),
+        };
+        reading.read(an, root, &mut Vec::new(), &mut Vec::new());
+        reading
+    }
+
+    /// Reads `file`, reached through the `INCLUDE`s at `path` of the files
+    /// on `stack`. A file read twice already is not read again: what it
+    /// includes is read twice already too.
+    fn read(
+        &mut self,
+        an: &Analysis,
+        file: FileId,
+        path: &mut Vec<TextSize>,
+        stack: &mut Vec<FileId>,
+    ) {
+        match self.first.entry(file) {
+            Entry::Occupied(_) => {
+                self.again.insert(file);
+            }
+            Entry::Vacant(first) => {
+                first.insert(path.clone());
+            }
+        }
+        stack.push(file);
+        for (at, target) in an.resolved_includes(file) {
+            if !stack.contains(&target) && !self.again.contains(&target) {
+                path.push(at.start());
+                self.read(an, target, path, stack);
+                path.pop();
+            }
+        }
+        stack.pop();
+    }
+
+    /// Where ld first reads `offset` in `file`, as a key that orders such
+    /// places as ld reads them; `None` if it does not read `file`.
+    fn place(&self, file: FileId, offset: TextSize) -> Option<Vec<TextSize>> {
+        let mut place = self.first.get(&file)?.clone();
+        place.push(offset);
+        Some(place)
+    }
+}
+
+/// The MEMORY block to add a region to for a use in `file`: the first one
+/// of `file`, else the first one that ld reads in each of `readings`, the
+/// scripts that `file` is part of; `Some(None)` if they read none, and
+/// `None` if they read different ones first.
+fn memory_block(
+    an: &Analysis,
+    file: FileId,
+    readings: &[Reading],
+) -> Option<Option<(FileId, SyntaxNode)>> {
+    if let Some(memory) = first_memory_block(an, file) {
+        return Some(Some((file, memory)));
+    }
+    let blocks: Vec<(FileId, SyntaxNode)> = an
+        .include_closure(file)
+        .into_iter()
+        .filter_map(|f| Some((f, first_memory_block(an, f)?)))
+        .collect();
+    let firsts: Vec<Option<&(FileId, SyntaxNode)>> = readings
+        .iter()
+        .map(|reading| {
+            blocks
+                .iter()
+                .filter_map(|block| {
+                    let place = reading.place(block.0, block.1.text_range().start())?;
+                    Some((place, block))
+                })
+                .min_by(|a, b| a.0.cmp(&b.0))
+                .map(|(_, block)| block)
+        })
+        .collect();
+    let first = *firsts.first()?;
+    let file_of = |block: Option<&(FileId, SyntaxNode)>| block.map(|b| b.0);
+    firsts
+        .iter()
+        .all(|&other| file_of(other) == file_of(first))
+        .then(|| first.cloned())
+}
+
+/// The first MEMORY block of `file`.
+fn first_memory_block(an: &Analysis, file: FileId) -> Option<SyntaxNode> {
+    an.parse(file)
+        .syntax_node()
+        .children()
+        .find(|n| n.kind() == SyntaxKind::MEMORY_CMD)
+}
+
+/// The edit that adds the line `region` at the end of `memory`, a MEMORY
+/// block of `file`: before its `}`, on a line of its own, indented one level
+/// deeper than the block. A `}` after other text goes on a line of its own
+/// too.
+fn append_region(
+    an: &Analysis,
+    file: FileId,
+    memory: &SyntaxNode,
+    region: &str,
+) -> Option<FileEdit> {
+    let text = an.file_text(file);
+    let eol = line_ending(text);
+    let close = memory
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == SyntaxKind::R_CURLY)?;
+    let close = usize::from(close.text_range().start());
+    let line_start = |at: usize| text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let indent_at = |line: usize| {
+        let code = text[line..].trim_start_matches([' ', '\t']);
+        &text[line..text.len() - code.len()]
+    };
+    let indent = indent_at(line_start(usize::from(memory.text_range().start())));
+    let line = line_start(close);
+    let (range, new_text) = if line + indent_at(line).len() == close {
+        // The `}` starts its line.
+        (
+            TextRange::empty(offset(line)),
+            format!("{indent}{INDENT}{region}{eol}"),
+        )
+    } else {
+        let start = text[..close].trim_end_matches([' ', '\t']).len();
+        (
+            TextRange::new(offset(start), offset(close)),
+            format!("{eol}{indent}{INDENT}{region}{eol}{indent}"),
+        )
+    };
+    Some(FileEdit {
+        file,
+        range,
+        new_text,
+    })
+}
+
+/// The edit that puts a MEMORY block holding the line `region` at the
+/// start of `file`, after a byte order mark and the comments it starts
+/// with, apart from them and what follows by a blank line.
+fn new_memory_block(an: &Analysis, file: FileId, region: &str) -> FileEdit {
+    let text = an.file_text(file);
+    let eol = line_ending(text);
+    let mut start = TextSize::from(0);
+    let mut comments = false;
+    let mut code = TextSize::of(text);
+    let root = an.parse(file).syntax_node();
+    for token in root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+    {
+        let range = token.text_range();
+        match token.kind() {
+            SyntaxKind::COMMENT => {
+                start = range.end();
+                comments = true;
+            }
+            SyntaxKind::ERROR if range.start() == 0.into() && token.text() == "\u{feff}" => {
+                start = range.end();
+            }
+            SyntaxKind::WHITESPACE => {}
+            // Code, or a character that ld skips, which stays where it is.
+            _ => {
+                code = range.start();
+                break;
+            }
+        }
+    }
+    let block = format!("MEMORY{eol}{{{eol}{INDENT}{region}{eol}}}{eol}");
+    let before = if comments {
+        eol.repeat(2)
+    } else {
+        String::new()
+    };
+    let after = if code < TextSize::of(text) { eol } else { "" };
+    FileEdit {
+        file,
+        range: TextRange::new(start, code),
+        new_text: format!("{before}{block}{after}"),
+    }
+}
+
+/// The line ending of most lines of `text`, `\r\n` or `\n`: the first one
+/// on a tie, `\n` if it has none.
+fn line_ending(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    let first_crlf = text.find('\n').is_some_and(|i| text[..i].ends_with('\r'));
+    if crlf > lf || (crlf == lf && first_crlf) {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn offset(at: usize) -> TextSize {
+    TextSize::try_from(at).expect("the offsets of a text fit in a `TextSize`")
+}
+
+/// "Remove the comma" for a pattern that a comma is glued to the end of.
+/// GNU ld (2.42) has no comma between patterns: it reads one glued to a
+/// pattern as part of it, also with a space after it, and one on its own as
+/// a pattern or file of its own (`* , (.t)` names the file `,`), so only
+/// without the comma does it read the patterns as written. None is offered
+/// in a `SORT(...)` of more than one pattern, which ld rejects with the
+/// comma and without.
+fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
+    let is_pattern = |n: &SyntaxNode| {
+        matches!(
+            n.kind(),
+            SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN
+        )
+    };
+    let pattern = node_covering(&an.parse(file).syntax_node(), d.range)?
+        .ancestors()
+        .find(|n| is_pattern(n) && n.text_range() == d.range)?;
+    if let Some(sort) = pattern
+        .parent()
+        .filter(|p| p.kind() == SyntaxKind::SORT_SPEC)
+    {
+        if sort.children().filter(is_pattern).count() > 1 {
+            return None;
+        }
+    }
+    let comma = pattern
+        .last_token()
+        .filter(|t| t.kind() == SyntaxKind::COMMA)?;
+    let edit = FileEdit {
+        file,
+        range: comma.text_range(),
+        new_text: String::new(),
+    };
+    Some(("Remove the comma".to_string(), edit))
+}
+
+/// "Add spaces around `/`" for a name in an expression with a `/` glued
+/// into it, such as `y/2`, which GNU ld reads as one symbol name: each `/`
+/// spaced, so that ld reads divisions. Each operand must then read as one:
+/// a name, a number or `.`, complemented or not (`a/~b`); the last one may
+/// also be a function called (`y/MAX(a, b)`), or what follows a name that
+/// ends in `/` (`y/ 2`, `y/-1`). For ld `~` is no operator between two
+/// operands, so a name with one there (`a~b`, `a/b~c`) gets no fix.
+fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
+    let text = an.file_text(file);
+    let written = &text[d.range];
+    let rest = &text[usize::from(d.range.end())..];
+    let pieces: Vec<&str> = written.split('/').collect();
+    let last = pieces.len() - 1;
+    if last == 0 {
+        return None;
+    }
+    for (i, piece) in pieces.iter().enumerate() {
+        let operand = piece.trim_start_matches('~');
+        let reads = if i == last && piece.is_empty() {
+            // What follows is the operand.
+            true
+        } else if i == last && rest.trim_start().starts_with('(') {
+            docs::lookup(operand).is_some_and(|d| d.kind == DocKind::Function)
+        } else {
+            is_operand(operand)
+        };
+        if !reads {
+            return None;
+        }
+    }
+    let mut spaced = pieces.join(" / ");
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        spaced.truncate(spaced.trim_end().len());
+    }
+    let edit = FileEdit {
+        file,
+        range: d.range,
+        new_text: spaced,
+    };
+    Some(("Add spaces around `/`".to_string(), edit))
+}
+
+/// Whether `text` alone reads as one operand in an expression: `.`, a
+/// valid number or a symbol name.
+fn is_operand(text: &str) -> bool {
+    if text.starts_with(|c: char| c.is_ascii_digit()) {
+        parse_number(text).is_some()
+    } else {
+        text == "." || (!text.contains('~') && is_bare_name(DefKind::Symbol, text))
+    }
+}
+
+/// "Add spaces around `=`", or around the operator written, for an
+/// assignment in an output section body that GNU ld (2.42) reads as file
+/// names, as it does `_etext=.;` or `x =1;`: with spaces around the
+/// operator, ld reads the assignment.
+fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
+    let written = &an.file_text(file)[d.range];
+    let op = assignment_operator(written)?;
+    let before = if written[..op.start].ends_with(char::is_whitespace) {
+        ""
+    } else {
+        " "
+    };
+    let after = if written[op.end..].starts_with(char::is_whitespace) {
+        ""
+    } else {
+        " "
+    };
+    let op_text = &written[op.clone()];
+    let edit = FileEdit {
+        file,
+        range: TextRange::new(
+            d.range.start() + offset(op.start),
+            d.range.start() + offset(op.end),
+        ),
+        new_text: format!("{before}{op_text}{after}"),
+    };
+    Some((format!("Add spaces around `{op_text}`"), edit))
 }
 
 /// The most names offered for a misspelled one.

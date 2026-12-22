@@ -97,11 +97,17 @@ impl Client {
 
     /// `client` initialized with the client `capabilities`, and the result
     /// of `initialize`.
-    fn initialize(mut client: Client, capabilities: Value) -> (Client, Value) {
-        let result = client.request(
-            "initialize",
+    fn initialize(client: Client, capabilities: Value) -> (Client, Value) {
+        Client::initialize_with(
+            client,
             json!({ "processId": null, "rootUri": null, "capabilities": capabilities }),
-        );
+        )
+    }
+
+    /// `client` initialized with the parameters `params`, and the result of
+    /// `initialize`.
+    fn initialize_with(mut client: Client, params: Value) -> (Client, Value) {
+        let result = client.request("initialize", params);
         client.notify("initialized", json!({}));
         (client, result)
     }
@@ -604,19 +610,90 @@ fn code_action_round_trip() {
             })
         };
         let actions = client.request("textDocument/codeAction", params(json!(null)));
+        // The space before the `}` of MEMORY.
+        let before_brace = json!({ "start": position(0, 27), "end": position(0, 28) });
         assert_eq!(
             actions,
-            json!([{
-                "title": "Change to `RAM`",
-                "kind": "quickfix",
-                "diagnostics": [diagnostics[0]],
-                "edit": { "changes": { URI: [{ "range": range, "newText": "RAM" }] } }
-            }])
+            json!([
+                {
+                    "title": "Change to `RAM`",
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostics[0]],
+                    "edit": { "changes": { URI: [{ "range": range, "newText": "RAM" }] } }
+                },
+                {
+                    "title": "Add `RAN` to MEMORY",
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostics[0]],
+                    "edit": { "changes": { URI: [{
+                        "range": before_brace,
+                        "newText": "\r\n    RAN : ORIGIN = 0, LENGTH = 0\r\n"
+                    }] } }
+                }
+            ])
         );
         // A client that asks for other kinds of action gets none.
         let actions = client.request("textDocument/codeAction", params(json!(["refactor"])));
         assert_eq!(actions, json!([]));
     }
+}
+
+#[test]
+fn code_action_adds_a_region_to_the_memory_file_in_the_workspace() {
+    let dir = test_dir("code_action_adds_a_region_to_the_memory_file_in_the_workspace");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let main = project.join("main.ld");
+    let memory = project.join("memory.ld");
+    // A CRLF file, read from disk.
+    fs::write(
+        &memory,
+        "MEMORY\r\n{\r\n    RAM : ORIGIN = 0, LENGTH = 1K\r\n}\r\n",
+    )
+    .unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let text = "INCLUDE memory.ld\nSECTIONS\n{\n    .t : { *(.t) } >CCM\n}\n";
+    let actions = |workspace: Value| {
+        let mut params = json!({ "processId": null, "capabilities": {} });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(workspace.as_object().unwrap().clone());
+        let (mut client, _) = Client::initialize_with(Client::spawn(&[]), params);
+        client.open(&main_uri, text);
+        client.diagnostics(&main_uri);
+        let cursor = json!({ "start": position(3, 20), "end": position(3, 20) });
+        client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        )
+    };
+    let folder = |path: &Path| json!([{ "uri": file_uri(path), "name": "project" }]);
+    // The edit is keyed by the URI of the file it edits.
+    let found = actions(json!({ "rootUri": null, "workspaceFolders": folder(&project) }));
+    let [action] = found.as_array().unwrap().as_slice() else {
+        panic!("one action expected: {found}");
+    };
+    assert_eq!(action["title"], "Add `CCM` to MEMORY");
+    let at = json!({ "start": position(3, 0), "end": position(3, 0) });
+    assert_eq!(
+        action["edit"],
+        json!({ "changes": {
+            memory_uri: [{ "range": at, "newText": "    CCM : ORIGIN = 0, LENGTH = 0\r\n" }]
+        } })
+    );
+    // A root given by a client without workspace folders counts too.
+    let found = actions(json!({ "rootUri": file_uri(&project) }));
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    // The memory file is outside the workspace.
+    let found = actions(json!({ "rootUri": file_uri(&dir.join("other")) }));
+    assert_eq!(found, json!([]));
+    let found = actions(json!({ "workspaceFolders": folder(&dir.join("other")) }));
+    assert_eq!(found, json!([]));
 }
 
 #[test]
