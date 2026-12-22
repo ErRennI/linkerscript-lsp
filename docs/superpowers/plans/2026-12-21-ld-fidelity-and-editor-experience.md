@@ -253,8 +253,8 @@
 **Interfaces:**
 - Consumes: `CodeAction`, `FileEdit` and `code_actions` (Task 9). Diagnostic codes `glued-comma` (Task 4), `glued-operator` (Task 3) and `assignment-as-file` (Task 5).
 - Produces these actions:
-  - **"Add `<name>` to MEMORY"**, for `undefined-region`. It inserts the line `<name> (rwx) : ORIGIN = 0, LENGTH = 0` at the end of the MEMORY body of this file, or of the first file in the include closure that has one, in the formatter's indentation. The target file must be resolved or open, must not be INCLUDEd twice, and must be inside the workspace root when one is known. When no file has a MEMORY block, a `MEMORY\n{\n    <line>\n}\n` block is inserted after any leading comments of this file.
-  - **"Insert a space after the comma"** and **"Remove the comma"**, for `glued-comma`.
+  - **"Add `<name>` to MEMORY"**, for `undefined-region`. It inserts the line `<name> : ORIGIN = 0, LENGTH = 0` (as built: no `(rwx)`, which would pull unassigned input sections into the region) at the end of the MEMORY body of this file, or of the first file in the include closure that has one, in the formatter's indentation. The target file must be resolved or open, must not be INCLUDEd twice, and must be inside the workspace root when one is known. When no file has a MEMORY block, a `MEMORY\n{\n    <line>\n}\n` block is inserted after any leading comments of this file.
+  - **"Remove the comma"**, for `glued-comma`. (As built: "Insert a space after the comma" was dropped, because ld still reads `.a, .b` as the pattern `.a,`.)
   - **"Add spaces around `<op>`"**, for `glued-operator`.
   - **"Add spaces around `=`"**, for `assignment-as-file`.
 
@@ -363,3 +363,73 @@
   - Run diagnostics over every `/usr/lib/x86_64-linux-gnu/ldscripts/*` file and the `ld --verbose` default script, and list every new-code diagnostic. Expected: none.
   - Build the Zed extension for `wasm32-wasip2`.
 - [ ] **Step 3: Commit** `docs: describe quick fixes, links, highlights and the new warnings`
+
+## Phase 3: Optimization
+
+### Task 16: Measurement-based optimization
+
+Added at the user's request after Task 15, to run before the final review. The optimization must not change any externally visible behavior.
+
+**Files:**
+- Modify: `crates/analysis/benches/analysis.rs` and `crates/syntax/benches/parse.rs` (new benches), plus the hot spots the measurements reveal, in `crates/syntax` and `crates/analysis`, and `crates/lsp` only for server-side caching.
+- Create: a test-only differential harness, if one is needed to prove that behavior is unchanged.
+
+**Interfaces:** none. The `syntax`, `analysis` and `lsp` public APIs stay as they are.
+
+**Goal:** win back the keystroke regression that Task 15 measured against a5ae478 (the base before this plan, on this machine):
+- `edit/stm32f4` +20% wall clock, +24% instructions;
+- `edit/cortex_m_rt_link` +33%, +20%;
+- `unrelated_edit/stm32f4_and_50k_lines` +45%, +65%.
+
+Bring each of the three back to within 10% of a5ae478, measured the same way, or explain with a profile why the rest is the cost of reading scripts as ld does. Then take the other wins the profile shows.
+
+Task 15 attribution, from callgrind per commit:
+- 2.74M of the 3.16M added instructions in `unrelated_edit` enter at 32c1125. `completions` appears to walk `token_at_offset` twice on a 50k-line file (`Cursor` and `Name::at`); this is unverified.
+- About +12% on the two edits enters at 01a5976 (parser-driven lexer modes). The rest is spread over later commits.
+- Run benches with `cargo bench -p analysis --bench analysis -- --warm-up-time 1 --measurement-time 3`. The lib test harness rejects criterion flags without `--bench`.
+
+**Known candidates** (from the reviews of Tasks 8–15; measure them first, do not assume):
+1. **The formatter is about 45% slower on large files since Task 14.** A 1.18 MB file goes from 52 ms to 80 ms. Suspects:
+   - a `String` built per piece in `after_open_glob` (`format.rs` around 523–529);
+   - the same in `kept` (around 653);
+   - per-piece ancestor walks (around 194).
+2. **A code action re-parses the file.** This costs about 82 ms per action on a 1.4 MB file.
+3. **Quadratic cases:**
+   - long `DEFINED(c) ? c : …` chains in evaluation;
+   - rowan node-cache rehashing on deep parentheses;
+   - parser lookahead on long `1+1+…+1` chains, about 0.25 s per 10 KB.
+4. **Server:** recomputing diagnostics for an unchanged document version. Cache published diagnostics per document version.
+5. Anything else the profile shows in diagnostics, keystroke edits, completion, hover, semantic tokens and formatting.
+
+- [ ] **Step 1: Benches and baseline.**
+  - Add criterion benches for:
+    - formatting of a large file (about 1 MB, built from the binutils ldscripts or the existing generator);
+    - code actions on a large file;
+    - the pathological inputs above, each sized so that the base takes a measurable time: deep parentheses near the 5 000 limit, a long `?:` chain, a `DEFINED` chain and a long `+` chain.
+  - Take the baseline at the Task 15 commit (3112edd) and at a5ae478 on this machine. Run base and head interleaved (base, head, base, head) to control drift, and record the medians of every bench in the report.
+- [ ] **Step 2: Profile.**
+  - Use `valgrind --tool=callgrind`, or `perf` if it is available, on each bench target.
+  - Pick the most expensive spots by measured cost.
+- [ ] **Step 3: One commit per optimization.** For each:
+  - record before/after medians;
+  - keep the change only if its target improves by at least 10%, or a quadratic case becomes linear, and no other bench regresses by more than 5%;
+  - after every commit, `cargo test --workspace`, clippy (`-D warnings`) and `cargo fmt --all --check` are clean.
+- [ ] **Step 4: Behavior is unchanged.** Compare base and head on:
+  - the repo corpus, all ld probes, `ld --verbose`, every `/usr/lib/x86_64-linux-gnu/ldscripts/*` file and the Rust runtime fixtures;
+  - at least 50 000 generated or mutated inputs.
+
+  The output must be byte-identical for:
+  - the CST;
+  - diagnostics (code, severity, range and message);
+  - formatter output;
+  - code actions and their edits;
+  - completion items;
+  - hover text;
+  - semantic tokens;
+  - document symbols;
+  - links and highlights.
+- [ ] **Step 5: Verify.**
+  - `cargo test --release -p analysis --test perf` passes.
+  - A final interleaved bench table against the Task 15 base, plus the three headline benches against a5ae478, the base before this plan.
+- [ ] **Step 6: README.** Update only text the measurements have made untrue.
+- [ ] Commit messages start with `perf:`, one per optimization.
