@@ -26,6 +26,7 @@ pub(super) fn block(p: &mut Parser) {
 pub(super) fn items(p: &mut Parser) {
     let mut after_item = false;
     loop {
+        let before = p.progress();
         after_item = match p.current() {
             R_CURLY | EOF => break,
             COMMA if after_item => {
@@ -50,6 +51,7 @@ pub(super) fn items(p: &mut Parser) {
                 false
             }
         };
+        p.ensure_progress(before);
     }
 }
 

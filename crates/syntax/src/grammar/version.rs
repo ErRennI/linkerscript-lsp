@@ -13,12 +13,14 @@ const PATTERN_TOKENS: &[SyntaxKind] = &[
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
     loop {
+        let before = p.progress();
         match p.current() {
             R_CURLY | EOF => break,
             _ if at_command_start(p) => break,
             IDENT | NUMBER | STRING | L_CURLY => version_node(p),
             _ => p.err_and_bump("expected a version node"),
         }
+        p.ensure_progress(before);
     }
     p.expect(R_CURLY);
 }
@@ -68,6 +70,7 @@ fn scopes(p: &mut Parser) {
         if p.at_any(&[R_CURLY, EOF]) || at_command_start(p) {
             break;
         }
+        let before = p.progress();
         if at_label(p) {
             if let Some(m) = scope.take() {
                 m.complete(p, VERSION_SCOPE);
@@ -89,6 +92,7 @@ fn scopes(p: &mut Parser) {
         } else {
             p.err_and_bump("expected a symbol pattern");
         }
+        p.ensure_progress(before);
     }
     if let Some(m) = scope.take() {
         m.complete(p, VERSION_SCOPE);

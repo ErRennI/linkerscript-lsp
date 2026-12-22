@@ -169,6 +169,7 @@ pub(crate) fn glued_name_error(p: &mut Parser, len: usize, short: usize, what: &
 pub(crate) fn fragment(p: &mut Parser, kind: FragmentKind) {
     let m = p.start();
     while !p.at(EOF) {
+        let before = p.progress();
         match kind {
             FragmentKind::Script => top_level_item(p),
             FragmentKind::MemoryBody => memory::items(p),
@@ -178,6 +179,7 @@ pub(crate) fn fragment(p: &mut Parser, kind: FragmentKind) {
         if kind != FragmentKind::Script && !p.at(EOF) {
             misplaced_in_fragment(p, kind);
         }
+        p.ensure_progress(before);
     }
     m.complete(p, SCRIPT);
 }
@@ -355,6 +357,7 @@ fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
 fn args(p: &mut Parser, names: &[SyntaxKind]) {
     let files = p.lex_mode() == LexMode::FileList;
     loop {
+        let before = p.progress();
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
             if !p.enter() {
                 expr::skip_too_deep(p);
@@ -376,6 +379,7 @@ fn args(p: &mut Parser, names: &[SyntaxKind]) {
         } else {
             p.err_and_bump("expected a name");
         }
+        p.ensure_progress(before);
     }
 }
 

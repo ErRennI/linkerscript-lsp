@@ -9,6 +9,7 @@ use crate::SyntaxKind::*;
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
     loop {
+        let before = p.progress();
         match p.current() {
             R_CURLY | EOF => break,
             IDENT if !at_command_start(p) => phdr(p),
@@ -16,6 +17,7 @@ pub(super) fn block(p: &mut Parser) {
             STRING => phdr(p),
             _ => p.err_and_bump("expected a segment name"),
         }
+        p.ensure_progress(before);
     }
     p.expect(R_CURLY);
 }

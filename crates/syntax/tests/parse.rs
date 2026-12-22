@@ -224,6 +224,245 @@ fn never_panics_fuzz() {
     }
 }
 
+/// The text of the `NAME` of each `OUTPUT_SECTION` of `text`, a script.
+fn output_section_names(text: &str) -> Vec<String> {
+    parse(text)
+        .syntax_node()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::OUTPUT_SECTION)
+        .filter_map(|n| n.children().find(|c| c.kind() == SyntaxKind::NAME))
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+#[test]
+fn characters_before_a_section_line_in_a_body_are_reported() {
+    // GNU ld 2.42 stops with a syntax error at the line of `t : {` in each
+    // of these (probes reject_skipped_char_before_section_*): the next
+    // output section cannot start in a section body. The `|`, `%`, `<` and
+    // `>` before it are skipped with a warning "ignoring invalid
+    // character", the others start names or operators. The parser used to
+    // loop for ever on the ones ld skips, which start a token where
+    // commands are read but none in a section body.
+    let mut texts = vec![
+        (FragmentKind::OutputSectionBody, "x\n|t:{".to_string()),
+        (
+            FragmentKind::Script,
+            "SECTIONS { .a : {\n|t : { } } }".to_string(),
+        ),
+    ];
+    for c in ["|", "&", "^", "<", ">", "!", "?", "%", "+", "-", "="] {
+        for text in [
+            format!("SECTIONS {{ .a : {{\n{c}t : {{ }} }} }}"),
+            format!("SECTIONS {{ .a : {{ *(.a)\n{c}.t : {{ *(.b) }} }} }}"),
+            format!("SECTIONS {{ .a : {{ *(.a)\n  {c} .t : {{ *(.b) }} }} }}"),
+            format!("SECTIONS {{ .a : {{ *(.a)\n{c}\n.t : {{ *(.b) }} }}\n}}"),
+        ] {
+            texts.push((FragmentKind::Script, text));
+        }
+        texts.push((FragmentKind::OutputSectionBody, format!("x\n{c}t:{{")));
+    }
+    for (kind, text) in texts {
+        let parse = parse_fragment(&text, kind);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert!(!parse.errors().is_empty(), "{text:?}");
+    }
+    // Where ld skips the character, the line after it still starts the
+    // next section, as where the character is one ld skips everywhere.
+    for c in ["|", "%", "<", ">", "@"] {
+        let text = format!("SECTIONS {{ .a : {{ *(.a)\n{c}.t : {{ *(.b) }} }} }}");
+        assert_eq!(output_section_names(&text), [".a", ".t"], "{text:?}");
+    }
+}
+
+#[test]
+fn body_lines_lexed_apart_before_a_section_line_are_reported() {
+    // Where commands and a section body lex a line apart, the next section
+    // on a line of its own ends the body in both: around a `/*` that opens
+    // a comment in one but goes on with a pattern in the other, as in
+    // `b-/*:{`, or after names GNU ld reads as input files, as `_etext=.`
+    // with no `;`. ld stops with a syntax error at each (probe
+    // reject_file_names_before_section_line). The parser used to loop for
+    // ever on these, which fuzzing found.
+    for text in [
+        "t\n//*:{",
+        "t\nb-/*:{",
+        "c\nb/* :{",
+        ")\nb/* :{",
+        "y=\n.:{",
+        "0>\nb:{",
+        "/\n>b:{",
+    ] {
+        let parse = parse_fragment(text, FragmentKind::OutputSectionBody);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert!(!parse.errors().is_empty(), "{text:?}");
+    }
+    for text in [
+        "SECTIONS { .a : { t\n//*:{ } } }",
+        "SECTIONS { .a : { t\nb-/*:{ } } }",
+        "SECTIONS { .a : { c\nb/* :{ } } }",
+        "SECTIONS { .a : { y=\n.b : { } } }",
+        "SECTIONS { .a : { *(.a)\n  lib-1/*.o\t?\r.b : { } } }",
+        "SECTIONS {\n  .a : {\n    x =1\n  .b : { *(.b) }\n} }",
+    ] {
+        let parse = parse(text);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert!(!parse.errors().is_empty(), "{text:?}");
+    }
+    let text = "SECTIONS {\n  .a : {\n    _etext=.\n  .b : { *(.b) }\n} }";
+    assert!(!parse(text).errors().is_empty());
+    assert_eq!(output_section_names(text), [".a", ".b"]);
+}
+
+#[test]
+fn characters_ld_skips_at_the_start_of_body_items() {
+    // GNU ld 2.42 links each of these, warning "ignoring invalid character"
+    // for the `|`, `%`, `<` and `>`, which start no token in a section body
+    // (its WILD state), and reads what follows them as if they were not
+    // there: `x` is defined in `|x = 1;` (probe
+    // accept_body_item_skipped_operator_chars).
+    for (text, kind) in [
+        ("SECTIONS { .a : { | } }", None),
+        ("SECTIONS { .a : { % } }", None),
+        ("SECTIONS { .a : { < } }", None),
+        ("SECTIONS { .a : { > } }", None),
+        ("SECTIONS { .a : { || } }", None),
+        ("SECTIONS { .a : { << } }", None),
+        (
+            "SECTIONS { .a : { %%%% *(.text) } }",
+            Some(SyntaxKind::INPUT_SECTION),
+        ),
+        ("SECTIONS { .a : { |; } }", None),
+        ("SECTIONS { .a : { |\n} }", None),
+        ("SECTIONS { .a : { *(.text)\n  | } }", None),
+        (
+            "SECTIONS { .a : { |KEEP(*(.text)) } }",
+            Some(SyntaxKind::KEEP),
+        ),
+        (
+            "SECTIONS { .a : { >PROVIDE(y = 1); } }",
+            Some(SyntaxKind::PROVIDE),
+        ),
+        (
+            "SECTIONS { .a : { |x = 1; } }",
+            Some(SyntaxKind::ASSIGNMENT),
+        ),
+        (
+            "SECTIONS { .a : { <*(.text) } }",
+            Some(SyntaxKind::INPUT_SECTION),
+        ),
+        ("SECTIONS { .a : { |LONG(1) } }", Some(SyntaxKind::DATA_CMD)),
+    ] {
+        assert_no_errors(text);
+        let parse = parse(text);
+        assert!(!parse.invalid_chars().is_empty(), "{text:?}");
+        if let Some(kind) = kind {
+            assert!(
+                has_node(&parse.syntax_node(), kind),
+                "{text:?}: no {kind:?}"
+            );
+        }
+    }
+    // Right after a name, a comment goes on with it in the WILD state, as
+    // in `x/**/`, which ld reads as one name: nothing is skipped before
+    // the `>` then, and the parser still gets on.
+    for text in ["INCLUDE/**/>", "x/**/>", "x/*c*/|", "KEEP/**/%"] {
+        let parse = parse_fragment(text, FragmentKind::OutputSectionBody);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+    }
+    // ld stops with a syntax error where what follows is no item, as the
+    // `=` of `<=` is not.
+    for text in [
+        "SECTIONS { .a : { <= } }",
+        "SECTIONS { .a : { >= 1; } }",
+        "SECTIONS { .a : { %= } }",
+        "SECTIONS { .a : { |= } }",
+        "SECTIONS { .a : { <<= } }",
+        "SECTIONS { .a : { |.t : { } } }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+}
+
+/// Scripts and a section body of the shapes written in real scripts, and
+/// the kinds of file to parse them as, for
+/// [`punctuation_at_line_starts_never_stops_the_parser`].
+const LINE_SHAPES: &[(&str, &[FragmentKind])] = &[
+    (
+        "MEMORY\n{\n  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K\n  \
+         RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 128K\n}\n\
+         SECTIONS\n{\n  .isr_vector : ALIGN(4)\n  {\n    KEEP(*(.isr_vector))\n  } >FLASH\n  \
+         .text :\n  {\n    *(.text*)\n    . = ALIGN(4);\n    _etext = .;\n  } >FLASH\n  \
+         .data : AT(_etext)\n  {\n    _sdata = .;\n    *(.data*)\n  } >RAM\n  \
+         /DISCARD/ : { *(.comment) }\n}\n",
+        SCRIPT_KINDS,
+    ),
+    (
+        "SECTIONS\n{\n  \
+         PROVIDE (__executable_start = SEGMENT_START(\"text-segment\", 0x400000));\n  \
+         .init           :\n  {\n    KEEP (*(SORT_NONE(.init)))\n  }\n  \
+         .ctors          :\n  {\n    KEEP (*crtbegin.o(.ctors))\n    \
+         KEEP (*(EXCLUDE_FILE (*crtend.o *crtend?.o ) .ctors))\n  }\n  \
+         .bss            :\n  {\n   *(COMMON)\n   . = ALIGN(. != 0 ? 64 / 8 : 1);\n  }\n}\n",
+        SCRIPT_KINDS,
+    ),
+    (
+        "PHDRS\n{\n  text PT_LOAD FILEHDR PHDRS;\n}\nSECTIONS\n{\n  \
+         OVERLAY 0x1000 : AT(0x4000)\n  {\n    .a { a.o(.text) }\n  } >RAM :text\n  \
+         .data : { *(.data) LONG(1) FILL(0x90) } :text =0\n}\n\
+         VERSION\n{\n  V1 {\n    global: foo;\n    local: *;\n  };\n}\n",
+        SCRIPT_KINDS,
+    ),
+    (
+        "  *(.text)\n  . = ALIGN(4);\n  KEEP(*(.init))\n  x = 1;\n  \
+         INPUT_SECTION_FLAGS(SHF_ALLOC) *(.a)\n  SORT_BY_NAME(*)(.b)\n  CONSTRUCTORS\n  \
+         .t : { *(.t) }\n",
+        &[
+            FragmentKind::Script,
+            FragmentKind::MemoryBody,
+            FragmentKind::SectionsBody,
+            FragmentKind::OutputSectionBody,
+        ],
+    ),
+];
+
+/// A whole script, and the same as included in a section body, where most
+/// of it is reported and parsed as outside of it.
+const SCRIPT_KINDS: &[FragmentKind] = &[FragmentKind::Script, FragmentKind::OutputSectionBody];
+
+#[test]
+fn punctuation_at_line_starts_never_stops_the_parser() {
+    // Each ASCII punctuation character, and some operators made of two,
+    // written at the start of each line and after its indentation. The
+    // parser must end (in debug builds, a loop that goes on without
+    // consuming anything panics) and keep the text.
+    let mut inserts: Vec<String> = (b'!'..=b'~')
+        .filter(u8::is_ascii_punctuation)
+        .map(|b| char::from(b).to_string())
+        .collect();
+    inserts.extend(["||", "<<", ">>", "<=", ">=", "%="].map(String::from));
+    for &(shape, kinds) in LINE_SHAPES {
+        let mut starts = Vec::new();
+        for line in shape.split_inclusive('\n') {
+            let at = line.as_ptr() as usize - shape.as_ptr() as usize;
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            starts.push(at);
+            if indent > 0 {
+                starts.push(at + indent);
+            }
+        }
+        for &at in &starts {
+            for insert in &inserts {
+                let text = format!("{}{insert}{}", &shape[..at], &shape[at..]);
+                for &kind in kinds {
+                    let parse = parse_fragment(&text, kind);
+                    assert_eq!(parse.syntax_node().text().to_string(), text, "{kind:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn every_top_level_command_parses_without_errors() {
     for s in [

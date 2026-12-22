@@ -6,7 +6,7 @@ use super::{
     include_cmd, ld_script_name_len, paren_command, script_name, script_name_len, top_level_cmd,
     Assignment, Cmd, ASSIGN_OPS,
 };
-use crate::lexer::{is_wild_char, wild_name_len, LexMode};
+use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -94,9 +94,11 @@ fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
             R_CURLY | EOF => break,
             SEMICOLON => p.bump(SEMICOLON),
             _ => {
+                let before = p.progress();
                 if !item(p) {
                     break;
                 }
+                p.ensure_progress(before);
             }
         }
     }
@@ -689,9 +691,13 @@ fn body_item(p: &mut Parser) -> bool {
     // decided on the tokens of commands and expressions, as they read the
     // same, except for assignments: an assignment is one where ld's name
     // is followed by its operator, and what reads as an assignment
-    // otherwise is input file names for ld. A pattern cut by a comment,
-    // where the tokens after that comment tell nothing, is read whole, as
-    // ld reads it.
+    // otherwise is input file names for ld. Characters that start no token
+    // in the WILD state are skipped first, as ld skips them. A pattern cut
+    // by a comment, where the tokens after that comment tell nothing, is
+    // read whole, as ld reads it.
+    if skip_what_wild_skips(p) {
+        return true;
+    }
     if !at_pattern_cut_by_comment(p) {
         if let Some(assignment) = assignment_at(p) {
             if matches!(assignment, Assignment::Read(target)
@@ -713,6 +719,13 @@ fn body_item(p: &mut Parser) -> bool {
         }
     }
     p.relex(LexMode::Wild);
+    if at_section_line(p) {
+        // The next section on a line of its own ends the body, as where
+        // commands are lexed (see `statement_item`), which may lex the
+        // line apart, as `b-/*:{`, where `/*` opens a comment.
+        p.relex(LexMode::Script);
+        return false;
+    }
     if at_wild_assignment(p) {
         assignment_stmt(p, LexMode::Wild);
         return true;
@@ -732,6 +745,30 @@ fn body_item(p: &mut Parser) -> bool {
     } else {
         p.err_recover(message, PATTERN_START);
     }
+    true
+}
+
+/// Skips what starts a token where commands are lexed, but none in GNU
+/// ld's WILD state, in which ld reads section bodies: there ld skips `|`,
+/// `%`, `<` and `>` with a warning ("ignoring invalid character"), as it
+/// does with `@` anywhere, and reads the item after them (it stops with a
+/// syntax error if what follows cannot go there, as the next section
+/// cannot). They are kept as `ERROR` trivia, lexed in [`LexMode::Wild`],
+/// and the rest is lexed again in [`LexMode::Script`]. Returns whether
+/// there was anything to skip: not where the WILD state goes on with the
+/// name before, through a comment that commands read as one, as in
+/// `x/**/>`.
+fn skip_what_wild_skips(p: &mut Parser) -> bool {
+    let rest = p.nth_rest(0);
+    if !starts_no_wild_token(rest) {
+        return false;
+    }
+    p.relex(LexMode::Wild);
+    if p.nth_rest(0).len() >= rest.len() {
+        p.relex(LexMode::Script);
+        return false;
+    }
+    p.relex_after_trivia(LexMode::Script);
     true
 }
 
@@ -776,9 +813,13 @@ fn assignment_read_as_files(p: &mut Parser) {
     // where it reads as a keyword, as `INCLUDE~=` does; a name or a quoted
     // string there starts a name of the WILD state too. ld goes on reading
     // file names (even `b`, `:` and `c` in `x=a ? b : c;`) up to a command
-    // or a name it assigns, as `*/` in `x/* c */ = 1;`.
-    while at_wild_name(p) {
+    // or a name it assigns, as `*/` in `x/* c */ = 1;`. The next section on
+    // a line of its own ends them too, as where `;` is left out after
+    // `_etext=.` (ld stops with a syntax error there).
+    while at_wild_name(p) && !at_section_line(p) {
+        let before = p.progress();
         input_section(p);
+        p.ensure_progress(before);
         if at_command_start(p) || at_wild_assignment(p) {
             break;
         }
@@ -932,6 +973,7 @@ fn keep(p: &mut Parser) {
         if at_list_end(p) {
             break;
         }
+        let before = p.progress();
         // A comma starts a pattern there only when written right before
         // more of it, as in `,foo*`.
         let lone_comma = p.at(COMMA) && !(p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)));
@@ -940,6 +982,7 @@ fn keep(p: &mut Parser) {
         } else {
             p.err_recover("expected an input section description", KEEP_RECOVERY);
         }
+        p.ensure_progress(before);
     }
     p.expect(R_PAREN);
     list.end(p);
@@ -1035,6 +1078,7 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
         if at_list_end(p) {
             break;
         }
+        let before = p.progress();
         if p.at(COMMA) {
             p.bump(COMMA);
         } else if at_sort(p) {
@@ -1048,6 +1092,7 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
         } else {
             p.err_recover("expected a section name pattern", PATTERN_LIST_RECOVERY);
         }
+        p.ensure_progress(before);
     }
 }
 
@@ -1138,6 +1183,7 @@ fn overlay(p: &mut Parser) {
 fn overlay_sections(p: &mut Parser) {
     p.bump(L_CURLY);
     loop {
+        let before = p.progress();
         match p.current() {
             R_CURLY | EOF => break,
             SEMICOLON => p.err_and_bump("expected an overlay section"),
@@ -1145,6 +1191,7 @@ fn overlay_sections(p: &mut Parser) {
             IDENT | STRING | SLASH => overlay_section(p),
             _ => p.err_recover("expected an overlay section", SECTION_NAME_START),
         }
+        p.ensure_progress(before);
     }
     p.expect(R_CURLY);
 }

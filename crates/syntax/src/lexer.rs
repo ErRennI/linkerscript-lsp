@@ -394,6 +394,14 @@ fn wild_operator(rest: &str) -> Option<&'static (&'static str, SyntaxKind)> {
     WILD_OPERATORS.iter().find(|(op, _)| rest.starts_with(op))
 }
 
+/// Whether `rest` starts with characters that start no token in
+/// [`LexMode::Wild`], which GNU ld skips in its WILD state with a warning
+/// ("ignoring invalid character"), as `|`, `%`, `<` and `>`, which start
+/// tokens in [`LexMode::Script`].
+pub(crate) fn starts_no_wild_token(rest: &str) -> bool {
+    !rest.is_empty() && !starts_wild_token(rest)
+}
+
 /// Whether a valid (non-ERROR) token of [`LexMode::Wild`] starts at the
 /// beginning of `rest`.
 fn starts_wild_token(rest: &str) -> bool {

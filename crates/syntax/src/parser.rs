@@ -60,6 +60,14 @@ struct Lexeme {
     range: TextRange,
 }
 
+/// How far the parser has got; see [`Parser::progress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Progress {
+    consumed: usize,
+    /// The offset of the next token, or the end of the text.
+    next: usize,
+}
+
 /// The tokens of the text, lexed on demand in the modes the parser asks for.
 struct Lexer<'t> {
     text: &'t str,
@@ -75,6 +83,10 @@ struct Lexer<'t> {
     /// The mode of a list lexed up to the `)` that closes it, and the `(`
     /// of the list still open; see [`Parser::relex_until_close`].
     list: Option<(LexMode, u32)>,
+    /// Where the trivia kept after the last token consumed end, if any
+    /// are: lexing the text again goes on from there. See
+    /// [`Parser::relex_after_trivia`].
+    kept: usize,
 }
 
 impl Lexer<'_> {
@@ -124,9 +136,10 @@ impl Lexer<'_> {
     }
 
     /// Forgets every token after the first `pos` non-trivia tokens, trivia
-    /// included, and goes back to the modes the lexer was in right after
-    /// them, so that what follows them is lexed again. The caller may
-    /// change the modes, then calls [`Lexer::resume`].
+    /// included (but those kept after them; see [`Lexer::kept`]), and goes
+    /// back to the modes the lexer was in right after them, so that what
+    /// follows them is lexed again. The caller may change the modes, then
+    /// calls [`Lexer::resume`].
     fn rewind(&mut self, pos: usize) {
         self.tokens.truncate(pos);
         let end = match self.tokens.last() {
@@ -140,6 +153,7 @@ impl Lexer<'_> {
                 0
             }
         };
+        let end = end.max(self.kept);
         while self.end > end {
             let token = self.all.pop().expect("tokens cover the text lexed");
             self.end -= usize::from(token.len);
@@ -149,17 +163,25 @@ impl Lexer<'_> {
     /// Gets ready to lex on after [`Lexer::rewind`], in the modes set now,
     /// which become the modes recorded after the last token kept, so that
     /// rewinding to it again goes on in them. A name that token is part of
-    /// goes on in the mode that applies.
+    /// goes on in the mode that applies, unless trivia kept after it end
+    /// the name.
     fn resume(&mut self) {
         let mode = self.list.map_or(self.mode, |(mode, _)| mode);
-        self.before = match self.tokens.last_mut() {
+        let (before, end) = match self.tokens.last_mut() {
             Some(last) => {
                 last.mode = self.mode;
                 last.list = self.list.map(|(mode, _)| mode);
                 last.list_depth = self.list.map_or(0, |(_, depth)| depth);
-                Before::after(last.kind, mode)
+                (
+                    Before::after(last.kind, mode),
+                    usize::from(last.range.end()),
+                )
             }
-            None => Before::default(),
+            None => (Before::default(), 0),
+        };
+        self.before = match self.all.last() {
+            Some(trivia) if self.end > end => Before::after(trivia.kind, mode),
+            _ => before,
         };
     }
 }
@@ -208,6 +230,7 @@ impl<'t> Parser<'t> {
                 before: Before::default(),
                 mode: LexMode::Script,
                 list: None,
+                kept: 0,
             }),
             pos: 0,
             events: Vec::new(),
@@ -225,9 +248,9 @@ impl<'t> Parser<'t> {
     }
 
     /// Lexes the text from the current token onwards (the trivia before it
-    /// included) in `mode`, forgetting how it was lexed before. A list
-    /// being lexed up to its `)` (see [`Parser::relex_until_close`]) still
-    /// ends there.
+    /// included, but those kept by [`Parser::relex_after_trivia`]) in
+    /// `mode`, forgetting how it was lexed before. A list being lexed up to
+    /// its `)` (see [`Parser::relex_until_close`]) still ends there.
     pub(crate) fn relex(&mut self, mode: LexMode) {
         let lexer = self.lexer.get_mut();
         lexer.rewind(self.pos);
@@ -236,6 +259,20 @@ impl<'t> Parser<'t> {
             None => lexer.mode = mode,
         }
         lexer.resume();
+    }
+
+    /// Like [`Parser::relex`], keeping the trivia before the current token
+    /// as they are lexed now, for good: the text is lexed in `mode` from
+    /// the current token on. GNU ld skips characters that start no token in
+    /// the state it is in, and they stay skipped where they start a token
+    /// in `mode`, as `|` in a section body does in commands.
+    pub(crate) fn relex_after_trivia(&mut self, mode: LexMode) {
+        let lexer = self.lexer.get_mut();
+        lexer.kept = match lexer.get(self.pos) {
+            Some(token) => usize::from(token.range.start()),
+            None => lexer.end,
+        };
+        self.relex(mode);
     }
 
     /// The mode the current token is lexed in.
@@ -349,6 +386,31 @@ impl<'t> Parser<'t> {
     /// The number of tokens consumed so far.
     pub(crate) fn position(&self) -> usize {
         self.pos
+    }
+
+    /// How far the parser has got: the tokens consumed, and where the next
+    /// one starts, after the trivia before it (trivia kept by
+    /// [`Parser::relex_after_trivia`] move it on). See
+    /// [`Parser::ensure_progress`].
+    pub(crate) fn progress(&self) -> Progress {
+        Progress {
+            consumed: self.pos,
+            next: self.text.len() - self.nth_rest(0).len(),
+        }
+    }
+
+    /// Makes sure that the parser has got on since `before` (a
+    /// [`Parser::progress`]), in a loop that goes on up to what ends it:
+    /// each round must consume a token or skip trivia, or the loop would
+    /// never end. A round that does neither is a bug, which fails an
+    /// assertion in debug builds; in others, the current token is skipped
+    /// with an error, so that the loop goes on all the same.
+    pub(crate) fn ensure_progress(&mut self, before: Progress) {
+        let progress = self.progress();
+        debug_assert!(progress > before, "the parser did not get on");
+        if progress <= before {
+            self.err_and_bump("unexpected token");
+        }
     }
 
     /// The range of the tokens consumed since the parser was at `start`
