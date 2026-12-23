@@ -2360,16 +2360,17 @@ fn is_whole_expression(node: &SyntaxNode) -> bool {
 /// The values are worked out bottom-up in one walk, so that this takes
 /// time in proportion to the size of `expr`, however deep it is.
 fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
-    // Most expressions have no division that ld works out as it parses;
-    // looking at the green tree makes no node handles.
+    // Most expressions have no division at all; looking at the green tree
+    // makes no node handles.
     let green = expr.green();
+    if !green_division(&green) {
+        return;
+    }
     let mut parse_time = Vec::new();
     if green_constant_division(&green) {
         fold(expr, &mut parse_time);
     }
-    if green_division(&green) {
-        eval_time_divisions(expr, &parse_time, out);
-    }
+    eval_time_divisions(expr, &parse_time, out);
     out.append(&mut parse_time);
 }
 
