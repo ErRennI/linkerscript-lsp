@@ -2237,6 +2237,171 @@ fn divisions_by_zero_that_ld_meets_as_it_evaluates() {
     }
 }
 
+/// GNU ld evaluates the address of an output section where the constraint
+/// of the section keeps it, its `AT(...)` and `ALIGN(...)` where it makes
+/// the section, and its `SUBALIGN(...)` where it places an input section
+/// in it by a description of its body. A constraint keeps a section by
+/// its input sections: with none in the body, `ONLY_IF_RO` keeps it and
+/// `ONLY_IF_RW` drops it whatever the inputs. An input section of the
+/// name of the section that no description takes (an orphan) makes the
+/// section too. So a divisor that is 0 there is an Error where ld does
+/// that whatever the inputs, a Warning where the inputs decide it, and
+/// nothing where it never does (checked with GNU ld 2.42, linked with no
+/// input section that matches, with a read-only one, a writable one and
+/// an orphan; probes reject_division_in_section_attributes,
+/// accept_division_in_section_attributes).
+#[test]
+fn divisions_by_zero_in_section_attributes_where_ld_evaluates_them() {
+    use Severity::{Error, Warning};
+    let division = |before: &str, after: &str, constraint: &str, body: &str| {
+        let text = format!(
+            "SECTIONS {{ .text : {{ *(.text) }} .x {before}: {after} {constraint} {{ {body} }} }}\n"
+        );
+        let found: Vec<_> = diags(&text)
+            .into_iter()
+            .filter(|d| d.code == "constant-division")
+            .map(|d| d.severity)
+            .collect();
+        (text, found)
+    };
+    let d = "1/ABSOLUTE(0)";
+    let address = format!("{d} ");
+    let at = format!("AT({d})");
+    let align = format!("ALIGN({d})");
+    let subalign = format!("SUBALIGN({d})");
+    let mut cases: Vec<(&str, &str, &str, &str, Option<Severity>)> = vec![
+        (&address, "", "", "*(.nonex)", Some(Error)),
+        (&address, "", "", "", Some(Error)),
+        (&address, "", "SPECIAL", "", Some(Error)),
+        (&address, "", "ONLY_IF_RO", "LONG(0)", Some(Error)),
+        (&address, "", "ONLY_IF_RO", "", Some(Error)),
+        (&address, "", "ONLY_IF_RO", "*(.nonex)", Some(Warning)),
+        (
+            &address,
+            "",
+            "ONLY_IF_RW",
+            "*(.nonex) x = .;",
+            Some(Warning),
+        ),
+        (&address, "", "ONLY_IF_RW", "x = .;", None),
+        (&address, "", "ONLY_IF_RW", "", None),
+        ("", &subalign, "", "*(.nonex)", Some(Warning)),
+        (
+            "",
+            &subalign,
+            "ONLY_IF_RO",
+            "*(.nonex) x = .;",
+            Some(Warning),
+        ),
+        ("", &subalign, "", "CONSTRUCTORS", Some(Warning)),
+        ("", &subalign, "", "LONG(0)", None),
+        ("", &subalign, "", "", None),
+        ("", &subalign, "ONLY_IF_RW", "x = .;", None),
+    ];
+    for attribute in [&at, &align] {
+        cases.extend([
+            ("", attribute.as_str(), "", "x = .;", Some(Error)),
+            ("", attribute, "", "*(.nonex) LONG(0)", Some(Error)),
+            ("", attribute, "SPECIAL", "x = .;", Some(Error)),
+            ("", attribute, "ONLY_IF_RO", "LONG(0)", Some(Error)),
+            ("", attribute, "", "*(.nonex)", Some(Warning)),
+            ("", attribute, "", "", Some(Warning)),
+            ("", attribute, "", "CONSTRUCTORS", Some(Warning)),
+            (
+                "",
+                attribute,
+                "ONLY_IF_RO",
+                "*(.nonex) x = .;",
+                Some(Warning),
+            ),
+            (
+                "",
+                attribute,
+                "ONLY_IF_RW",
+                "*(.nonex) LONG(0)",
+                Some(Warning),
+            ),
+            ("", attribute, "ONLY_IF_RW", "LONG(0)", None),
+            ("", attribute, "ONLY_IF_RW", "", None),
+        ]);
+    }
+    for (before, after, constraint, body, expected) in cases {
+        let (text, found) = division(before, after, constraint, body);
+        assert_eq!(found, Vec::from_iter(expected), "{text:?}");
+    }
+    // ld makes no section of `/DISCARD/`, but works out its address.
+    for (text, expected) in [
+        (
+            "SECTIONS { /DISCARD/ : AT(1/ABSOLUTE(0)) ALIGN(1/ABSOLUTE(0)) \
+             SUBALIGN(1/ABSOLUTE(0)) { *(.nonex) } }\n",
+            vec![],
+        ),
+        (
+            "SECTIONS { \"/DISCARD/\" : AT(1/ABSOLUTE(0)) { *(.nonex) } }\n",
+            vec![],
+        ),
+        ("SECTIONS { /DISCARD/ 1/ABSOLUTE(0) : { } }\n", vec![Error]),
+        // The `SUBALIGN(...)` of an overlay is that of each of its
+        // sections; its address and `AT(...)` ld works out always.
+        (
+            "SECTIONS { OVERLAY : SUBALIGN(1/ABSOLUTE(0)) { .o1 { LONG(0) } } }\n",
+            vec![],
+        ),
+        (
+            "SECTIONS { OVERLAY : SUBALIGN(1/ABSOLUTE(0)) { .o1 { LONG(0) } .o2 { *(.nonex) } } }\n",
+            vec![Warning],
+        ),
+        (
+            "SECTIONS { OVERLAY 1/ABSOLUTE(0) : AT(1/ABSOLUTE(0)) { .o1 { } } }\n",
+            vec![Error, Error],
+        ),
+    ] {
+        let found: Vec<_> = diags(text)
+            .into_iter()
+            .filter(|d| d.code == "constant-division")
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(found, expected, "{text:?}");
+    }
+    let (d, _) = only(
+        "SECTIONS { .x : AT(1/ABSOLUTE(0)) { *(.nonex) } }\n",
+        "constant-division",
+    );
+    assert!(
+        d.message.contains("where it makes the output section"),
+        "{}",
+        d.message
+    );
+    // The same holds for a `CONSTANT(...)` that ld does not know.
+    for (text, expected) in [
+        (
+            "SECTIONS { .x : AT(CONSTANT(FOO)) { LONG(0) } }\n",
+            vec![Error],
+        ),
+        ("SECTIONS { .x : AT(CONSTANT(FOO)) { } }\n", vec![Warning]),
+        (
+            "SECTIONS { .x : ALIGN(CONSTANT(FOO)) { *(.nonex) } }\n",
+            vec![Warning],
+        ),
+        (
+            "SECTIONS { .x : SUBALIGN(CONSTANT(FOO)) { LONG(0) } }\n",
+            vec![],
+        ),
+        (
+            "SECTIONS { .x CONSTANT(FOO) : ONLY_IF_RW { LONG(0) } }\n",
+            vec![],
+        ),
+        ("SECTIONS { .x CONSTANT(FOO) : { } }\n", vec![Error]),
+    ] {
+        let found: Vec<_> = diags(text)
+            .into_iter()
+            .filter(|d| d.code == "unknown-constant")
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(found, expected, "{text:?}");
+    }
+}
+
 // invalid-number
 
 #[test]

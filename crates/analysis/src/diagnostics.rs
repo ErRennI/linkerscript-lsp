@@ -1858,26 +1858,181 @@ fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
 /// `CREATE_OBJECT_SYMBOLS` (checked with ld 2.42; `CONSTRUCTORS`,
 /// `LINKER_VERSION` and input section descriptions make none).
 fn makes_its_section(section: &SyntaxNode) -> bool {
+    let constrained = section
+        .children()
+        .any(|c| c.kind() == SyntaxKind::SECTION_CONSTRAINT);
+    !constrained && has_making_statement(section)
+}
+
+/// Whether the body of the output section `section` has a statement that
+/// makes GNU ld make the section: an assignment, `PROVIDE`, data, a fill,
+/// `ASSERT` or `CREATE_OBJECT_SYMBOLS` (checked with ld 2.42).
+fn has_making_statement(section: &SyntaxNode) -> bool {
     use SyntaxKind::*;
-    let mut parts = section.children();
-    let constrained = section.children().any(|c| c.kind() == SECTION_CONSTRAINT);
-    !constrained
-        && parts
-            .find(|c| c.kind() == SECTION_BODY)
-            .is_some_and(|body| {
-                body.children().any(|c| {
-                    matches!(
-                        c.kind(),
-                        ASSIGNMENT
-                            | PROVIDE
-                            | DATA_CMD
-                            | ASCIZ_CMD
-                            | FILL_CMD
-                            | ASSERT_CMD
-                            | CREATE_OBJECT_SYMBOLS
-                    )
-                })
-            })
+    body_of(section).is_some_and(|body| {
+        body.children().any(|c| {
+            matches!(
+                c.kind(),
+                ASSIGNMENT
+                    | PROVIDE
+                    | DATA_CMD
+                    | ASCIZ_CMD
+                    | FILL_CMD
+                    | ASSERT_CMD
+                    | CREATE_OBJECT_SYMBOLS
+            )
+        })
+    })
+}
+
+/// The body of `section`, an output section or a section of an overlay.
+fn body_of(section: &SyntaxNode) -> Option<SyntaxNode> {
+    section
+        .children()
+        .find(|c| c.kind() == SyntaxKind::SECTION_BODY)
+}
+
+/// Whether the body of `section`, an output section or a section of an
+/// overlay, may place input sections in it: it has something other than
+/// the statements that ld runs whatever the inputs, such as an input
+/// section description, `KEEP`, `CONSTRUCTORS` (which places the
+/// constructors of the inputs) or an `INCLUDE`.
+fn takes_inputs(section: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    body_of(section).is_some_and(|body| {
+        body.children().any(|c| {
+            !matches!(
+                c.kind(),
+                ASSIGNMENT
+                    | PROVIDE
+                    | DATA_CMD
+                    | ASCIZ_CMD
+                    | FILL_CMD
+                    | ASSERT_CMD
+                    | CREATE_OBJECT_SYMBOLS
+                    | LINKER_VERSION
+            )
+        })
+    })
+}
+
+/// Whether GNU ld keeps the output section `section` for its constraint
+/// (checked with GNU ld 2.42). It drops an `ONLY_IF_RO` section where an
+/// input section placed in it is writable, and an `ONLY_IF_RW` one where
+/// none is: so with nothing in the body that places input sections, it
+/// keeps an `ONLY_IF_RO` section and drops an `ONLY_IF_RW` one whatever
+/// the inputs. It keeps a `SPECIAL` one.
+fn kept(section: &SyntaxNode) -> Evaluated {
+    let constraint = section
+        .children()
+        .find(|c| c.kind() == SyntaxKind::SECTION_CONSTRAINT)
+        .and_then(|c| c.first_token());
+    match constraint.as_ref().map(syntax::SyntaxToken::text) {
+        None | Some("SPECIAL") => Evaluated::Surely,
+        Some(_) if takes_inputs(section) => Evaluated::Maybe,
+        Some("ONLY_IF_RO") => Evaluated::Surely,
+        Some("ONLY_IF_RW") => Evaluated::Never,
+        Some(_) => Evaluated::Maybe,
+    }
+}
+
+/// Whether GNU ld makes the output section `section`, where it works out
+/// its `AT(...)` and `ALIGN(...)` (checked with GNU ld 2.42): never for
+/// `/DISCARD/` or where its constraint drops it; whatever the inputs where
+/// its constraint keeps it and its body has a statement that makes it (see
+/// [`has_making_statement`]); otherwise where an input section is placed
+/// in it, which may be one of its name that nothing else takes (an
+/// orphan), even with an empty body.
+fn made(section: &SyntaxNode) -> Evaluated {
+    if names_discard(section) {
+        return Evaluated::Never;
+    }
+    match kept(section) {
+        Evaluated::Never => Evaluated::Never,
+        Evaluated::Surely if has_making_statement(section) => Evaluated::Surely,
+        _ => Evaluated::Maybe,
+    }
+}
+
+/// Whether GNU ld works out the `SUBALIGN(...)` of `statement`, an output
+/// section or an overlay: where it places an input section in one of its
+/// sections by a description in the body, not for an orphan, and never in
+/// `/DISCARD/` (checked with GNU ld 2.42).
+fn subaligned(statement: &SyntaxNode) -> Evaluated {
+    let places = |section: &SyntaxNode| !names_discard(section) && takes_inputs(section);
+    let any = if statement.kind() == SyntaxKind::OVERLAY_CMD {
+        statement
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::OVERLAY_SECTION)
+            .any(|section| places(&section))
+    } else {
+        places(statement)
+    };
+    if any {
+        Evaluated::Maybe
+    } else {
+        Evaluated::Never
+    }
+}
+
+/// Whether `statement`, an output section or a section of an overlay, is
+/// `/DISCARD/`, which ld also takes quoted.
+fn names_discard(statement: &SyntaxNode) -> bool {
+    // The name is looked at in the green tree, which makes no node
+    // handles, and is put together only if it is as long as `/DISCARD/`.
+    let green = statement.green();
+    let name = green.children().find_map(|c| match c {
+        NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::NAME => Some(n),
+        _ => None,
+    });
+    name.is_some_and(|name| match u32::from(name.text_len()) {
+        9 => name.to_string() == "/DISCARD/",
+        11 => name.to_string() == "\"/DISCARD/\"",
+        _ => false,
+    })
+}
+
+/// Where GNU ld evaluates `node`, an expression node, if it is in the
+/// address, `AT(...)`, `ALIGN(...)` or `SUBALIGN(...)` of an output
+/// section or in the `SUBALIGN(...)` of an overlay: the address where the
+/// constraint of the section keeps it ([`kept`]), `AT(...)` and
+/// `ALIGN(...)` where ld makes the section ([`made`]), `SUBALIGN(...)`
+/// where it places an input section in it ([`subaligned`]). With what
+/// decides it, to tell where ld may not.
+fn attribute_evaluated(node: &SyntaxNode) -> Option<(Evaluated, &'static str)> {
+    use SyntaxKind::*;
+    let attribute = node
+        .ancestors()
+        .find(|n| !is_expression(n.kind()) && n.kind() != ARG_LIST)?;
+    let statement = attribute.parent()?;
+    match (attribute.kind(), statement.kind()) {
+        (SECTION_ADDR, OUTPUT_SECTION) => Some((
+            kept(&statement),
+            ", which it does where the constraint of the output section keeps it",
+        )),
+        (AT_LMA | ALIGN_SPEC, OUTPUT_SECTION) => Some((
+            made(&statement),
+            ", which it does where it makes the output section",
+        )),
+        (SUBALIGN_SPEC, OUTPUT_SECTION | OVERLAY_CMD) => Some((
+            subaligned(&statement),
+            ", which it does where it places an input section in the output section",
+        )),
+        _ => None,
+    }
+}
+
+/// Whether GNU ld evaluates the expression node `node` where it is, with
+/// what decides it where ld may not: as [`evaluated`] has it, and in the
+/// attributes of an output section only where ld uses them (see
+/// [`attribute_evaluated`]).
+fn evaluated_by_ld(node: &SyntaxNode) -> (Evaluated, &'static str) {
+    let (section, when) = attribute_evaluated(node).unwrap_or((Evaluated::Surely, ""));
+    match (evaluated(node), section) {
+        (Evaluated::Never, _) | (_, Evaluated::Never) => (Evaluated::Never, ""),
+        (Evaluated::Maybe, _) => (Evaluated::Maybe, ""),
+        (Evaluated::Surely, section) => (section, when),
+    }
 }
 
 /// A use of an output section in `ADDR(...)` or `LOADADDR(...)` where
@@ -2184,23 +2339,11 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     let body = node
         .parent()
         .filter(|p| p.kind() == SyntaxKind::SECTION_BODY)?;
-    // The name is looked at in the green tree, which makes no node
-    // handles, and is put together only if it is as long as `/DISCARD/`.
     let statement = body.parent()?;
-    let green = statement.green();
-    let name = green.children().find_map(|c| match c {
-        NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::NAME => Some(n),
-        _ => None,
-    })?;
-    // ld takes `"/DISCARD/"` for the same section.
-    let discard = match u32::from(name.text_len()) {
-        9 => name.to_string() == "/DISCARD/",
-        11 => name.to_string() == "\"/DISCARD/\"",
-        _ => false,
-    };
-    if !discard {
+    if !names_discard(&statement) {
         return None;
     }
+    let green = statement.green();
     let what = match node.kind() {
         SyntaxKind::ASSIGNMENT | SyntaxKind::PROVIDE => "an assignment",
         SyntaxKind::ASSERT_CMD => "an `ASSERT`",
@@ -2236,9 +2379,10 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
 /// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no
 /// constant `name`: it knows `MAXPAGESIZE` and `COMMONPAGESIZE`, and stops
 /// with "unknown constant" where it evaluates any other. It evaluates it
-/// wherever it is, which is an Error, but in a branch of `?:` or in a
-/// `PROVIDE`, where it may not, which is a Warning (checked with GNU ld
-/// 2.42).
+/// wherever it is, which is an Error, but in a branch of `?:`, in a
+/// `PROVIDE` or in an attribute of an output section that ld uses only for
+/// some inputs, where it may not, which is a Warning (see
+/// [`evaluated_by_ld`]; checked with GNU ld 2.42).
 fn unknown_constant(call: &CallExpr) -> Option<Diagnostic> {
     let Expr::NameRef(arg) = call.args().next()? else {
         return None;
@@ -2248,13 +2392,14 @@ fn unknown_constant(call: &CallExpr) -> Option<Diagnostic> {
         return None;
     }
     let known = "it knows `MAXPAGESIZE` and `COMMONPAGESIZE`";
-    let (severity, message) = match evaluated(call.syntax()) {
+    let (evaluated, when) = evaluated_by_ld(call.syntax());
+    let (severity, message) = match evaluated {
         Evaluated::Never => return None,
         Evaluated::Maybe => (
             Severity::Warning,
             format!(
                 "`{name}` is no constant for GNU ld, which stops with \"unknown constant\" \
-                 if it evaluates this; {known}"
+                 if it evaluates this{when}; {known}"
             ),
         ),
         Evaluated::Surely => (
@@ -2482,9 +2627,10 @@ const EVAL_TIME_BUDGET: usize = 1 << 16;
 /// `CONSTANT(MAXPAGESIZE)` and `CONSTANT(COMMONPAGESIZE)`, which are 0
 /// for every page size (a power of two, which `-z max-page-size` and `-z
 /// common-page-size` may set); what it divides may be anything, as in
-/// `y / 0`. In a `PROVIDE` or a branch of `?:` that ld may not take, that
-/// is a Warning. ld works out the `AT(...)` and `FLAGS(...)` of a segment
-/// without stopping at a division.
+/// `y / 0`. In a `PROVIDE`, a branch of `?:` that ld may not take, or an
+/// attribute of an output section that ld uses only for some inputs (see
+/// [`evaluated_by_ld`]), that is a Warning. ld works out the `AT(...)` and
+/// `FLAGS(...)` of a segment without stopping at a division.
 fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut Vec<Diagnostic>) {
     let green = expr.green();
     let pages = |name: &str| -> Vec<u64> {
@@ -2527,13 +2673,14 @@ fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut V
             continue;
         }
         let op = if op == SyntaxKind::PERCENT { "%" } else { "/" };
-        let (severity, message) = match evaluated(&division) {
+        let (evaluated, when) = evaluated_by_ld(&division);
+        let (severity, message) = match evaluated {
             Evaluated::Never => continue,
             Evaluated::Maybe => (
                 Severity::Warning,
                 format!(
                     "the divisor is 0 whatever the input files: GNU ld stops with \"{op} by \
-                     zero\" if it evaluates this"
+                     zero\" if it evaluates this{when}"
                 ),
             ),
             Evaluated::Surely => (
