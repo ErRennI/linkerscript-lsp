@@ -940,6 +940,8 @@ fn files(p: &mut Parser, keyword: &str) {
             p.leave();
         } else if at_name_start(p) {
             check.name(p);
+            // ld reads `AS_NEEDED` alone as its keyword, which wants `(`.
+            keyword_as_name(p, |p| 1 + p.joined_run(1, FILE_NAME_TOKENS), &["AS_NEEDED"]);
             name(p, FILE_NAME_TOKENS);
         } else if p.at(COMMA) {
             check.comma(p);

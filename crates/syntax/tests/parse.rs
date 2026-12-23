@@ -844,6 +844,39 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// In the files of `INPUT`, `GROUP` and `AS_NEEDED`, GNU ld reads the word
+/// `AS_NEEDED` alone as its keyword, which wants a `(`: `GROUP(AS_NEEDED)`
+/// is a syntax error; glued to more, quoted or nested, it is fine (probes
+/// reject_as_needed_alone, accept_as_needed_names).
+#[test]
+fn as_needed_alone_is_no_file_name() {
+    for text in [
+        "INPUT(AS_NEEDED(AS_NEEDED))",
+        "GROUP(AS_NEEDED)",
+        "INPUT(x.o AS_NEEDED)",
+        "INPUT(AS_NEEDED x.o)",
+        "INPUT(x.o, AS_NEEDED)",
+    ] {
+        assert_eq!(
+            parse(text).errors().len(),
+            1,
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
+    }
+    for text in [
+        "INPUT(AS_NEEDED(AS_NEEDED(x.o)))",
+        "INPUT(\"AS_NEEDED\")",
+        "INPUT(AS_NEEDED.o -lAS_NEEDED AS_NEEDED, x.o)",
+    ] {
+        assert!(
+            parse(text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
+    }
+}
+
 /// GNU ld wants a section name pattern in the list of an input section
 /// description: `*()` is a syntax error; `*(,)` reads the pattern `,`
 /// (probes reject_empty_section_list, accept_comma_section_patterns).
