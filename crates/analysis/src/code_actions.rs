@@ -774,6 +774,13 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
                 }
             })
     };
+    // `x += 1` defines `x` only where something else does.
+    let only_compound = |def: &Def| {
+        def.kind == DefKind::Symbol
+            && model
+                .defs_named(DefKind::Symbol, &def.name)
+                .all(|d| d.compound)
+    };
     let mut close: Vec<(usize, &str)> = model
         .defs()
         .iter()
@@ -781,7 +788,7 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
         // `. = ...` defines no name, and `/DISCARD/` is no section.
         .filter(|def| def.name != "." && def.name != "/DISCARD/")
         .filter(|def| usable.as_ref().is_none_or(|u| u.contains(&def.name)))
-        .filter(|def| !alias_read_after(def))
+        .filter(|def| !only_compound(def) && !alias_read_after(def))
         // A symbol or alias cannot be used in its own definition. A
         // section's definition holds other things, so it is left in.
         .filter(|def| {

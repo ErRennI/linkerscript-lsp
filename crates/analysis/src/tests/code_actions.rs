@@ -1261,6 +1261,16 @@ fn no_change_to_an_alias_ld_reads_after_the_use() {
 }
 
 #[test]
+fn no_change_to_a_symbol_that_only_a_compound_assignment_defines() {
+    // `x += 1` reads `x`: it defines `x` only where something else does,
+    // and a use changed to `x` keeps its Warning (a fuzz find).
+    let text = "SECTIONS { .t xt : { *(.text) } }\nx += 1;\n";
+    assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
+    let text = "SECTIONS { .t xt : { *(.text) } }\nx = 0;\nx += 1;\n";
+    assert_eq!(change_titles(&actions(text)), ["Change to `x`"]);
+}
+
+#[test]
 fn no_fix_makes_a_statement_ld_rejects() {
     // An assignment in `/DISCARD/` stops ld ("illegal use of `/DISCARD/'
     // section"), as a file name `_a=.` there does not: no spaces are
