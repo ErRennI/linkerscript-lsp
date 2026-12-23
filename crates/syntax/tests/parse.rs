@@ -770,6 +770,29 @@ fn a_parenthesis_after_a_function_in_an_address_starts_its_arguments() {
     }
 }
 
+/// A name such as `.a:b` is that of an output section where a section
+/// header follows it; `/*` right after the first word of the address opens
+/// no comment for GNU ld 2.42, which links `.a:b x/* (A) : {` as it does
+/// `.a:b x/*(A) : {`, which the formatter writes so (fuzz, fix round 4).
+#[test]
+fn a_comment_glued_to_an_address_hides_no_section_header() {
+    for text in [
+        "x = 2;\nSECTIONS { .a:b x/* (A) : { *(.text) } }",
+        "x = 2;\nSECTIONS { .a:b x/*(A) : { *(.text) } }",
+        "x = 2;\nSECTIONS { .a:b x/* 2 : { *(.text) } }",
+    ] {
+        let parse = parse(text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let name = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::OUTPUT_SECTION)
+            .and_then(|s| s.first_child())
+            .unwrap();
+        assert_eq!(name.to_string(), ".a:b", "{text:?}");
+    }
+}
+
 /// In its SCRIPT state, where GNU ld reads the first word of an output
 /// section's address, `[` and `]` go on with a name, and `/` alone is a
 /// name: `x[1]`, `x[`, `/[1]`, `x[1]/` and `/` are symbols there (probe

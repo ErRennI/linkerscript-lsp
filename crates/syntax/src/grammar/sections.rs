@@ -453,6 +453,16 @@ fn closing_paren(p: &Parser, open: usize) -> Option<usize> {
 fn section_header_follows(p: &Parser, n: usize) -> bool {
     let mut depth = 0u32;
     for i in n..n + HEADER_LOOKAHEAD {
+        if i > n
+            && matches!(p.nth(i - 1), IDENT | NUMBER)
+            && p.nth_rest(i - 1)[p.nth_text(i - 1).len()..].starts_with("/*")
+        {
+            // Right after a word, `/*` opens no comment for ld, as in
+            // `.a:b x/* 2 : {`, where commands are lexed: what follows is
+            // not lexed as ld reads it, and the name is taken to be that of
+            // a section, as past the lookahead.
+            return true;
+        }
         match p.nth(i) {
             EOF => return false,
             COLON if depth == 0 => return true,
