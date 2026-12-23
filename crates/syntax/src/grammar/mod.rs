@@ -6,7 +6,9 @@ mod phdrs;
 mod sections;
 mod version;
 
-use crate::lexer::{next_token, script_skipped_len, Before, LexMode};
+use crate::lexer::{
+    next_token, script_skipped_len, starts_no_wild_token, wild_name_len, Before, LexMode,
+};
 use crate::parser::Parser;
 use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
@@ -293,6 +295,13 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     match top_level_cmd(p) {
         None => false,
         Some(Cmd::Block(_)) => opener_follows(p, L_CURLY),
+        // In a section body, GNU ld's WILD state reads `PROVIDE`,
+        // `PROVIDE_HIDDEN` and `HIDDEN` as keywords wherever its name ends
+        // with them, also with no `(` after them (a syntax error); the
+        // names of other commands are names of files there.
+        Some(Cmd::Provide) if p.in_section_body() => {
+            wild_name_len(p.nth_rest(0)) == p.current_text().len()
+        }
         Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Provide) => opener_follows(p, L_PAREN),
         // ld reads the `(` of `ASSERT` in its EXPRESSION state.
         Some(Cmd::Assert) => p.nth(1) == L_PAREN,
@@ -304,14 +313,59 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
 }
 
 /// Whether `opener` follows the keyword that is the current token, or
-/// follows characters after it that GNU ld skips where it reads commands,
-/// in its SCRIPT state, as in `SECTIONS | {` (see
-/// [`skip_what_script_skips`]).
-fn opener_follows(p: &Parser, opener: SyntaxKind) -> bool {
+/// follows characters after it that GNU ld skips where it reads the
+/// keyword. Where ld reads commands, in its SCRIPT state, those are the
+/// characters of [`skip_what_script_skips`], as in `SECTIONS | {`. In a
+/// section body, in its WILD state, they are `|`, `%`, `<` and `>`, as in
+/// `KEEP|(`, and the keyword must end the name there: a name goes on
+/// through `*`, `?`, `[` and a comment, so that `ENTRY*(.text)` is a file
+/// pattern and `KEEP/**/(` no keyword.
+pub(crate) fn opener_follows(p: &Parser, opener: SyntaxKind) -> bool {
+    if p.in_section_body() {
+        return wild_name_len(p.nth_rest(0)) == p.current_text().len()
+            && (p.nth(1) == opener
+                || matches!(token_after_wild_skipped(p.nth_rest(1)),
+                    Some((kind, _)) if kind == opener));
+    }
     p.nth(1) == opener
         || (p.lex_mode() == LexMode::Script
             && matches!(token_after_script_skipped(p.nth_rest(1)),
                 Some((kind, _)) if kind == opener))
+}
+
+/// Like [`token_after_script_skipped`], for GNU ld's WILD state, which
+/// skips what starts no token of [`LexMode::Wild`], such as `|`, `%`, `<`
+/// and `>`: the token after them, lexed in that mode, with its text.
+fn token_after_wild_skipped(mut rest: &str) -> Option<(SyntaxKind, &str)> {
+    let mut skipped = false;
+    loop {
+        if starts_no_wild_token(rest) {
+            skipped = true;
+            let c = rest.chars().next().expect("a character starts no token");
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        if !skipped || rest.is_empty() {
+            return None;
+        }
+        let (kind, len) = next_token(rest, &mut Before::default(), LexMode::Wild);
+        if !kind.is_trivia() {
+            return Some((kind, &rest[..len]));
+        }
+        rest = &rest[len..];
+    }
+}
+
+/// Skips what GNU ld skips in its state `state` before the next token:
+/// what [`skip_what_script_skips`] skips in its SCRIPT state, and `|`, `%`,
+/// `<` and `>` in its WILD state, where it reads section bodies. Returns
+/// whether there was anything to skip.
+pub(crate) fn skip_what_state_skips(p: &mut Parser, state: LexMode) -> bool {
+    match state {
+        LexMode::Script => skip_what_script_skips(p),
+        LexMode::Wild => sections::skip_what_wild_skips(p),
+        _ => false,
+    }
 }
 
 /// An assignment that starts here, as GNU ld reads names in commands; see
@@ -535,9 +589,7 @@ fn name(p: &mut Parser, names: &[SyntaxKind]) {
 fn include_cmd(p: &mut Parser, state: LexMode) {
     let m = p.start();
     p.bump(IDENT);
-    if state == LexMode::Script {
-        skip_what_script_skips(p);
-    }
+    skip_what_state_skips(p, state);
     if at_name_start(p) {
         name(p, NAME_TOKENS);
     } else {
@@ -594,9 +646,7 @@ fn assignment_stmt(p: &mut Parser, target: LexMode) {
     let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) && !ASSIGN_OPS.contains(&p.nth(1))
     {
         p.bump(IDENT);
-        if target == LexMode::Script {
-            skip_what_script_skips(p);
-        }
+        skip_what_state_skips(p, target);
         if p.expect(L_PAREN) {
             if target == LexMode::Script {
                 skip_what_script_skips(p);

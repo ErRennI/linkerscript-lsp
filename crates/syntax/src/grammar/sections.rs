@@ -610,6 +610,7 @@ fn section_attribute(p: &mut Parser) -> bool {
 fn keyword_expr(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
     p.bump(IDENT);
+    skip_what_wild_skips(p);
     p.bump(L_PAREN);
     expr::expr(p);
     p.expect(R_PAREN);
@@ -704,7 +705,7 @@ fn body(p: &mut Parser) {
 /// The items of a section body, up to `}`, the end of the input, a command
 /// that cannot appear there or the next output section.
 pub(super) fn body_items(p: &mut Parser) {
-    item_list(p, body_item);
+    p.section_body(|p| item_list(p, body_item));
 }
 
 /// One statement or input section description in a section body. Returns
@@ -782,7 +783,7 @@ fn body_item(p: &mut Parser) -> bool {
 /// there was anything to skip: not where the WILD state goes on with the
 /// name before, through a comment that commands read as one, as in
 /// `x/**/>`.
-fn skip_what_wild_skips(p: &mut Parser) -> bool {
+pub(super) fn skip_what_wild_skips(p: &mut Parser) -> bool {
     let rest = p.nth_rest(0);
     if !starts_no_wild_token(rest) {
         return false;
@@ -936,7 +937,7 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
     if statement(p, LexMode::Wild) {
         return Some(true);
     }
-    if p.at(IDENT) && p.nth(1) == L_PAREN {
+    if p.at(IDENT) && super::opener_follows(p, L_PAREN) {
         let kw = p.current_text();
         if kw == "KEEP" {
             keep(p);
@@ -995,6 +996,7 @@ fn at_pattern_cut_by_comment(p: &Parser) -> bool {
 fn keep(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
+    skip_what_wild_skips(p);
     p.bump(L_PAREN);
     let list = p.relex_until_close(LexMode::Wild);
     loop {

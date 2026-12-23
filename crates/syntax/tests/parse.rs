@@ -222,6 +222,84 @@ const COMMAND_STATE_SHAPES: &[&str] = &[
     "SECTIONS { .text : { *(.text) } ENTRY {c} (_start) }",
 ];
 
+/// In section bodies GNU ld reads in its WILD state: a name goes on
+/// through `*`, `?`, `[` and a comment, so that `ENTRY*(.text)` is a file
+/// pattern there, and `|`, `%`, `<` and `>` are skipped with a warning,
+/// also between a keyword and its `(`, as in `KEEP|(*(.text))`. ld 2.42
+/// links each of these (probe accept_wild_keywords_in_bodies).
+#[test]
+fn keywords_in_section_bodies_are_read_in_the_wild_state() {
+    let keywords = [
+        "ENTRY",
+        "EXTERN",
+        "GROUP",
+        "HIDDEN",
+        "INPUT",
+        "LD_FEATURE",
+        "NOCROSSREFS",
+        "OUTPUT",
+        "OUTPUT_ARCH",
+        "OUTPUT_FORMAT",
+        "PROVIDE",
+        "REGION_ALIAS",
+        "SEARCH_DIR",
+        "STARTUP",
+        "TARGET",
+    ];
+    for keyword in keywords {
+        for glued in ["*", "* ", "?", "[", "*?"] {
+            let pattern = format!("{keyword}{glued}(.text)");
+            for text in [
+                format!("SECTIONS {{ .t : {{ {pattern} }} .d : {{ *(.data) }} }}"),
+                format!("SECTIONS {{ OVERLAY 0 : {{ .o1 {{ {pattern} }} .o2 {{ *(.b) }} }} }}"),
+            ] {
+                assert_no_errors(&text);
+                assert!(parse(&text).invalid_chars().is_empty(), "{text:?}");
+                let sections = node_texts(&text, SyntaxKind::INPUT_SECTION);
+                assert_eq!(sections[0], pattern, "{text:?}");
+            }
+        }
+    }
+    for skipped in ["|", "%", "<", ">", " | ", "||"] {
+        for (item, kind) in [
+            ("KEEP{c}(*(.data))", SyntaxKind::KEEP),
+            ("PROVIDE{c}(x = 1);", SyntaxKind::PROVIDE),
+            ("PROVIDE_HIDDEN{c}(x = 1);", SyntaxKind::PROVIDE),
+            ("HIDDEN{c}(x = 1);", SyntaxKind::PROVIDE),
+            ("LONG{c}(1)", SyntaxKind::DATA_CMD),
+            ("FILL{c}(0x90)", SyntaxKind::FILL_CMD),
+        ] {
+            let text = format!(
+                "SECTIONS {{ .t : {{ {} *(.text) }} }}",
+                item.replace("{c}", skipped)
+            );
+            assert_no_errors(&text);
+            assert!(!parse(&text).invalid_chars().is_empty(), "{text:?}");
+            assert_eq!(
+                count_nodes(&text, kind),
+                1,
+                "{text:?}\n{}",
+                debug_tree(&text)
+            );
+        }
+    }
+    // A comment glued to a keyword goes on with the name: `LONG/**/(1)` is
+    // a file pattern, and `KEEP/**/(*(.text))` a syntax error.
+    let text = "SECTIONS { .t : { LONG/**/(1) *(.text) } }";
+    assert_no_errors(text);
+    assert_eq!(count_nodes(text, SyntaxKind::DATA_CMD), 0);
+    // ld stops with a syntax error at these: `PROVIDE` and `HIDDEN` are
+    // keywords there whatever follows.
+    for text in [
+        "SECTIONS { .t : { KEEP/**/(*(.text)) } }",
+        "SECTIONS { .t : { PROVIDE/**/(x = 1); *(.text) } }",
+        "SECTIONS { .t : { PROVIDE *(.text) } }",
+        "SECTIONS { .t : { HIDDEN *(.text) } }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {

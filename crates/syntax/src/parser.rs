@@ -215,6 +215,9 @@ pub(crate) struct Parser<'t> {
     /// `OVERLAY`, out of any parentheses in it; see
     /// [`Parser::section_address`].
     in_section_address: bool,
+    /// Whether the parser is in a section body; see
+    /// [`Parser::section_body`].
+    in_section_body: bool,
     /// The error reported last; see [`Parser::push_error`].
     last_error: Option<SyntaxError>,
     /// See [`Parser::note_assignment_read_as_files`].
@@ -250,6 +253,7 @@ impl<'t> Parser<'t> {
             eof_error_reported: false,
             section_line_error: None,
             in_section_address: false,
+            in_section_body: false,
             last_error: None,
             assignments_read_as_files: Vec::new(),
         }
@@ -361,13 +365,32 @@ impl<'t> Parser<'t> {
     /// the limit allows one more level inside an expression than elsewhere:
     /// [`MAX_DEPTH`] levels of parentheses. No other recursive construct
     /// holds an expression, or is held in one.
+    /// GNU ld reads it in its EXPRESSION state, also in a section body, so
+    /// that [`Parser::in_section_body`] is `false` in it.
     pub(crate) fn expression(&mut self, parse: impl FnOnce(&mut Self)) {
         let outermost = !self.in_expression;
         self.in_expression = true;
+        let body = std::mem::replace(&mut self.in_section_body, false);
         parse(self);
+        self.in_section_body = body;
         if outermost {
             self.in_expression = false;
         }
+    }
+
+    /// Parses the items of a section body with `parse`. GNU ld reads them
+    /// in its WILD state, also the keywords of the commands there, which
+    /// [`Parser::in_section_body`] tells.
+    pub(crate) fn section_body(&mut self, parse: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_section_body, true);
+        parse(self);
+        self.in_section_body = outer;
+    }
+
+    /// Whether the parser is in the items of a section body, out of any
+    /// expression in them; see [`Parser::section_body`].
+    pub(crate) fn in_section_body(&self) -> bool {
+        self.in_section_body
     }
 
     /// Parses the address of an output section or `OVERLAY` with `parse`.

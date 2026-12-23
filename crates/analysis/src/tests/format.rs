@@ -419,9 +419,12 @@ const COMMENTS_GLUED_TO_NAMES: &[(&str, &str, &[&str])] = &[
         "SECTIONS {\n    .t : AT/**/ (0x100) {\n        *(.text)\n    }\n}\n",
         &[],
     ),
+    // In a section body the comment goes on with the name: `LONG/**/` is
+    // a file pattern there, not the keyword (and `KEEP/**/(*(.text))` a
+    // syntax error).
     (
-        "SECTIONS { .t : { KEEP/**/(*(.text)) } }",
-        "SECTIONS {\n    .t : {\n        KEEP/**/ (*(.text))\n    }\n}\n",
+        "SECTIONS { .t : { LONG/**/(1) *(.text) } }",
+        "SECTIONS {\n    .t : {\n        LONG/**/(1)\n        *(.text)\n    }\n}\n",
         &[],
     ),
     (
