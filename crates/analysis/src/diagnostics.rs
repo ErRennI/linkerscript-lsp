@@ -604,10 +604,12 @@ fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Ve
 
 /// Whether `written` is a name only where GNU ld reads names as it does in
 /// commands: with a character that an expression goes on past, as `+` in
-/// `base+0x10`. (`/` and `~`, as in `y/2` and `~0`, glue names in
+/// `base+0x10`, or a `~` that starts it, the complement in expressions.
+/// (`/` and `~` after the start, as in `y/2` and `a~b`, glue names in
 /// expressions too; see [`undefined_symbol`].)
 pub(crate) fn glued_as_in_commands(written: &str) -> bool {
-    !written.starts_with('"') && written.contains(['+', '-', '=', ',', '[', ']'])
+    !written.starts_with('"')
+        && (written.starts_with('~') || written.contains(['+', '-', '=', ',', '[', ']']))
 }
 
 /// Whether `written`, a name that GNU ld reads as it reads names in

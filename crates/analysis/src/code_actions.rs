@@ -624,10 +624,16 @@ fn parenthesize_address(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(
 /// no operator between two operands, so a name with one there (`a~b`,
 /// `a/b~c`) gets no fix. Where a comment follows a name that ends in `/`,
 /// as in `y/* c */`, that `/` is spaced before only, which makes ld read
-/// the comment ("Add a space before `/*`").
+/// the comment ("Add a space before `/*`"). A name that starts with `~`
+/// gets none: ld reads it so only as in commands, as in the first word of
+/// an output section's address, where the `~` stays part of the name
+/// before the first `/` (`~y / 2` divides the symbol `~y`).
 fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let text = an.file_text(file);
     let written = &text[d.range];
+    if written.starts_with('~') {
+        return None;
+    }
     let rest = &text[usize::from(d.range.end())..];
     let pieces: Vec<&str> = written.split('/').collect();
     let last = pieces.len() - 1;

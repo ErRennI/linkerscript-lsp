@@ -1237,6 +1237,19 @@ fn no_spaces_around_an_assignment_whose_value_ld_would_reject() {
     }
 }
 
+/// In the first word of an output section's address GNU ld reads names as
+/// in commands, where a `~` that starts one is part of it: `~y/20` is one
+/// name, and with spaces around `/` the name `~y` is left (probe
+/// accept_address_tilde_names). No fix is offered there; `~y` alone is
+/// put in parentheses, where ld reads the complement.
+#[test]
+fn a_name_that_starts_with_a_tilde_in_an_address() {
+    let text = "y = 0x40000;\nSECTIONS { .text ~y/20 : { *(.text) } }\n";
+    assert_eq!(other_titles(text), Vec::<String>::new());
+    let text = "y = 0x40000;\nSECTIONS { .text ~y : { *(.text) } }\n";
+    assert_eq!(other_titles(text), ["Put `~y` in parentheses"]);
+}
+
 #[test]
 fn no_spaces_around_an_assignment_that_leaves_files_after_it() {
     // With spaces around the first `=`, ld reads `x = a` and then the file

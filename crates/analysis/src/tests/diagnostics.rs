@@ -1170,6 +1170,33 @@ fn glued_names_that_are_defined_or_quoted_are_no_glued_operators() {
     assert_codes("x = \"y/2\";", &["undefined-symbol"]);
 }
 
+/// A `~` that starts the first word of an output section's address is part
+/// of the name for GNU ld, which reads that word as in commands: `~y/20`
+/// is one symbol there, as `y/20` is in expressions, where a `~` before a
+/// name is the complement (probe accept_address_tilde_names).
+#[test]
+fn a_tilde_that_starts_the_first_word_of_an_address_is_part_of_the_name() {
+    let text = "y = 0x40000;\nSECTIONS { .text ~y/20 : { *(.text) } }\n";
+    let (d, found) = only(text, "glued-operator");
+    assert_eq!(found, "~y/20");
+    assert_eq!(
+        d.message,
+        "ld reads `~y/20`, the first word of the address, as one symbol name, which is not \
+         defined in the script"
+    );
+    let (d, found) = only(
+        "y = 1;\nSECTIONS { .text ~y : { *(.text) } }\n",
+        "glued-operator",
+    );
+    assert_eq!(found, "~y");
+    assert!(
+        d.message
+            .ends_with("; in parentheses, as `(~y)`, ld reads an expression"),
+        "{}",
+        d.message
+    );
+}
+
 /// The script of `ld --verbose`, if GNU ld is on the `PATH`.
 fn ld_default_script() -> Option<String> {
     let out = std::process::Command::new("ld")
@@ -2612,12 +2639,15 @@ fn first_word_of_an_address_is_a_name_for_ld() {
     }
     let text = "\"/b-2\" = 0x1000;\nSECTIONS { .t /b-2 : { *(.text) } }\n";
     assert_eq!(diags(text), [], "{text}");
-    // `~0` is a name in expressions too, and `(~0)` is no address to give.
+    // There `~0` is the symbol `~0` for ld ("non constant or forward
+    // reference address expression"), and `(~0)` the complement of 0.
     let text = "SECTIONS { .text ~0 : { *(.text) } }\n";
     let (d, covered) = only(text, "glued-operator");
     assert_eq!(covered, "~0");
     assert!(
-        d.message.contains("only a prefix operator"),
+        d.message.contains("the first word of the address")
+            && d.message.contains("`(~0)`")
+            && !d.message.contains("only a prefix operator"),
         "{}",
         d.message
     );
