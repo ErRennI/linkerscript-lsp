@@ -1620,7 +1620,7 @@ fn nonconstant_alignments_stop_ld() {
         ("DATA_SEGMENT_END(.)", "DATA_SEGMENT_END(.)"),
         ("x + SIZEOF(.a)", "SIZEOF(.a)"),
     ] {
-        let text = format!("{START}ALIGN({align}) {{ *(.data) }} }}\n");
+        let text = format!("{START}ALIGN({align}) {{ LONG(0) *(.data) }} }}\n");
         let (d, found) = only(&text, "nonconstant-alignment");
         assert_eq!(
             (d.severity, found.as_str()),
@@ -1653,6 +1653,50 @@ fn nonconstant_alignments_stop_ld() {
     // `SUBALIGN` takes the address of a section placed before.
     let text = format!("{START}SUBALIGN(ADDR(.a)) {{ *(.data) }} }}\n");
     assert_eq!(diags(&text), [], "{text:?}");
+}
+
+/// GNU ld works out the alignment where it makes the section, and it
+/// makes it for a statement of its body that is no input section
+/// description: an assignment, `PROVIDE`, data, a fill, `ASSERT` or
+/// `CREATE_OBJECT_SYMBOLS`. Otherwise only an input section placed there
+/// makes it, and a constraint (`ONLY_IF_RW`, `ONLY_IF_RO`) keeps it or not
+/// by the input sections: that depends on the inputs, a Warning (probes
+/// accept_alignment_of_sections_ld_may_not_make, checked with ld 2.42).
+#[test]
+fn nonconstant_alignments_of_sections_ld_may_not_make_are_warnings() {
+    let at = |constraint: &str, body: &str| {
+        let text = format!(
+            "SECTIONS {{ .text : {{ *(.text) }} .x : ALIGN(SIZEOF(.text)) {constraint} {{ {body} }} }}\n"
+        );
+        let (d, _) = only(&text, "nonconstant-alignment");
+        d.severity
+    };
+    for body in [
+        "x = .;",
+        ". = . + 1;",
+        "HIDDEN(h = 1);",
+        "PROVIDE(p = 1);",
+        "PROVIDE_HIDDEN(p = 1);",
+        "LONG(0)",
+        "ASCIZ \"x\"",
+        "FILL(0)",
+        "ASSERT(1, \"m\");",
+        "CREATE_OBJECT_SYMBOLS",
+        "*(.none) x = .;",
+    ] {
+        assert_eq!(at("", body), Severity::Error, "{body:?}");
+        assert_eq!(at("ONLY_IF_RW", body), Severity::Warning, "{body:?}");
+        assert_eq!(at("ONLY_IF_RO", body), Severity::Warning, "{body:?}");
+    }
+    for body in [
+        "",
+        "*(.data)",
+        "KEEP(*(.none))",
+        "CONSTRUCTORS",
+        "LINKER_VERSION",
+    ] {
+        assert_eq!(at("", body), Severity::Warning, "{body:?}");
+    }
 }
 
 // discarded-statement

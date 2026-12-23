@@ -1718,22 +1718,65 @@ fn nonconstant_fill(node: &SyntaxNode) -> Option<Diagnostic> {
 /// `ALIGN_SPEC`, that GNU ld cannot work out where it makes the section,
 /// before it places any: it stops with "nonconstant expression for section
 /// alignment" (checked with GNU ld 2.42). Symbols are fine there.
+///
+/// ld works it out where it makes the section, which it does for a
+/// statement of the body other than input section descriptions (see
+/// [`makes_its_section`]); otherwise only for an input section placed
+/// there, which the inputs decide, a Warning.
 fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
-    node.parent()
+    let section = node
+        .parent()
         .filter(|p| p.kind() == SyntaxKind::OUTPUT_SECTION)?;
     let expr = node.children().find(|c| is_expression(c.kind()))?;
     let nonconstant = nonconstant_in(&expr, false)?;
     let what = nonconstant.text().to_string();
+    let (severity, when) = if makes_its_section(&section) {
+        (Severity::Error, "")
+    } else {
+        (
+            Severity::Warning,
+            ", where an input section placed in it makes ld make the section",
+        )
+    };
     Some(Diagnostic {
         range: nonconstant.text_range(),
-        severity: Severity::Error,
+        severity,
         code: "nonconstant-alignment",
         message: format!(
             "GNU ld works out the alignment of an output section before it places any \
              section: with `{what}` in it, it stops with \"nonconstant expression for \
-             section alignment\""
+             section alignment\"{when}"
         ),
     })
+}
+
+/// Whether GNU ld makes the output section `section` whatever the inputs
+/// are: it has no constraint (`ONLY_IF_RW` or `ONLY_IF_RO`, which keep it
+/// or not by its input sections), and its body has a statement that makes
+/// it, an assignment, `PROVIDE`, data, a fill, `ASSERT` or
+/// `CREATE_OBJECT_SYMBOLS` (checked with ld 2.42; `CONSTRUCTORS`,
+/// `LINKER_VERSION` and input section descriptions make none).
+fn makes_its_section(section: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    let mut parts = section.children();
+    let constrained = section.children().any(|c| c.kind() == SECTION_CONSTRAINT);
+    !constrained
+        && parts
+            .find(|c| c.kind() == SECTION_BODY)
+            .is_some_and(|body| {
+                body.children().any(|c| {
+                    matches!(
+                        c.kind(),
+                        ASSIGNMENT
+                            | PROVIDE
+                            | DATA_CMD
+                            | ASCIZ_CMD
+                            | FILL_CMD
+                            | ASSERT_CMD
+                            | CREATE_OBJECT_SYMBOLS
+                    )
+                })
+            })
 }
 
 /// A use of an output section in `ADDR(...)` or `LOADADDR(...)` where
