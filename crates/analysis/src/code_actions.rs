@@ -11,8 +11,8 @@ use syntax::ast::{AstNode, CallExpr};
 use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::diagnostics::{
-    assignment_operator, diagnostics, node_covering, read_order, roots, unseen_definitions,
-    Diagnostic,
+    assignment_operator, diagnostics, expression_errors, node_covering, read_order, roots,
+    unseen_definitions, Diagnostic,
 };
 use crate::docs::{self, DocKind};
 use crate::format::INDENT;
@@ -135,10 +135,12 @@ fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Op
     let (title, edit) = fix?;
     let mut text = an.file_text(edit.file).to_string();
     text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
-    let errors = syntax::parse_fragment(&text, an.fragment_kind(edit.file))
-        .errors()
-        .len();
-    (errors <= an.parse(edit.file).errors().len()).then(|| CodeAction {
+    let fixed = syntax::parse_fragment(&text, an.fragment_kind(edit.file));
+    let made = TextRange::at(edit.range.start(), TextSize::of(edit.new_text.as_str()));
+    let errors = fixed.errors().len() + expression_errors(&fixed, made);
+    let before = an.parse(edit.file);
+    let had = before.errors().len() + expression_errors(before, edit.range);
+    (errors <= had).then(|| CodeAction {
         title,
         diagnostic_code: d.code,
         diagnostic_range: d.range,
@@ -602,6 +604,9 @@ fn builtin(name: &str) -> Option<&'static docs::KeywordDoc> {
 fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let written = &an.file_text(file)[d.range];
     let op = assignment_operator(written)?;
+    if !reads_as_expression(&written[op.end..]) {
+        return None;
+    }
     let before = if written[..op.start].ends_with(char::is_whitespace) {
         ""
     } else {
@@ -622,6 +627,37 @@ fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(Stri
         new_text: format!("{before}{op_text}{after}"),
     };
     Some((format!("Add spaces around `{op_text}`"), edit))
+}
+
+/// Whether `value`, the value of an assignment that a fix would make GNU ld
+/// read, reads as an expression: it is not empty, each of its numbers is
+/// valid, and each name called in it is a function of expressions. ld
+/// stops with a syntax error at `1NOCROSSREFS` or `RALIGN(4)`.
+fn reads_as_expression(value: &str) -> bool {
+    let tokens: Vec<(SyntaxKind, &str)> = lex(value)
+        .into_iter()
+        .scan(0usize, |start, token| {
+            let at = *start;
+            *start += usize::from(token.len);
+            Some((token.kind, &value[at..*start]))
+        })
+        .filter(|(kind, _)| !kind.is_trivia())
+        .collect();
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .enumerate()
+            .all(|(i, &(kind, text))| match kind {
+                SyntaxKind::NUMBER => parse_number(text).is_some(),
+                SyntaxKind::IDENT
+                    if tokens
+                        .get(i + 1)
+                        .is_some_and(|t| t.0 == SyntaxKind::L_PAREN) =>
+                {
+                    builtin(text).is_some_and(|f| f.signature.contains('('))
+                }
+                _ => true,
+            })
 }
 
 /// The most names offered for a misspelled one.

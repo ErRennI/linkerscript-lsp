@@ -1125,6 +1125,22 @@ fn add_spaces_around_an_assignment_read_as_files() {
     );
 }
 
+#[test]
+fn no_spaces_around_an_assignment_whose_value_ld_would_reject() {
+    // ld links each (the item is a file name), but with spaces around the
+    // operator it stops with a syntax error: `1NOCROSSREFS` is no number,
+    // `RALIGN` no function, and `ALIGN` takes one or two arguments.
+    for body in [
+        "*(.text) x*=1NOCROSSREFS;",
+        ". =RALIGN(4);",
+        "x=ALIGN(1,2,3);",
+        "x=0x1G;",
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}");
+        assert_eq!(other_titles(&text), Vec::<String>::new(), "{text}");
+    }
+}
+
 /// The object that [`every_quick_fix_resolves_its_diagnostic`] links the
 /// fixed scripts with: code with an entry point, and data in `.data`, `.a`
 /// and `.b`.

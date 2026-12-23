@@ -1088,6 +1088,31 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
     });
 }
 
+/// The Errors of the expressions of `parse` that `range` touches, beyond
+/// its syntax errors: unknown functions, calls with a wrong number of
+/// arguments and invalid numbers, at which GNU ld stops with a syntax
+/// error. A quick fix must not add any (see `code_actions::checked`). Only
+/// the nodes that `range` touches are walked.
+pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usize {
+    let mut found = Vec::new();
+    let mut nodes = vec![parse.syntax_node()];
+    while let Some(node) = nodes.pop() {
+        if node.text_range().intersect(range).is_none() {
+            continue;
+        }
+        match node.kind() {
+            SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut found),
+            SyntaxKind::LITERAL => number(&node, &mut found),
+            _ => {}
+        }
+        nodes.extend(node.children());
+    }
+    found
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count()
+}
+
 /// A number of the literal `node` that is not a valid 64-bit value. GNU ld
 /// reads some of them anyway, as [`ld_number_value`] says, which is a
 /// warning; the others are a syntax error for ld. Digits in names and
