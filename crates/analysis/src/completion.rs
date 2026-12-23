@@ -298,11 +298,11 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
     let mut items = dedup_and_sort(items);
     // In an expression, ld reads on through a `/` or `~` written right
     // after a name: `y/` is no division, and only what completes that name
-    // is offered.
+    // is offered. (In a quoted name, as `"y/z"`, they are no such thing.)
     if context == Context::Expr {
         let typed =
             &an.file_text(file)[TextRange::new(completion_word(an, file, offset).start(), offset)];
-        if typed.contains(['/', '~']) {
+        if typed.contains(['/', '~']) && !typed.starts_with('"') {
             items.retain(|i| i.label.starts_with(typed));
         }
     }

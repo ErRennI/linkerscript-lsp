@@ -192,6 +192,13 @@ fn a_glued_slash_in_an_expression_is_part_of_the_name() {
     // With a space, `/` divides.
     assert_contains("y = 1; x = y / $0", "y");
     assert_word("y = 1; x = y / $0", "");
+    // In a quoted name, `/` and `~` are no part of a name ld reads on.
+    for text in [
+        "\"y/z\" = 1; abc = 2;\nx = \"y/z\"$0;",
+        "\"a~b\" = 1; abc = 2;\nx = \"a~b\"$0",
+    ] {
+        assert_contains(text, "abc");
+    }
 }
 
 #[test]
