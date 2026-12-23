@@ -4205,3 +4205,23 @@ fn mutated_scripts_never_stop_the_parser() {
         }
     }
 }
+
+#[test]
+fn version_takes_at_least_one_node() {
+    // GNU ld 2.42: `VERSION { }` is a syntax error at `}`.
+    for text in ["VERSION { }", "VERSION {\n/* none */\n}\n"] {
+        let p = parse(text);
+        let errors: Vec<(&str, &str)> = p
+            .errors()
+            .iter()
+            .map(|e| (e.message.as_str(), &text[e.range]))
+            .collect();
+        assert_eq!(
+            errors,
+            [("`VERSION` takes at least one version node", "}")],
+            "{text:?}"
+        );
+    }
+    assert_no_errors("VERSION { V1 { }; }");
+    assert_no_errors("VERSION { { global: *; }; }");
+}

@@ -16,15 +16,23 @@ const PATTERN_TOKENS: &[SyntaxKind] = &[
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
     p.relex(LexMode::Version);
+    let mut nodes = 0;
     loop {
         let before = p.progress();
         match p.current() {
             R_CURLY | EOF => break,
             _ if at_command_start(p) => break,
-            IDENT | NUMBER | STRING | L_CURLY => version_node(p),
+            IDENT | NUMBER | STRING | L_CURLY => {
+                version_node(p);
+                nodes += 1;
+            }
             _ => p.err_and_bump("expected a version node"),
         }
         p.ensure_progress(before);
+    }
+    // GNU ld wants a node at least: `VERSION { }` is a syntax error.
+    if nodes == 0 && p.at(R_CURLY) {
+        p.error_at_current("`VERSION` takes at least one version node");
     }
     p.expect(R_CURLY);
     p.relex(LexMode::Script);
