@@ -661,10 +661,14 @@ mod tests {
     }
     /// [`operator`] finds what the first entry of [`OPERATORS`] that `rest`
     /// starts with gives, for every text of up to three characters made of
-    /// the characters of operators and a few others.
+    /// the characters of operators and a few others. The characters are
+    /// those of the table, so that an operator added to it is tested.
     #[test]
     fn operator_is_the_first_of_the_table() {
-        let chars: Vec<char> = "<>=!&|+-*/^(){}[],;:?%~a 1\"\u{e9}".chars().collect();
+        let mut chars: Vec<char> = OPERATORS.iter().flat_map(|(op, _)| op.chars()).collect();
+        chars.extend("a 1\"\u{e9}".chars());
+        chars.sort_unstable();
+        chars.dedup();
         let mut texts = vec![String::new()];
         for _ in 0..3 {
             let longer: Vec<String> = texts
