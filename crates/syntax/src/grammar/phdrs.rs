@@ -34,6 +34,17 @@ fn phdr(p: &mut Parser) {
     let name = p.start();
     keyword_as_name(p, |p| super::ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
+        // ld reads the name as in commands, on through the `/` of a
+        // comment written right after it, and then stops at the `*`.
+        let last = super::ld_script_name_len(p, 0).max(1) - 1;
+        if p.nth_rest(last)[p.nth_text(last).len()..].starts_with("/*") {
+            let message = format!(
+                "ld reads `{}/` as the name of the segment and stops with a syntax error: right \
+                 after a name, `/*` starts no comment for ld; write a space before `/*`",
+                (0..=last).map(|n| p.nth_text(n)).collect::<String>()
+            );
+            p.error_at_current(&message);
+        }
         script_name(p);
     }
     name.complete(p, NAME);

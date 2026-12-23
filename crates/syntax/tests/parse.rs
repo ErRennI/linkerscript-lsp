@@ -1151,10 +1151,20 @@ fn a_comment_glued_to_a_segment_type_is_no_comment() {
         "PHDRS { p PT_LOAD/* c */; }",
         "PHDRS { p PT_LOAD FLAGS/**/(5); }",
         "PHDRS { p PT_LOAD FILEHDR/**/ PHDRS; }",
+        // The name, read as in commands, takes in the `/` too (probe
+        // reject_segment_name_glued_comment).
+        "PHDRS { text/**/ PT_LOAD; }",
+        "PHDRS { text/* c */ PT_LOAD; }",
     ] {
-        assert!(!parse(text).errors().is_empty(), "{text:?}");
+        assert_eq!(
+            parse(text).errors().len(),
+            1,
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
     }
     for text in [
+        "PHDRS { text /**/ PT_LOAD; \"data\"/**/ PT_LOAD; }",
         "PHDRS { p PT_LOAD /* c */; }",
         "PHDRS { p \"PT_LOAD\"/**/ FILEHDR /**/; }",
         "PHDRS { p (PT_LOAD)/**/ FLAGS(5)/**/; }",
