@@ -1878,6 +1878,12 @@ fn sections_used_before_ld_places_them() {
             "ADDR(.d)",
             "location counter",
         ),
+        (
+            "SECTIONS { OVERLAY : SUBALIGN(ADDR(.c)) { .c { *(.c) } .d { *(.data) } } }\n"
+                .to_string(),
+            "ADDR(.c)",
+            "subsection alignment",
+        ),
     ] {
         let (d, found) = only(&text, "unplaced-section");
         assert_eq!(

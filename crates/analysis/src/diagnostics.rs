@@ -1746,14 +1746,14 @@ struct SectionUse {
 /// The use of a section in `call`, if it is an `ADDR(...)` or
 /// `LOADADDR(...)` that GNU ld surely evaluates where it stops unless it
 /// has placed the section: in the address, `SUBALIGN` or `AT(...)` of an
-/// output section, in the address or `AT(...)` of an overlay, or in an
-/// assignment to `.` in `SECTIONS` (checked with GNU ld 2.42). ld places
-/// an output section once it has read what is in it, and works out its
-/// load address after that: so `AT(ADDR(.a))` in `.a` is fine, but
+/// output section or overlay, or in an assignment to `.` in `SECTIONS`
+/// (checked with GNU ld 2.42; ld works out the `SUBALIGN` of an overlay
+/// for each of its sections that takes input sections). ld places an
+/// output section once it has read what is in it, and works out its load
+/// address after that: so `AT(ADDR(.a))` in `.a` is fine, but
 /// `AT(LOADADDR(.a))` is not; the `AT(...)` of an overlay is that of its
 /// first section.
 fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
-    use SyntaxKind::*;
     let expr = CallExpr::cast(call.clone())?;
     let func = expr.func_name();
     let address = match func.as_str() {
@@ -1770,6 +1770,21 @@ fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
         .and_then(|t| t.strip_suffix('"'))
         .unwrap_or(&text)
         .to_string();
+    let (at, stops) = placed_before(call, address)?;
+    matches!(evaluated(call), Evaluated::Surely).then(|| SectionUse {
+        range: call.text_range(),
+        name,
+        at,
+        stops,
+    })
+}
+
+/// Where GNU ld evaluates `call`, an `ADDR(...)` (`address`) or
+/// `LOADADDR(...)`, if it stops there unless it has placed the section
+/// (see [`section_use`]): the output sections read before that place are
+/// placed. With what ld says where it stops.
+pub(crate) fn placed_before(call: &SyntaxNode, address: bool) -> Option<(TextSize, String)> {
+    use SyntaxKind::*;
     let name_start = |statement: &SyntaxNode| {
         statement
             .children()
@@ -1782,7 +1797,7 @@ fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
             .find(|c| c.kind() == NAME)
             .map(|n| n.text().to_string().trim_matches('"').to_string())
     };
-    let (at, stops) = call.ancestors().skip(1).find_map(|node| {
+    call.ancestors().skip(1).find_map(|node| {
         let found = match node.kind() {
             SECTION_ADDR | SUBALIGN_SPEC | AT_LMA => {
                 let statement = node.parent()?;
@@ -1818,6 +1833,10 @@ fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
                             ),
                         )
                     }
+                    (OVERLAY_CMD, SUBALIGN_SPEC) => (
+                        statement.text_range().start(),
+                        "nonconstant expression for subsection alignment".to_string(),
+                    ),
                     (OVERLAY_CMD, AT_LMA) => {
                         let first = statement.children().find(|c| c.kind() == OVERLAY_SECTION)?;
                         let at = if address {
@@ -1849,13 +1868,7 @@ fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
             _ => return None,
         };
         Some(Some(found))
-    })??;
-    matches!(evaluated(call), Evaluated::Surely).then(|| SectionUse {
-        range: call.text_range(),
-        name,
-        at,
-        stops,
-    })
+    })?
 }
 
 /// The Warnings for the `uses` of output sections in `file` that GNU ld

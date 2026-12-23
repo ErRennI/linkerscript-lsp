@@ -11,8 +11,8 @@ use syntax::ast::{AstNode, CallExpr};
 use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::diagnostics::{
-    assignment_operator, diagnostics, expression_errors, node_covering, read_order, roots,
-    unseen_definitions, Diagnostic,
+    assignment_operator, diagnostics, expression_errors, node_covering, placed_before, read_order,
+    roots, unseen_definitions, Diagnostic,
 };
 use crate::docs::{self, DocKind};
 use crate::format::INDENT;
@@ -79,7 +79,6 @@ struct Fixes<'a> {
 /// The definitions of a script in the order GNU ld reads them (see
 /// [`read_order`]).
 struct ReadScript {
-    root: FileId,
     /// The file and the start of the name of each definition, and the name
     /// of each output section.
     defs: Vec<(FileId, TextSize, Option<String>)>,
@@ -123,7 +122,7 @@ impl Fixes<'_> {
                             (d.file, d.name_range.start(), section)
                         })
                         .collect();
-                    ReadScript { root, defs }
+                    ReadScript { defs }
                 })
                 .collect()
         })
@@ -797,63 +796,41 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
 }
 
 /// The output sections that GNU ld (2.42) takes where `r`, the argument of
-/// a section function, is; `None` if it takes all of them. In the header of
-/// an output section or overlay it needs some of them to be placed already,
-/// which is so only of those it has read before.
+/// a section function, is; `None` if it takes all of them. In the address,
+/// `SUBALIGN` or `AT(...)` of an output section or overlay and in an
+/// assignment to `.`, `ADDR` and `LOADADDR` need the section placed
+/// already, which is so only of those it has read before (see
+/// `diagnostics::placed_before`); in `ALIGN(...)` and a fill after a
+/// section, no section function is constant enough.
 fn usable_sections(fixes: &Fixes, r: &Ref) -> Option<HashSet<String>> {
     let an = fixes.an;
     let node = node_covering(&an.parse(r.file).syntax_node(), r.range)?;
-    let func = node
+    let call = node
         .ancestors()
-        .find_map(CallExpr::cast)?
-        .func_name()
-        .to_string();
-    let address = matches!(func.as_str(), "ADDR" | "LOADADDR");
+        .find(|n| n.kind() == SyntaxKind::CALL_EXPR)?;
     let part = node.ancestors().find(|n| {
         matches!(
             n.kind(),
-            SyntaxKind::SECTION_BODY
-                | SyntaxKind::SECTION_ADDR
-                | SyntaxKind::SUBALIGN_SPEC
-                | SyntaxKind::AT_LMA
-                | SyntaxKind::ALIGN_SPEC
-                | SyntaxKind::FILL_EXPR
+            SyntaxKind::SECTION_BODY | SyntaxKind::ALIGN_SPEC | SyntaxKind::FILL_EXPR
         )
-    })?;
-    // Whether the sections of the statement itself are among them.
-    let own = match part.kind() {
-        SyntaxKind::SECTION_ADDR | SyntaxKind::SUBALIGN_SPEC if address => false,
-        // The load address of a section may use its own address.
-        SyntaxKind::AT_LMA if address => func == "ADDR",
-        // No section function is constant enough there.
-        SyntaxKind::ALIGN_SPEC | SyntaxKind::FILL_EXPR => return Some(HashSet::new()),
+    });
+    if part.is_some_and(|p| p.kind() != SyntaxKind::SECTION_BODY) {
+        return Some(HashSet::new());
+    }
+    let address = match CallExpr::cast(call.clone())?.func_name().as_str() {
+        "ADDR" => true,
+        "LOADADDR" => false,
         _ => return None,
     };
-    let statement = part.ancestors().find(|n| {
-        matches!(
-            n.kind(),
-            SyntaxKind::OUTPUT_SECTION | SyntaxKind::OVERLAY_CMD
-        )
-    })?;
-    let span = statement.text_range();
+    let (at, _) = placed_before(&call, address)?;
     let mut usable: Option<HashSet<String>> = None;
     for script in fixes.scripts() {
-        let mut names: HashSet<String> = script
+        let names: HashSet<String> = script
             .defs
             .iter()
-            .take_while(|&&(file, at, _)| file != r.file || at < span.start())
+            .take_while(|&&(file, def, _)| file != r.file || def < at)
             .filter_map(|(_, _, section)| section.clone())
             .collect();
-        if own {
-            names.extend(
-                an.model(script.root)
-                    .defs()
-                    .iter()
-                    .filter(|d| d.kind == DefKind::Section && d.file == r.file)
-                    .filter(|d| span.contains_range(d.name_range))
-                    .map(|d| d.name.clone()),
-            );
-        }
         match &mut usable {
             Some(usable) => usable.retain(|n| names.contains(n)),
             None => usable = Some(names),

@@ -325,6 +325,35 @@ fn a_section_address_is_not_offered_a_section_ld_has_not_placed() {
 }
 
 #[test]
+fn an_assignment_to_dot_is_offered_the_sections_ld_has_placed() {
+    // ld evaluates an assignment to `.` as it places the sections, where
+    // it stops at `ADDR` or `LOADADDR` of one not placed yet; the section
+    // around it is placed only once its contents are.
+    for func in ["ADDR", "LOADADDR"] {
+        for text in [
+            "SECTIONS { . = @; .data : {} }",
+            "SECTIONS { .data : { . = @; } }",
+            "SECTIONS { .text : { . = @ + 4; } .data : {} }",
+            "SECTIONS { OVERLAY : { .text { . = @; } .data {} } }",
+        ] {
+            assert_eq!(section_titles(text, func), Vec::<String>::new(), "{text}");
+        }
+        for text in [
+            "SECTIONS { .data : {} . = @; }",
+            "SECTIONS { .data : {} .text : { . = @; } }",
+            "SECTIONS { .text : { x = @; } .data : {} }",
+        ] {
+            assert_eq!(section_titles(text, func), ["Change to `.data`"], "{text}");
+        }
+    }
+    // The `AT(...)` of an overlay is that of its first section.
+    let text = "SECTIONS { OVERLAY : AT(@) { .data {} .text {} } }";
+    assert_eq!(section_titles(text, "ADDR"), ["Change to `.data`"]);
+    let text = "SECTIONS { OVERLAY : AT(@) { .text {} .data {} } }";
+    assert_eq!(section_titles(text, "ADDR"), Vec::<String>::new());
+}
+
+#[test]
 fn a_load_address_is_offered_the_sections_ld_has_placed() {
     for (own, later) in [
         (
