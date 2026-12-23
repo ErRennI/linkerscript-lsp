@@ -16,9 +16,7 @@ use std::ops::Range;
 use syntax::ast::{
     AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, RegionAlias, TernaryExpr,
 };
-use syntax::{
-    NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize, WalkEvent,
-};
+use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange, TextSize, WalkEvent};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -100,6 +98,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             }
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             SyntaxKind::PHDR => walked.extend(segment_type(&node)),
+            SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => walked.extend(nonconstant_fill(&node)),
             _ => {}
         }
     }
@@ -1296,9 +1295,9 @@ const SEGMENT_TYPES: &[&str] = &[
 /// The Error for the type of the segment `phdr`, a `PHDR`, where GNU ld
 /// stops at it: a name alone, quoted or in parentheses, that is none of
 /// [`SEGMENT_TYPES`] ("unknown phdr type"), or an expression that is not
-/// constant as ld reads the script, because it evaluates a symbol,
-/// `SIZEOF_HEADERS` or the address or size of a section ("nonconstant
-/// expression for program header type"; checked with GNU ld 2.42).
+/// constant as ld reads the script (see [`nonconstant_part`]):
+/// "nonconstant expression for program header type" (checked with GNU ld
+/// 2.42).
 fn segment_type(phdr: &SyntaxNode) -> Option<Diagnostic> {
     use SyntaxKind::*;
     let ty = phdr
@@ -1339,18 +1338,7 @@ fn segment_type(phdr: &SyntaxNode) -> Option<Diagnostic> {
             _ => unknown(&inner.text().to_string(), inner.text_range()),
         };
     }
-    let nonconstant = expr.descendants().find(|n| {
-        let evaluates = match n.kind() {
-            NAME_REF => n.parent().is_none_or(|parent| parent.kind() != ARG_LIST),
-            CALL_EXPR => {
-                let name = n.first_token();
-                let name = name.as_ref().map(SyntaxToken::text);
-                matches!(name, Some("ADDR" | "SIZEOF" | "LOADADDR" | "ALIGNOF"))
-            }
-            _ => false,
-        };
-        evaluates && matches!(evaluated(n), Evaluated::Surely)
-    })?;
+    let nonconstant = nonconstant_part(&expr)?;
     let what = nonconstant.text().to_string();
     Some(Diagnostic {
         range: nonconstant.text_range(),
@@ -1359,6 +1347,89 @@ fn segment_type(phdr: &SyntaxNode) -> Option<Diagnostic> {
         message: format!(
             "GNU ld wants a segment type it can work out as it reads the script: with `{what}` \
              in it, it stops with \"nonconstant expression for program header type\""
+        ),
+    })
+}
+
+/// The functions whose value GNU ld does not know as it reads the script:
+/// those of the location counter and of the layout of sections.
+const NONCONSTANT_FUNCTIONS: &[&str] = &[
+    "NEXT",
+    "BLOCK",
+    "DATA_SEGMENT_ALIGN",
+    "DATA_SEGMENT_RELRO_END",
+    "DATA_SEGMENT_END",
+    "ADDR",
+    "SIZEOF",
+    "LOADADDR",
+    "ALIGNOF",
+];
+
+/// The first part of `expr`, an expression node, that keeps GNU ld from
+/// working out its value as it reads the script, where ld wants a
+/// constant (a segment type, a fill): a symbol, quoted or not, defined or
+/// not, `SIZEOF_HEADERS`, `ALIGN` of the location counter, or a function
+/// of [`NONCONSTANT_FUNCTIONS`], where ld surely evaluates it. A branch of
+/// `?:` that a constant condition never takes, `.`, and the name
+/// arguments of functions are no such parts; nor are DEFINED, CONSTANT,
+/// ORIGIN, LENGTH, ABSOLUTE, MIN, MAX, LOG2CEIL or SEGMENT_START of
+/// constants (checked with GNU ld 2.42).
+fn nonconstant_part(expr: &SyntaxNode) -> Option<SyntaxNode> {
+    use SyntaxKind::*;
+    expr.descendants().find(|n| {
+        let nonconstant = match n.kind() {
+            NAME_REF => !is_name_argument(n),
+            CALL_EXPR => CallExpr::cast(n.clone()).is_some_and(|call| {
+                let name = call.func_name();
+                NONCONSTANT_FUNCTIONS.contains(&name.as_str())
+                    || (name == "ALIGN" && call.args().count() == 1)
+            }),
+            _ => false,
+        };
+        nonconstant && matches!(evaluated(n), Evaluated::Surely)
+    })
+}
+
+/// Whether `node`, a `NAME_REF`, is the name argument of a function, as in
+/// `DEFINED(x)` or `ORIGIN(RAM)`, which names something without
+/// evaluating it.
+fn is_name_argument(node: &SyntaxNode) -> bool {
+    let Some(list) = node.parent().filter(|p| p.kind() == SyntaxKind::ARG_LIST) else {
+        return false;
+    };
+    let Some(call) = list.parent().and_then(CallExpr::cast) else {
+        return false;
+    };
+    let first = list.children().find(|c| is_expression(c.kind()));
+    first.as_ref() == Some(node)
+        && matches!(
+            call.func_name().as_str(),
+            "DEFINED"
+                | "CONSTANT"
+                | "ORIGIN"
+                | "LENGTH"
+                | "ADDR"
+                | "SIZEOF"
+                | "LOADADDR"
+                | "ALIGNOF"
+                | "SEGMENT_START"
+        )
+}
+
+/// The Error for a fill, `node`, a `FILL_CMD` or `FILL_EXPR`, that GNU ld
+/// cannot work out as it reads the script: it stops with "nonconstant
+/// expression for fill value" (see [`nonconstant_part`]).
+fn nonconstant_fill(node: &SyntaxNode) -> Option<Diagnostic> {
+    let expr = node.children().find(|c| is_expression(c.kind()))?;
+    let nonconstant = nonconstant_part(&expr)?;
+    let what = nonconstant.text().to_string();
+    Some(Diagnostic {
+        range: nonconstant.text_range(),
+        severity: Severity::Error,
+        code: "nonconstant-fill",
+        message: format!(
+            "GNU ld wants a fill it can work out as it reads the script: with `{what}` in it, \
+             it stops with \"nonconstant expression for fill value\""
         ),
     })
 }

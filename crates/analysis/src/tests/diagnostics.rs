@@ -1394,6 +1394,8 @@ fn segment_types_ld_does_not_take() {
         ("PHDRS { p T + 0; }\nT = 1;\n", "T"),
         ("PHDRS { p 1 + SIZEOF_HEADERS; }\n", "SIZEOF_HEADERS"),
         ("PHDRS { p (x ? 1 : 2); }\nx = 1;\n", "x"),
+        ("PHDRS { p MIN(x, 1); }\nx = 1;\n", "x"),
+        ("PHDRS { p 1 + NEXT(4); }\n", "NEXT(4)"),
     ] {
         let (d, found) = only(text, "segment-type");
         assert_eq!(d.severity, Severity::Error, "{text:?}");
@@ -1410,6 +1412,59 @@ fn segment_types_ld_does_not_take() {
             !diags(text).iter().any(|d| d.code == "segment-type"),
             "{text:?}\n{:#?}",
             diags(text)
+        );
+    }
+}
+
+// nonconstant-fill
+
+/// GNU ld wants a fill it can work out as it reads the script, in
+/// `FILL(...)` and after `=`: a symbol there, defined or not, stops it
+/// with "nonconstant expression for fill value", and so do
+/// `SIZEOF_HEADERS`, `ALIGN(n)`, `NEXT`, `BLOCK`, the `DATA_SEGMENT_`
+/// functions and the address or size of a section (probes
+/// linkfail_nonconstant_fill, linkfail_nonconstant_fill_command,
+/// accept_constant_fills).
+#[test]
+fn nonconstant_fills_stop_ld() {
+    const START: &str = "MEMORY { R : o = 0x1000, l = 1M }\nx = 0x90;\n";
+    for (body, tail, covered) in [
+        ("", " >R =x", "x"),
+        ("", " >R =x+0", "x"),
+        ("", " >R =(x)", "x"),
+        ("", " >R =\"x\"", "\"x\""),
+        ("", " >R =SIZEOF_HEADERS", "SIZEOF_HEADERS"),
+        ("", " >R =ALIGN(1)", "ALIGN(1)"),
+        ("FILL(x)", " >R", "x"),
+        ("FILL(ADDR(.text))", " >R", "ADDR(.text)"),
+        ("FILL(MIN(x, 1))", " >R", "x"),
+        ("FILL(x ? 1 : 1)", " >R", "x"),
+        ("FILL(NEXT(4))", " >R", "NEXT(4)"),
+    ] {
+        let text = format!("{START}SECTIONS {{ .text : {{ *(.text) {body} }}{tail} }}\n");
+        let (d, found) = only(&text, "nonconstant-fill");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+    }
+    for (body, tail) in [
+        ("", " >R =0x90909090"),
+        ("", " >R =1 ? 2 : x"),
+        ("", " >R =DEFINED(x) + ORIGIN(R) + CONSTANT(MAXPAGESIZE)"),
+        (
+            "",
+            " >R =ABSOLUTE(1) + MAX(1, 2) + ALIGN(0, 4) + LOG2CEIL(8)",
+        ),
+        ("", " >R =."),
+        ("FILL(0 ? x : 1)", " >R"),
+        ("FILL(SEGMENT_START(\"text\", 0) + LENGTH(R))", " >R"),
+    ] {
+        let text = format!("{START}SECTIONS {{ .text : {{ *(.text) {body} }}{tail} }}\n");
+        assert!(
+            !diags(&text).iter().any(|d| d.code == "nonconstant-fill"),
+            "{text:?}"
         );
     }
 }
