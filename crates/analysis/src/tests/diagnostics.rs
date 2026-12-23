@@ -1867,6 +1867,50 @@ fn asserts_that_always_fail_stop_ld() {
     }
 }
 
+/// GNU ld checks the condition of an `ASSERT` in its last pass over the
+/// script, which runs assignments, data and `ASSERT` statements, also in
+/// the body of a section that a constraint drops. It works out the
+/// attributes of a section or an overlay, fills and memory regions before
+/// that, and never stops at an `ASSERT` there, whatever the inputs
+/// (checked with GNU ld 2.42, linked with no matching input section, a
+/// read-only one and a writable one; probe
+/// accept_assert_where_ld_checks_none).
+#[test]
+fn asserts_fail_only_where_ld_checks_them() {
+    const A: &str = "ASSERT(0, \"no\")";
+    for text in [
+        format!("SECTIONS {{ .text : {{ *(.text) LONG({A}) }} }}\n"),
+        format!("SECTIONS {{ .text : {{ *(.text) QUAD(1 + {A}) }} }}\n"),
+        format!("SECTIONS {{ .text : {{ *(.text) HIDDEN(x = {A}); }} }}\n"),
+        format!("SECTIONS {{ .text : {{ *(.text) . = ALIGN({A} + 1); }} }}\n"),
+        format!("SECTIONS {{ . = 0x1000 + {A}; .text : {{ *(.text) }} }}\n"),
+        format!("SECTIONS {{ .x : ONLY_IF_RW {{ x = {A}; }} }}\n"),
+        format!("SECTIONS {{ .x : ONLY_IF_RW {{ {A}; }} }}\n"),
+        format!("SECTIONS {{ OVERLAY : {{ .o1 {{ *(.a) LONG({A}) }} }} }}\n"),
+        format!("x = SEGMENT_START(\"text\", {A});\n"),
+    ] {
+        let (d, _) = only(&text, "failing-assert");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+    }
+    for text in [
+        format!("SECTIONS {{ .x {A} : {{ x = .; }} }}\n"),
+        format!("SECTIONS {{ .x : AT({A}) {{ LONG(0) }} }}\n"),
+        format!("SECTIONS {{ .x : ALIGN({A}) {{ *(.a) LONG(0) }} }}\n"),
+        format!("SECTIONS {{ .x : SUBALIGN({A}) {{ *(.a) }} }}\n"),
+        format!("SECTIONS {{ .x : {{ *(.a) FILL({A}) }} }}\n"),
+        format!("SECTIONS {{ .x : {{ *(.a) LONG(0) }} ={A} }}\n"),
+        format!("SECTIONS {{ .x SEGMENT_START(\"text\", {A}) : {{ *(.a) }} }}\n"),
+        format!("SECTIONS {{ OVERLAY 0x1000 + {A} : AT({A}) {{ .o1 {{ *(.a) }} ={A} }} ={A} }}\n"),
+        format!("MEMORY {{ R : ORIGIN = {A}, LENGTH = 1M + {A} }}\n"),
+    ] {
+        assert!(
+            !diags(&text).iter().any(|d| d.code == "failing-assert"),
+            "{text:?}: {:?}",
+            diags(&text)
+        );
+    }
+}
+
 // unplaced-section
 
 /// GNU ld places output sections one after the other, and knows the

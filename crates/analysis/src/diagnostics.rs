@@ -2262,9 +2262,9 @@ impl PlacedSections {
 }
 
 /// The Error for `node`, an `ASSERT` statement or call, if its condition
-/// is 0 whatever the input files, where GNU ld surely evaluates it: ld
-/// stops there with its message (checked with GNU ld 2.42). In the
-/// `AT(...)` and `FLAGS(...)` of a segment it does not stop.
+/// is 0 whatever the input files, where GNU ld surely checks it: ld stops
+/// there with its message (checked with GNU ld 2.42). It checks it only
+/// in its last pass over the script (see [`checked_in_last_pass`]).
 fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
     let args = match node.kind() {
         SyntaxKind::CALL_EXPR => {
@@ -2278,8 +2278,8 @@ fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
     let mut parts = args.children().filter(|c| is_expression(c.kind()));
     let condition = parts.next()?;
     if constant_value(&condition)? != 0
+        || !checked_in_last_pass(node)
         || !matches!(evaluated(node), Evaluated::Surely)
-        || in_segment_attribute(node)
     {
         return None;
     }
@@ -2295,6 +2295,23 @@ fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
              here with its message, {message}"
         ),
     })
+}
+
+/// Whether GNU ld checks the condition of `node`, an `ASSERT` statement or
+/// call, where it is: ld checks it in its last pass over the script, which
+/// runs assignments, data and `ASSERT` statements, also in the body of a
+/// section that a constraint drops. It works out the attributes of a
+/// section, an overlay or a segment, fills and memory regions before, and
+/// does not stop at an `ASSERT` there (checked with GNU ld 2.42: `.x :
+/// AT(ASSERT(0, "m")) { LONG(0) }` links).
+fn checked_in_last_pass(node: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    node.kind() == ASSERT_CMD
+        || node
+            .ancestors()
+            .skip(1)
+            .find(|n| !is_expression(n.kind()) && n.kind() != ARG_LIST)
+            .is_some_and(|statement| matches!(statement.kind(), ASSIGNMENT | DATA_CMD | ASSERT_CMD))
 }
 
 /// The Error for `node`, a `PROVIDE` or `PROVIDE_HIDDEN` of the location
