@@ -159,6 +159,23 @@ fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Op
     };
     let before = an.parse(edit.file);
     let adds = adds_errors(&tree_errors(before), &tree_errors(&fixed));
+    // A quoted name written is one string, which a lone `"` before it,
+    // which ld skips, does not pair with.
+    let quoted = matches!(lex(&edit.new_text).as_slice(), [t] if t.kind == SyntaxKind::STRING);
+    if quoted {
+        let start = edit.range.start();
+        let string = fixed
+            .syntax_node()
+            .token_at_offset(start)
+            .right_biased()
+            .is_some_and(|t| {
+                t.kind() == SyntaxKind::STRING
+                    && t.text_range() == TextRange::at(start, TextSize::of(edit.new_text.as_str()))
+            });
+        if !string {
+            return None;
+        }
+    }
     let resolved = d.code != "assignment-as-file"
         || fixed.assignments_read_as_files().len() < before.assignments_read_as_files().len();
     (!adds && resolved).then(|| CodeAction {

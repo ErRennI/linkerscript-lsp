@@ -175,6 +175,15 @@ fn no_change_to_a_quoted_name_after_a_lone_quote() {
     assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
 }
 
+/// So also where the quoted name makes no syntax error, but an empty
+/// string and a division, as `""/abc"` after `x = "abc` (fuzz, fix round
+/// 4): the name changed is not the one meant.
+#[test]
+fn no_change_to_a_quoted_name_that_pairs_with_a_lone_quote() {
+    let text = "/abc = 0x1000;\nx = \"abc;\nSECTIONS { .text : { *(.text) } }\n";
+    assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
+}
+
 #[test]
 fn a_name_ld_reads_as_a_number_gets_quotes() {
     // In an expression ld reads `ABH` as 0xab, and `$AB` as 0xab anywhere.
