@@ -17,7 +17,10 @@ pub(crate) fn expr(p: &mut Parser) {
         }
         p.relex(LexMode::Expression);
         expr_bp(p, 0);
-        p.relex(LexMode::Script);
+        // ld reads the token after the expression in its EXPRESSION state
+        // too, which skips `[` and `]` before it, as in `.t ALIGN(4) [ :`:
+        // they stay skipped.
+        p.relex_after_trivia(LexMode::Script);
     });
 }
 
@@ -48,6 +51,21 @@ fn script_name_ref(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     super::script_name(p);
     m.complete(p, NAME_REF)
+}
+
+/// The argument of a function of [`SCRIPT_NAME_FUNCTIONS`]: a name, which
+/// GNU ld reads in its SCRIPT state, where `[` starts none and is skipped
+/// before it, and `[` and `]` go on with it (`SIZEOF(.t[1])`), or else an
+/// expression. What follows is lexed as expressions are.
+fn script_name_arg_ref(p: &mut Parser) {
+    p.relex(LexMode::Script);
+    super::skip_what_script_skips(p);
+    if p.at(IDENT) {
+        script_name_ref(p);
+    } else {
+        expr(p);
+    }
+    p.relex(LexMode::Expression);
 }
 
 /// Functions whose argument GNU ld reads as a name with the characters of
@@ -314,8 +332,8 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
             loop {
                 if assert && index == 1 {
                     assert_message(p);
-                } else if script_name_arg && index == 0 && p.at(IDENT) {
-                    script_name_ref(p);
+                } else if script_name_arg && index == 0 {
+                    script_name_arg_ref(p);
                 } else {
                     expr(p);
                 }

@@ -274,9 +274,9 @@ fn version_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
 /// it: a name starts with a character of [`is_ident_start`] and goes on
 /// through [`is_symbol_char`], `/` and `~` included, so that `y/2`, `./2`
 /// and `a~b` are names, and so is the `y/` of `y/*2`. `/*` opens a comment
-/// anywhere else. Numbers and operators are those of [`LexMode::Script`],
-/// and a name is made of words, numbers and `/` and `~`, which the parser
-/// joins.
+/// anywhere else. Numbers and operators are those of [`LexMode::Script`]
+/// but `[` and `]`, which start no token there, and a name is made of
+/// words, numbers and `/` and `~`, which the parser joins.
 fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
     let c = rest.chars().next().expect("non-empty input");
     if before.in_name && is_symbol_char(c) {
@@ -300,8 +300,19 @@ fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
         let (kind, len) = word(rest);
         return (kind, len, kind == IDENT);
     }
-    let (kind, len) = operator(rest).unwrap_or_else(|| invalid(rest, starts_token));
+    // ld's EXPRESSION state has no `[` or `]`, which it skips with a
+    // warning ("ignoring invalid character").
+    let (kind, len) = match operator(rest) {
+        Some(token) if !matches!(c, '[' | ']') => token,
+        _ => invalid(rest, starts_expression_token),
+    };
     (kind, len, false)
+}
+
+/// Whether a valid (non-ERROR) token of [`LexMode::Expression`] starts at
+/// the beginning of `rest`: one of [`LexMode::Script`] but `[` and `]`.
+fn starts_expression_token(rest: &str) -> bool {
+    !rest.starts_with(['[', ']']) && starts_token(rest)
 }
 
 /// Whitespace, a `#` comment, a leading byte order mark or a string at the

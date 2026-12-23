@@ -227,6 +227,54 @@ const COMMAND_STATE_SHAPES: &[&str] = &[
 /// pattern there, and `|`, `%`, `<` and `>` are skipped with a warning,
 /// also between a keyword and its `(`, as in `KEEP|(*(.text))`. ld 2.42
 /// links each of these (probe accept_wild_keywords_in_bodies).
+/// GNU ld's EXPRESSION state has no `[` or `]`: it skips them with a
+/// warning ("ignoring invalid character `[' in expression"), so that ld
+/// 2.42 links each of these (`1 + [ 2 ] * 3` is 7; probe
+/// accept_brackets_in_expressions). The name of a section or region in
+/// `SIZEOF`, `ADDR`, `ORIGIN` and the like it reads in its SCRIPT state,
+/// where `[` and `]` go on with a name (but `[` starts none).
+#[test]
+fn brackets_in_expressions_are_invalid_characters() {
+    const S: &str = "SECTIONS { .text : { *(.text) } }";
+    for text in [
+        format!("x = [1] + 2; {S}"),
+        format!("x = 1 + [ 2 ] * 3; {S}"),
+        format!("x = 1 ]; {S}"),
+        format!("x = 1; y = x[]; {S}"),
+        format!("ASSERT([1], \"m\") {S}"),
+        format!("x = DEFINED([y]) ? 1 : 0; {S}"),
+        "SECTIONS { .text : { *(.text) x = [1]; } }".to_string(),
+        "SECTIONS { .text : { . = ALIGN([4]); *(.text) } }".to_string(),
+        "SECTIONS { .text : { *(.text) FILL([0x90]) LONG([1]) } }".to_string(),
+        "SECTIONS { .text ALIGN(4) [ : { *(.text) } }".to_string(),
+        "SECTIONS { .text [0x100] : { *(.text) } }".to_string(),
+        "SECTIONS { .text : AT([0x100]) { *(.text) } }".to_string(),
+        "SECTIONS { .text : { *(.text) } =[0x90] }".to_string(),
+        "PHDRS { text PT_LOAD FLAGS([5]); }".to_string(),
+        "MEMORY { R : ORIGIN = [0x1000], LENGTH = 1M }".to_string(),
+    ] {
+        assert_no_errors(&text);
+        assert!(!parse(&text).invalid_chars().is_empty(), "{text:?}");
+    }
+    for (text, name) in [
+        ("x = SIZEOF(.t[1]);", ".t[1]"),
+        ("x = ORIGIN(R[1]) + 1;", "R[1]"),
+        ("x = ADDR( .t[1] );", ".t[1]"),
+        ("x = SIZEOF([.text);", ".text"),
+        ("x = ADDR([.text]);", ".text]"),
+    ] {
+        assert_no_errors(text);
+        let names = node_texts(text, SyntaxKind::NAME_REF);
+        assert!(names.iter().any(|n| n == name), "{text:?}: {names:?}");
+    }
+    // `y[0]` is `y` and `0` for ld, which cannot follow: a syntax error.
+    assert!(!parse(&format!("x = 1; y = x[0]; {S}")).errors().is_empty());
+    // In patterns, read in the WILD state, `[` and `]` are a character set.
+    let text = "SECTIONS { .t : { *(.text[0-9]) } }";
+    assert_no_errors(text);
+    assert!(parse(text).invalid_chars().is_empty());
+}
+
 #[test]
 fn keywords_in_section_bodies_are_read_in_the_wild_state() {
     let keywords = [
