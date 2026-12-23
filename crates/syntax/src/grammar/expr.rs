@@ -15,7 +15,12 @@ pub(crate) fn expr(p: &mut Parser) {
             expr_bp(p, 0);
             return;
         }
-        p.relex(LexMode::Expression);
+        // A name that ld reads in its SCRIPT state, as the first word of an
+        // address, stays lexed as there, where `[` and `]` go on with it;
+        // what follows it is lexed as an expression (see `operand`).
+        if !p.at_script_name() {
+            p.relex(LexMode::Expression);
+        }
         expr_bp(p, 0);
         // ld reads the token after the expression in its EXPRESSION state
         // too, which skips `[` and `]` before it, as in `.t ALIGN(4) [ :`:
@@ -400,10 +405,17 @@ fn infix_here(p: &Parser) -> Option<u8> {
 /// Prefix operators and an atom; `None` after reporting a missing operand.
 fn operand(p: &mut Parser) -> Option<CompletedMarker> {
     // A name of ld's SCRIPT state, as the first word of an address.
-    if let Some(len) = p.take_script_name() {
+    // Its tokens are lexed as there, and what follows it as an expression.
+    if let Some((len, slash)) = p.take_script_name() {
         let m = p.start();
         for _ in 0..len {
             p.bump_any();
+        }
+        if slash {
+            p.relex_on_with_name();
+            p.bump(SLASH);
+        } else if p.lex_mode() == LexMode::Script {
+            p.relex(LexMode::Expression);
         }
         return Some(m.complete(p, NAME_REF));
     }

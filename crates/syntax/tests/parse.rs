@@ -770,6 +770,49 @@ fn a_parenthesis_after_a_function_in_an_address_starts_its_arguments() {
     }
 }
 
+/// In its SCRIPT state, where GNU ld reads the first word of an output
+/// section's address, `[` and `]` go on with a name, and `/` alone is a
+/// name: `x[1]`, `x[`, `/[1]`, `x[1]/` and `/` are symbols there (probe
+/// accept_address_bracket_and_slash_names, each shape checked with ld
+/// 2.42), which `[` and `]` are not in an expression.
+#[test]
+fn brackets_and_a_lone_slash_are_names_in_the_first_word_of_an_address() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for (address, name) in [
+        ("x[1]", "x[1]"),
+        ("x[", "x["),
+        ("x]", "x]"),
+        ("a[b]c", "a[b]c"),
+        ("/[1]", "/[1]"),
+        ("~[", "~["),
+        ("x[1] + 1", "x[1]"),
+        ("x[1]-1 (NOLOAD)", "x[1]-1"),
+        ("x[1]/* 2", "x[1]/"),
+        ("/", "/"),
+        ("/ (NOLOAD)", "/"),
+        ("/ / 2", "/"),
+        ("/ * 2", "/"),
+    ] {
+        let text = section(address);
+        let parse = parse(&text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let node = parse.syntax_node();
+        let first = node
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::NAME_REF)
+            .unwrap();
+        assert_eq!(first.to_string(), name, "{text:?}");
+        let invalid = node
+            .descendants_with_tokens()
+            .filter(|t| t.kind() == SyntaxKind::ERROR)
+            .count();
+        assert_eq!(invalid, 0, "{text:?}");
+    }
+    // `/ 2` is a name and a number, and `[1]` no name: ld skips the `[`.
+    assert!(!parse(&section("/ 2")).errors().is_empty());
+    assert!(!parse(&section("~")).errors().is_empty());
+}
+
 /// GNU ld 2.42 still reads the address of an output section in the
 /// syntax of SunOS's linker, `BIND(addr)`, with `BLOCK(align)` after it,
 /// whose expression it does not use, and a section type (probe

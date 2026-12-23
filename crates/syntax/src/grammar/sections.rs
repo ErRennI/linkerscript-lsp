@@ -529,12 +529,14 @@ fn at_expr_start(p: &Parser) -> bool {
 }
 
 /// Whether a name of GNU ld's SCRIPT state that starts with `/`, as
-/// `/b-2`, is next, with no `:` in it: after the name of an output
-/// section it is the first word of the address (see
+/// `/b-2` or `/` alone, is next, with no `:` in it: after the name of an
+/// output section it is the first word of the address (see
 /// [`first_word_of_address`]).
 fn at_slash_name(p: &Parser) -> bool {
-    let len = ld_script_name_len(p, 0);
-    p.at(SLASH) && len > 1 && (1..len).all(|n| p.nth(n) != COLON)
+    p.at(SLASH) && {
+        let len = ld_script_name_len(p, 0);
+        (1..len).all(|n| p.nth(n) != COLON)
+    }
 }
 
 /// Reports an address whose first word GNU ld reads on through the `:`
@@ -588,9 +590,8 @@ fn first_word_of_address(p: &mut Parser) {
     if p.nth_rest(last)[p.nth_text(last).len()..].starts_with("/*") {
         // Right after a name, `/*` opens no comment for ld: it reads the
         // `/` on with the word, and the `*` after it in its EXPRESSION
-        // state, so that `x/* 2` is `x/` times 2. Lexed as an expression,
-        // the `/` is a token of its own.
-        p.script_name_at(ld + 1);
+        // state, so that `x/* 2` is `x/` times 2.
+        p.script_name_at(ld, true);
         return;
     }
     if ld == 1 {
@@ -601,7 +602,7 @@ fn first_word_of_address(p: &mut Parser) {
         // With the `:` of the section after it, as in `.t x: : {`, the word
         // is the address; without, an error (see `address_glued_to_colon`).
         if section_header_follows(p, ld) {
-            p.script_name_at(ld);
+            p.script_name_at(ld, false);
         }
         return;
     }
@@ -616,7 +617,7 @@ fn first_word_of_address(p: &mut Parser) {
         p.error_at_nth(ld, &message);
         return;
     }
-    p.script_name_at(ld);
+    p.script_name_at(ld, false);
 }
 
 /// A first word of an address that starts with a digit: in GNU ld's
@@ -645,6 +646,11 @@ fn number_as_first_word(p: &mut Parser) {
 /// follows. There `o` and `org` are `ORIGIN`, and `l` and `len` are
 /// `LENGTH`, calls with a `(` after them.
 fn one_word_address(p: &mut Parser) {
+    // `/` alone is a name in ld's SCRIPT state, where it is no operator.
+    if p.at(SLASH) {
+        p.script_name_at(1, false);
+        return;
+    }
     if p.nth(1) == L_PAREN && super::is_script_function_alias(p.current_text()) {
         p.script_call_at();
         return;
@@ -657,7 +663,7 @@ fn one_word_address(p: &mut Parser) {
         return;
     }
     keyword_as_name(p, |_| 1, SCRIPT_KEYWORDS);
-    p.script_name_at(1);
+    p.script_name_at(1, false);
 }
 
 /// `BIND(addr)`, with `BLOCK(align)` after it or not, as a `SECTION_ADDR`

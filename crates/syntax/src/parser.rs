@@ -216,9 +216,9 @@ pub(crate) struct Parser<'t> {
     /// [`Parser::section_address`].
     in_section_address: bool,
     /// Where a name of GNU ld's SCRIPT state starts that the expression
-    /// parser reads as one name, and its tokens; see
-    /// [`Parser::script_name_at`].
-    script_name: Option<(usize, usize)>,
+    /// parser reads as one name, its tokens, and whether a `/` goes on with
+    /// it; see [`Parser::script_name_at`].
+    script_name: Option<(usize, usize, bool)>,
     /// Where a call starts that GNU ld reads in its SCRIPT state; see
     /// [`Parser::script_call_at`].
     script_call: Option<usize>,
@@ -280,6 +280,15 @@ impl<'t> Parser<'t> {
             None => lexer.mode = mode,
         }
         lexer.resume();
+    }
+
+    /// Like [`Parser::relex`] in [`LexMode::Expression`], where the text
+    /// goes on with the name that the last token is part of: GNU ld reads
+    /// the `/` of `x/* 2` on with `x`, as the first word of an address.
+    pub(crate) fn relex_on_with_name(&mut self) {
+        self.relex(LexMode::Expression);
+        let lexer = self.lexer.get_mut();
+        lexer.before = lexer.before.in_name();
     }
 
     /// Like [`Parser::relex`], keeping the trivia before the current token
@@ -431,9 +440,12 @@ impl<'t> Parser<'t> {
     /// Makes the expression parser read the next `len` tokens as one name,
     /// if an operand starts with them: GNU ld reads them as one name of its
     /// SCRIPT state, as it does the first word of an output section's
-    /// address, such as `base+0x10`.
-    pub(crate) fn script_name_at(&mut self, len: usize) {
-        self.script_name = Some((self.pos, len));
+    /// address, such as `base+0x10` or `x[1]`. They stay lexed as they are,
+    /// and the text after them is lexed as an expression, but for the `/`
+    /// right after them if `slash`, which goes on with the name (as in
+    /// `x/* 2`, which is `x/` times 2).
+    pub(crate) fn script_name_at(&mut self, len: usize, slash: bool) {
+        self.script_name = Some((self.pos, len, slash));
     }
 
     /// Makes the expression parser read the name here and the `(` after it
@@ -450,11 +462,16 @@ impl<'t> Parser<'t> {
         self.script_call == Some(self.pos)
     }
 
+    /// Whether the name that [`Parser::script_name_at`] set starts here.
+    pub(crate) fn at_script_name(&self) -> bool {
+        self.script_name.is_some_and(|(at, ..)| at == self.pos)
+    }
+
     /// The tokens of the name that [`Parser::script_name_at`] set, if it
-    /// starts here; it is then cleared.
-    pub(crate) fn take_script_name(&mut self) -> Option<usize> {
+    /// starts here, and whether a `/` goes on with it; it is then cleared.
+    pub(crate) fn take_script_name(&mut self) -> Option<(usize, bool)> {
         match self.script_name.take() {
-            Some((at, len)) if at == self.pos => Some(len),
+            Some((at, len, slash)) if at == self.pos => Some((len, slash)),
             Some(other) if other.0 > self.pos => {
                 self.script_name = Some(other);
                 None

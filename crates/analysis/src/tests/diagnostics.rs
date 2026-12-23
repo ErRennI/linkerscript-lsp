@@ -3142,6 +3142,25 @@ fn fill_expression_ends_before_discard() {
 }
 
 #[test]
+fn bracket_and_slash_names_in_the_first_word_of_an_address_are_symbols() {
+    // GNU ld 2.42 reads them as symbols there (probe
+    // accept_address_bracket_and_slash_names): fine where the script
+    // defines them, a Warning where it does not, as for any symbol.
+    for address in ["x[1]", "x[", "/", "a[b]c + 1", "/ (NOLOAD)", "x[1]/* 2"] {
+        let defined = "\"x[1]\" = 1;\n\"x[\" = 2;\n\"/\" = 3;\n\"a[b]c\" = 4;\n\"x[1]/\" = 5;\n";
+        let text = format!("{defined}SECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        assert_eq!(diags(&text), [], "{text}");
+        let text = format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        let d = diags(&text);
+        assert!(!d.is_empty(), "{text}");
+        assert!(
+            d.iter().all(|d| d.severity == Severity::Warning),
+            "{text}: {d:?}"
+        );
+    }
+}
+
+#[test]
 fn bind_addresses_are_fine() {
     // GNU ld 2.42 reads `BIND(addr)` as the address of an output section,
     // with `BLOCK(align)` after it, whose expression it never evaluates

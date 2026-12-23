@@ -203,6 +203,15 @@ impl Before {
             in_name,
         }
     }
+
+    /// Where the next character goes on with the name that the last token
+    /// is part of, if it is a character of names.
+    pub(crate) fn in_name(self) -> Before {
+        Before {
+            in_name: true,
+            ..self
+        }
+    }
 }
 
 /// Whether `/*` written after `before` continues a file name pattern such
