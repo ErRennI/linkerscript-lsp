@@ -455,6 +455,7 @@ fn args(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
             if !p.enter() {
                 expr::skip_too_deep(p);
+                p.ensure_progress(before);
                 continue;
             }
             let m = p.start();
