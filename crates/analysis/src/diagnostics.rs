@@ -122,6 +122,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             SyntaxKind::PHDR => walked.extend(segment_type(&node)),
             SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => walked.extend(nonconstant_fill(&node)),
+            SyntaxKind::ALIGN_SPEC => walked.extend(nonconstant_alignment(&node)),
             _ => {}
         }
     }
@@ -1620,9 +1621,18 @@ const NONCONSTANT_FUNCTIONS: &[&str] = &[
 /// ORIGIN, LENGTH, ABSOLUTE, MIN, MAX, LOG2CEIL or SEGMENT_START of
 /// constants (checked with GNU ld 2.42).
 fn nonconstant_part(expr: &SyntaxNode) -> Option<SyntaxNode> {
+    nonconstant_in(expr, true)
+}
+
+/// The first part of `expr` that [`nonconstant_part`] finds, symbols
+/// counted only if `symbols`, `SIZEOF_HEADERS` always: where GNU ld works
+/// out the alignment of an output section, it knows the symbols that the
+/// script defines, before or after it.
+fn nonconstant_in(expr: &SyntaxNode, symbols: bool) -> Option<SyntaxNode> {
     use SyntaxKind::*;
     expr.descendants().find(|n| {
         let nonconstant = match n.kind() {
+            NAME_REF if !symbols => n.text() == "SIZEOF_HEADERS",
             NAME_REF => !is_name_argument(n),
             CALL_EXPR => CallExpr::cast(n.clone()).is_some_and(|call| {
                 let name = call.func_name();
@@ -1675,6 +1685,28 @@ fn nonconstant_fill(node: &SyntaxNode) -> Option<Diagnostic> {
         message: format!(
             "GNU ld wants a fill it can work out as it reads the script: with `{what}` in it, \
              it stops with \"nonconstant expression for fill value\""
+        ),
+    })
+}
+
+/// The Error for the `ALIGN(...)` of an output section, `node`, an
+/// `ALIGN_SPEC`, that GNU ld cannot work out where it makes the section,
+/// before it places any: it stops with "nonconstant expression for section
+/// alignment" (checked with GNU ld 2.42). Symbols are fine there.
+fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
+    node.parent()
+        .filter(|p| p.kind() == SyntaxKind::OUTPUT_SECTION)?;
+    let expr = node.children().find(|c| is_expression(c.kind()))?;
+    let nonconstant = nonconstant_in(&expr, false)?;
+    let what = nonconstant.text().to_string();
+    Some(Diagnostic {
+        range: nonconstant.text_range(),
+        severity: Severity::Error,
+        code: "nonconstant-alignment",
+        message: format!(
+            "GNU ld works out the alignment of an output section before it places any \
+             section: with `{what}` in it, it stops with \"nonconstant expression for \
+             section alignment\""
         ),
     })
 }

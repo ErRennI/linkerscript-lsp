@@ -1588,6 +1588,67 @@ fn nonconstant_fills_stop_ld() {
     }
 }
 
+// nonconstant-alignment
+
+/// GNU ld works out the `ALIGN(...)` of an output section as it makes the
+/// section, before it places any: the address, size or alignment of a
+/// section there, earlier or later, stops it with "nonconstant expression
+/// for section alignment", and so do `SIZEOF_HEADERS`, `ALIGN(n)`, `NEXT`,
+/// `BLOCK` and the `DATA_SEGMENT_` functions; symbols and `.` do not
+/// (probes reject_nonconstant_alignment, accept_constant_alignments).
+#[test]
+fn nonconstant_alignments_stop_ld() {
+    const START: &str = "x = 8;\nSECTIONS { .a 0x100 : { *(.text) } .b : ";
+    for (align, covered) in [
+        ("ADDR(.a)", "ADDR(.a)"),
+        ("SIZEOF(.a)", "SIZEOF(.a)"),
+        ("ALIGNOF(.a)", "ALIGNOF(.a)"),
+        ("LOADADDR(.a)", "LOADADDR(.a)"),
+        ("ABSOLUTE(ADDR(.b))", "ADDR(.b)"),
+        ("ADDR(.a) - ADDR(.a) + 4", "ADDR(.a)"),
+        ("LOG2CEIL(SIZEOF(.a))", "SIZEOF(.a)"),
+        ("SIZEOF_HEADERS", "SIZEOF_HEADERS"),
+        ("ALIGN(4)", "ALIGN(4)"),
+        ("NEXT(4)", "NEXT(4)"),
+        ("BLOCK(4)", "BLOCK(4)"),
+        ("DATA_SEGMENT_END(.)", "DATA_SEGMENT_END(.)"),
+        ("x + SIZEOF(.a)", "SIZEOF(.a)"),
+    ] {
+        let text = format!("{START}ALIGN({align}) {{ *(.data) }} }}\n");
+        let (d, found) = only(&text, "nonconstant-alignment");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+        assert!(d.message.contains("section alignment"), "{}", d.message);
+    }
+    for align in [
+        "x",
+        "y",
+        ".",
+        "CONSTANT(MAXPAGESIZE)",
+        "DEFINED(x) ? 4 : 8",
+        "ALIGN(., 4)",
+        "ALIGN(8, 4)",
+        "MAX(4, 8)",
+        "ABSOLUTE(4)",
+        "SEGMENT_START(\"x\", 8)",
+        "1 ? 4 : SIZEOF(.a)",
+        "DEFINED(x) ? SIZEOF(.a) : 4",
+    ] {
+        let text = format!("{START}ALIGN({align}) {{ *(.data) }} }}\ny = 8;\n");
+        assert!(
+            !diags(&text).iter().any(|d| d.severity == Severity::Error),
+            "{text:?}: {:?}",
+            diags(&text)
+        );
+    }
+    // `SUBALIGN` takes the address of a section placed before.
+    let text = format!("{START}SUBALIGN(ADDR(.a)) {{ *(.data) }} }}\n");
+    assert_eq!(diags(&text), [], "{text:?}");
+}
+
 // unknown-constant
 
 /// GNU ld knows two names in `CONSTANT(...)`, and stops with "unknown
