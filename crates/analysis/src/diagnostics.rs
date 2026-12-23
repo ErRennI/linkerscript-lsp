@@ -382,12 +382,19 @@ fn assignment_as_file(
 /// `PROVIDE`s, so that it reads the keyword as the name of a file there,
 /// and stops with "cannot find ENTRY" unless there is such a file.
 fn command_as_file(node: &SyntaxNode) -> Option<Diagnostic> {
-    let token = node.first_token()?;
+    // The pattern is looked at in the green tree, which makes no token
+    // handles: most patterns are `*` or a file name, no keyword.
+    let green = node.green();
+    let mut children = green.children();
+    let (Some(NodeOrToken::Token(token)), None) = (children.next(), children.next()) else {
+        return None;
+    };
     let word = token.text();
     // Those that ld takes there are keywords, a syntax error, as a name.
-    let command = syntax::is_top_level_keyword(word)
+    let command = word.starts_with(|c: char| c.is_ascii_uppercase())
+        && syntax::is_top_level_keyword(word)
         && !matches!(word, "ASSERT" | "INCLUDE" | "PROVIDE" | "PROVIDE_HIDDEN");
-    if token.text_range() != node.text_range() || !command {
+    if !command {
         return None;
     }
     Some(Diagnostic {
