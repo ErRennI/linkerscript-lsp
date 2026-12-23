@@ -1964,16 +1964,41 @@ fn takes_inputs(section: &SyntaxNode) -> bool {
 /// keeps an `ONLY_IF_RO` section and drops an `ONLY_IF_RW` one whatever
 /// the inputs. It keeps a `SPECIAL` one.
 fn kept(section: &SyntaxNode) -> Evaluated {
-    let constraint = section
-        .children()
-        .find(|c| c.kind() == SyntaxKind::SECTION_CONSTRAINT)
-        .and_then(|c| c.first_token());
-    match constraint.as_ref().map(syntax::SyntaxToken::text) {
-        None | Some("SPECIAL") => Evaluated::Surely,
-        Some(_) if takes_inputs(section) => Evaluated::Maybe,
-        Some("ONLY_IF_RO") => Evaluated::Surely,
-        Some("ONLY_IF_RW") => Evaluated::Never,
-        Some(_) => Evaluated::Maybe,
+    match constraint(section) {
+        Constraint::None | Constraint::Special => Evaluated::Surely,
+        _ if takes_inputs(section) => Evaluated::Maybe,
+        Constraint::OnlyIfRo => Evaluated::Surely,
+        Constraint::OnlyIfRw => Evaluated::Never,
+    }
+}
+
+/// The constraint of an output section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Constraint {
+    None,
+    Special,
+    OnlyIfRo,
+    OnlyIfRw,
+}
+
+/// The constraint of `section`, read in the green tree, which makes no
+/// node handles: most sections have none.
+fn constraint(section: &SyntaxNode) -> Constraint {
+    let green = section.green();
+    let Some(node) = green.children().find_map(|c| {
+        c.into_node()
+            .filter(|n| syntax_kind(n.kind()) == SyntaxKind::SECTION_CONSTRAINT)
+    }) else {
+        return Constraint::None;
+    };
+    let word = node.children().find_map(|c| {
+        c.into_token()
+            .filter(|t| !syntax_kind(t.kind()).is_trivia())
+    });
+    match word.map(rowan::GreenTokenData::text) {
+        Some("ONLY_IF_RO") => Constraint::OnlyIfRo,
+        Some("ONLY_IF_RW") => Constraint::OnlyIfRw,
+        _ => Constraint::Special,
     }
 }
 
@@ -2446,9 +2471,6 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
 /// description whatever the inputs, an Error; otherwise its input sections
 /// decide, a Warning (see [`kept`]; checked with GNU ld 2.42).
 fn dot_in_dropped_section(node: &SyntaxNode) -> Option<Diagnostic> {
-    if !syntax::ast::Assignment::cast(node.clone())?.target_is_dot() {
-        return None;
-    }
     let mut parent = node.parent()?;
     if parent.kind() == SyntaxKind::PROVIDE {
         let keyword = parent
@@ -2460,9 +2482,18 @@ fn dot_in_dropped_section(node: &SyntaxNode) -> Option<Diagnostic> {
         }
         parent = parent.parent()?;
     }
-    let section = parent.parent().filter(|s| {
-        parent.kind() == SyntaxKind::SECTION_BODY && s.kind() == SyntaxKind::OUTPUT_SECTION
-    })?;
+    if parent.kind() != SyntaxKind::SECTION_BODY {
+        return None;
+    }
+    let section = parent
+        .parent()
+        .filter(|s| s.kind() == SyntaxKind::OUTPUT_SECTION)?;
+    // Most sections have no constraint, which keeps them.
+    if matches!(constraint(&section), Constraint::None | Constraint::Special)
+        || !syntax::ast::Assignment::cast(node.clone())?.target_is_dot()
+    {
+        return None;
+    }
     let (severity, when) = match kept(&section) {
         Evaluated::Surely => return None,
         Evaluated::Never => (
