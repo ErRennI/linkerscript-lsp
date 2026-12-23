@@ -631,6 +631,68 @@ const READ_ORDER_ALIAS: [&str; 2] = [
     "//- /mem.ld\nMEMORY { FLASH : o = 0x100000, l = 1M  RAM : o = 0x1000, l = 0x1000 }\n",
 ];
 
+/// GNU ld reads a script in order: a region placed in with `>A` before
+/// `REGION_ALIAS("A", ...)` is made up there, and the alias is then a
+/// redefinition; an alias of a region declared only after it is of no
+/// region. It stops at either (probes linkfail_region_alias_after_use,
+/// linkfail_region_alias_before_region, accept_region_alias_order).
+#[test]
+fn region_aliases_out_of_order_stop_ld() {
+    const MEMORY: &str = "MEMORY { RAM : ORIGIN = 0, LENGTH = 1M }\n";
+    for (text, covered) in [
+        (
+            format!("{MEMORY}SECTIONS {{ .t : {{ *(.t) }} > A }}\nREGION_ALIAS(\"A\", RAM);\n"),
+            "A",
+        ),
+        (
+            format!(
+                "{MEMORY}SECTIONS {{ .t : {{ *(.t) }} > RAM AT> A }}\nREGION_ALIAS(\"A\", RAM);\n"
+            ),
+            "A",
+        ),
+        (
+            format!("REGION_ALIAS(\"A\", RAM);\n{MEMORY}SECTIONS {{ .t : {{ *(.t) }} > A }}\n"),
+            "RAM",
+        ),
+        (
+            format!("{MEMORY}REGION_ALIAS(\"B\", A);\nREGION_ALIAS(\"A\", RAM);\n"),
+            "A",
+        ),
+    ] {
+        let (d, found) = only(&text, "region-alias-order");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+    }
+    for text in [
+        format!("{MEMORY}REGION_ALIAS(\"A\", RAM);\nSECTIONS {{ .t : {{ *(.t) }} > A }}\n"),
+        format!("{MEMORY}REGION_ALIAS(\"A\", RAM);\nREGION_ALIAS(\"B\", A);\n"),
+        // ORIGIN and LENGTH are evaluated later, and make up no region.
+        format!("{MEMORY}x = ORIGIN(A) + LENGTH(A);\nREGION_ALIAS(\"A\", RAM);\n"),
+    ] {
+        assert_codes(&text, &[]);
+    }
+}
+
+/// Across an `INCLUDE`, the order is that in which ld reads the files.
+#[test]
+fn region_alias_order_follows_includes() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1M }\n\
+         SECTIONS { .t : { *(.t) } > A }\nINCLUDE alias.ld\n\
+         //- /alias.ld\nREGION_ALIAS(\"A\", RAM);\n",
+    );
+    assert_eq!(codes(&diagnostics(&an, main)), ["region-alias-order"]);
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1M }\nINCLUDE alias.ld\n\
+         SECTIONS { .t : { *(.t) } > A }\n\
+         //- /alias.ld\nREGION_ALIAS(\"A\", RAM);\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+}
+
 #[test]
 fn alias_after_included_region_is_error() {
     // ld 2.42: `main.ld:2: error: redefinition of memory region alias `RAM'`.

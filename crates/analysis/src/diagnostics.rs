@@ -13,8 +13,12 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use syntax::ast::{AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
-use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, WalkEvent};
+use syntax::ast::{
+    AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, RegionAlias, TernaryExpr,
+};
+use syntax::{
+    NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize, WalkEvent,
+};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -103,6 +107,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     for root_file in roots(an, file) {
         duplicates(an, file, root_file, &mut out);
         overlaps(an, file, root_file, &mut out);
+        region_alias_order(an, file, root_file, &mut out);
     }
     out.append(&mut walked);
     out.append(&mut numbers);
@@ -1004,6 +1009,138 @@ fn read_file<'m>(
     order.defs.extend(defs);
     stack.pop();
     read.insert(file, start..order.defs.len());
+}
+
+/// The uses of regions in `file` that GNU ld reads before the
+/// definitions of their names, in the script `root`, where it stops: a
+/// region placed in (`>A`, `AT>A`) before `REGION_ALIAS("A", ...)`, which
+/// ld makes up there ("memory region `A' not declared") and then refuses
+/// to alias ("redefinition of memory region alias"), and the region of a
+/// `REGION_ALIAS` declared only after it ("memory region `RAM' for alias
+/// `A' does not exist"; checked with GNU ld 2.42). `ORIGIN` and `LENGTH`
+/// are evaluated later, and make up no region.
+fn region_alias_order(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>) {
+    let model = an.model(root);
+    let refs = || {
+        model
+            .refs()
+            .iter()
+            .filter(|r| r.file == file && r.kind == DefKind::Region)
+    };
+    if refs().next().is_none() {
+        return;
+    }
+    let positions = read_positions(an, root);
+    let tree = an.parse(file).syntax_node();
+    let mut covering = Covering::new(&tree);
+    let severity = if unseen_definitions(an, file).is_some() {
+        Severity::Warning
+    } else {
+        Severity::Error
+    };
+    for r in refs() {
+        let used = region_use(&mut covering, r);
+        if !matches!(
+            used,
+            RegionUse::Place | RegionUse::LoadPlace | RegionUse::Alias
+        ) {
+            continue;
+        }
+        let Some(at) = positions.at(r.file, r.range.start()) else {
+            continue;
+        };
+        let defs: Vec<&Def> = model.defs_named(DefKind::Region, &r.name).collect();
+        let later = |d: &&Def| {
+            positions
+                .at(d.file, d.name_range.start())
+                .is_some_and(|p| p > at)
+        };
+        if defs.is_empty() || !defs.iter().all(later) {
+            continue;
+        }
+        let is_alias = |d: &&Def| {
+            defining_node(an, d).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD)
+        };
+        let name = &r.name;
+        let message = if used == RegionUse::Alias {
+            let alias = covering
+                .node(r.range)
+                .and_then(|n| n.ancestors().find_map(RegionAlias::cast))
+                .and_then(|a| a.alias())
+                .map_or(String::new(), |a| format!(" `{}'", a.text()));
+            format!(
+                "memory region `{name}` is defined only after this `REGION_ALIAS`, and GNU ld \
+                 stops here: \"memory region `{name}' for alias{alias} does not exist\""
+            )
+        } else if defs.iter().any(is_alias) {
+            format!(
+                "region alias `{name}` is defined only after this use, where GNU ld makes up a \
+                 region `{name}`; it then stops at the `REGION_ALIAS`: \"redefinition of memory \
+                 region alias `{name}'\". Define the alias before its first use"
+            )
+        } else {
+            continue;
+        };
+        out.push(Diagnostic {
+            range: r.range,
+            severity,
+            code: "region-alias-order",
+            message,
+        });
+    }
+}
+
+/// Where GNU ld reads the text of the files of a script, as offsets into
+/// the text it reads, the text of each `INCLUDE`d file where its
+/// `INCLUDE` is (see [`read_order`]).
+struct ReadPositions {
+    /// For each file read, the pieces of its text read one after the other:
+    /// where each starts and ends in the file, and where it starts in what
+    /// ld reads.
+    pieces: HashMap<FileId, Vec<(TextSize, TextSize, u64)>>,
+}
+
+impl ReadPositions {
+    /// The position at which ld reads `offset` of `file`, if it reads it.
+    fn at(&self, file: FileId, offset: TextSize) -> Option<u64> {
+        self.pieces
+            .get(&file)?
+            .iter()
+            .find(|&&(start, end, _)| start <= offset && offset <= end)
+            .map(|&(start, _, at)| at + u64::from(u32::from(offset - start)))
+    }
+}
+
+/// The [`ReadPositions`] of the files the script `root` reads.
+fn read_positions(an: &Analysis, root: FileId) -> ReadPositions {
+    let mut positions = ReadPositions {
+        pieces: HashMap::new(),
+    };
+    let mut next = 0;
+    read_pieces(an, root, &mut positions, &mut next);
+    positions
+}
+
+/// Adds the pieces of `file`, read from `next` on, and of the files it
+/// includes that are not read yet, to `positions`.
+fn read_pieces(an: &Analysis, file: FileId, positions: &mut ReadPositions, next: &mut u64) {
+    positions.pieces.insert(file, Vec::new());
+    let end = TextSize::of(an.file_text(file));
+    let mut start = TextSize::from(0);
+    let add = |positions: &mut ReadPositions, next: &mut u64, from: TextSize, to: TextSize| {
+        if let Some(pieces) = positions.pieces.get_mut(&file) {
+            pieces.push((from, to, *next));
+        }
+        *next += u64::from(u32::from(to - from)) + 1;
+    };
+    for (at, target) in an.resolved_includes(file) {
+        add(positions, next, start, at.end());
+        start = at.end();
+        if !positions.pieces.contains_key(&target) {
+            read_pieces(an, target, positions, next);
+        }
+    }
+    add(positions, next, start, end);
 }
 
 /// Whether the output section of `def` has a constraint (`ONLY_IF_RO`,
