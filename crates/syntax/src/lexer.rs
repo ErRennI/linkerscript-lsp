@@ -400,6 +400,32 @@ pub(crate) fn starts_no_wild_token(rest: &str) -> bool {
     !rest.is_empty() && !starts_wild_token(rest)
 }
 
+/// The length of the run of characters at the start of `rest` that start a
+/// token in [`LexMode::Script`] but none in GNU ld's SCRIPT state, which
+/// skips them with a warning ("ignoring invalid character"): `*`, `|`, `&`
+/// and `^` but before `=`, `<` but in `<<=`, `%`, `?`, `[` and `]`. ld's
+/// SCRIPT state has no operators of expressions, only those of
+/// assignments, and no names that start with `[` or `]`. So `x <= 1;`
+/// assigns 1 to `x` where ld reads commands, and `x ||= 1;` is `x |= 1;`.
+pub(crate) fn script_skipped_len(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut len = 0;
+    while let Some(&b) = bytes.get(len) {
+        let next = bytes.get(len + 1).copied();
+        let skipped = match b {
+            b'*' | b'|' | b'&' | b'^' => next != Some(b'='),
+            b'<' => !bytes[len..].starts_with(b"<<="),
+            b'%' | b'?' | b'[' | b']' => true,
+            _ => false,
+        };
+        if !skipped {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
 /// Whether a valid (non-ERROR) token of [`LexMode::Wild`] starts at the
 /// beginning of `rest`.
 fn starts_wild_token(rest: &str) -> bool {

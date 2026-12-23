@@ -2,8 +2,9 @@
 
 use super::{
     at_command_start, expr, glued_name_error, include_cmd, ld_script_name_len, script_name,
-    script_name_len,
+    script_name_len, skip_what_script_skips,
 };
+use crate::lexer::LexMode;
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -27,6 +28,10 @@ pub(super) fn items(p: &mut Parser) {
     let mut after_item = false;
     loop {
         let before = p.progress();
+        if skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
         after_item = match p.current() {
             R_CURLY | EOF => break,
             COMMA if after_item => {
@@ -34,7 +39,7 @@ pub(super) fn items(p: &mut Parser) {
                 false
             }
             IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => {
-                include_cmd(p);
+                include_cmd(p, LexMode::Script);
                 true
             }
             IDENT if p.nth(1) == COLON || !at_command_start(p) => {
@@ -78,8 +83,10 @@ fn region(p: &mut Parser) {
         }
     }
     name.complete(p, NAME);
+    skip_what_script_skips(p);
     if p.at(L_PAREN) {
         attrs(p);
+        skip_what_script_skips(p);
     }
     p.expect(COLON);
     // The specs are part of the name ld read in `R1:o=0,l=1`: one error.
@@ -95,6 +102,9 @@ fn attrs(p: &mut Parser) {
     p.bump(L_PAREN);
     let mut any = false;
     loop {
+        if skip_what_script_skips(p) {
+            continue;
+        }
         match p.current() {
             R_PAREN | EOF | R_CURLY | L_CURLY | SEMICOLON | COLON => break,
             BANG => p.bump(BANG),

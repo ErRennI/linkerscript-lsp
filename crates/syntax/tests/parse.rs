@@ -175,6 +175,97 @@ fn invalid_characters_are_skipped_like_whitespace() {
     assert_eq!(patterns, [".te", "xt"]);
 }
 
+/// The characters, and runs of them, that start an operator in
+/// expressions but no token in GNU ld's SCRIPT state, which skips them
+/// with a warning ("ignoring invalid character"), as it does `@`.
+const SKIPPED_IN_COMMANDS: &[&str] = &[
+    "*", "|", "%", "<", "&", "^", "?", "[", "]", "<<", "||", "&&", "**",
+];
+
+/// Where GNU ld 2.42 reads commands in its SCRIPT state, and the text that
+/// a character it skips there (in place of `{c}`) is written in. ld links
+/// each with every character of [`SKIPPED_IN_COMMANDS`] (probe
+/// accept_skipped_in_commands, and the scripts the probe stands for).
+const COMMAND_STATE_SHAPES: &[&str] = &[
+    "{c} x = 1;",
+    "x {c} = 1;",
+    "x {c}= 1;",
+    "PROVIDE(x {c} = 1);",
+    "PROVIDE {c} (x = 1);",
+    "PROVIDE({c} x = 1);",
+    "ENTRY {c} (_start)",
+    "ENTRY(_start {c})",
+    "OUTPUT_FORMAT(elf64-x86-64 {c})",
+    "NOCROSSREFS(.text {c} .data)",
+    "NOCROSSREFS({c} .text .data)",
+    "REGION_ALIAS({c} \"A\", RAM)",
+    "INSERT {c} AFTER .text",
+    "SECTIONS {c} { .text : { *(.text) } }",
+    "SECTIONS { {c} .text : { *(.text) } }",
+    "SECTIONS { .text : { *(.text) } {c} .data : { *(.data) } }",
+    "SECTIONS { .text : { *(.text) } {c} }",
+    "SECTIONS { x {c} = 1; .text : { *(.text) } }",
+    "SECTIONS { .text {c} : { *(.text) } }",
+    "SECTIONS { .text {c} 0x100 : { *(.text) } }",
+    "SECTIONS { .text : { *(.text) } {c} >RAM }",
+    "SECTIONS { .text : { *(.text) } >RAM {c} AT>RAM }",
+    "SECTIONS { OVERLAY 0x2000 : { {c} .o1 { *(.a) } .o2 { *(.b) } } }",
+    "SECTIONS { OVERLAY 0x2000 : { .o1 { *(.a) } {c} .o2 { *(.b) } } }",
+    "MEMORY { {c} RAM : ORIGIN = 0x1000, LENGTH = 0x10000 }",
+    "MEMORY { RAM {c} : ORIGIN = 0x1000, LENGTH = 0x10000 }",
+    "MEMORY { RAM ({c} rwx) : ORIGIN = 0x1000, LENGTH = 0x10000 }",
+    "PHDRS { {c} text PT_LOAD; }",
+    "PHDRS { text PT_LOAD; {c} data PT_LOAD; }",
+    "INPUT {c} (t.o)",
+    "SEARCH_DIR({c} .)",
+    "INCLUDE {c} inc.ld",
+    "SECTIONS { .text : { *(.text) } ENTRY {c} (_start) }",
+];
+
+#[test]
+fn characters_ld_skips_in_commands_are_invalid_characters() {
+    for shape in COMMAND_STATE_SHAPES {
+        for skipped in SKIPPED_IN_COMMANDS {
+            let text = shape.replace("{c}", skipped);
+            let p = parse(&text);
+            assert_eq!(p.errors(), [], "{text:?}\n{}", debug_tree(&text));
+            // `x *= 1;` and `x <<= 1;` are assignments with operators.
+            let operator = ["x *=", "x |=", "x &=", "x ^=", "x <<="]
+                .iter()
+                .any(|op| text.starts_with(op));
+            assert_eq!(p.invalid_chars().is_empty(), operator, "{text:?}");
+            assert_eq!(p.syntax_node().text().to_string(), text);
+        }
+    }
+    // After the name of an overlay section, ld reads the `{` in its WILD
+    // state, which skips `|`, `%`, `<` and `>`.
+    for skipped in ["|", "%", "<", ">", "<<", "||"] {
+        let text = format!("SECTIONS {{ OVERLAY 0x2000 : {{ .o1 {skipped} {{ *(.a) }} }} }}");
+        let p = parse(&text);
+        assert_eq!(p.errors(), [], "{text:?}\n{}", debug_tree(&text));
+        assert!(!p.invalid_chars().is_empty(), "{text:?}");
+    }
+    // In its EXPRESSION state, ld reads them as operators: in `ASSERT`, in
+    // `EXTERN` and after an expression, as between two memory regions,
+    // they are syntax errors (probe reject_operator_in_extern), and so is
+    // `*` after the name of an overlay section, where ld's WILD state
+    // reads a name.
+    for skipped in ["*", "|", "%", "<", "&", "^", "?"] {
+        for shape in [
+            "ASSERT {c} (1, m)",
+            "EXTERN(a {c} b)",
+            "MEMORY { R : ORIGIN = 0, LENGTH = 1 {c} S : ORIGIN = 2, LENGTH = 1 }",
+            "SECTIONS { OVERLAY {c} 0x2000 : { .o1 { *(.a) } } }",
+        ] {
+            let text = shape.replace("{c}", skipped);
+            assert!(!parse(&text).errors().is_empty(), "{text:?}");
+        }
+    }
+    assert!(!parse("SECTIONS { OVERLAY 0 : { .o1 * { *(.a) } } }")
+        .errors()
+        .is_empty());
+}
+
 #[test]
 fn hash_comments_run_to_the_end_of_the_line() {
     for text in [

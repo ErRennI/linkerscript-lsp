@@ -3,8 +3,9 @@
 
 use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
-    include_cmd, ld_script_name_len, paren_command, script_name, script_name_len, top_level_cmd,
-    Assignment, Cmd, ASSIGN_OPS,
+    include_cmd, ld_script_name_len, paren_command, script_assignment_at, script_name,
+    script_name_len, skip_what_script_skips, token_after_script_skipped, top_level_cmd, Assignment,
+    Cmd, ASSIGN_OPS,
 };
 use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -108,6 +109,9 @@ fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
 /// at a command that cannot appear there, which means the block was left
 /// unclosed.
 pub(super) fn item(p: &mut Parser) -> bool {
+    if skip_what_script_skips(p) {
+        return true;
+    }
     if p.at_kw("OVERLAY") && !ASSIGN_OPS.contains(&p.nth(1)) {
         // `OVERLAY-1 : { }` is an output section for GNU ld, and so is
         // `OVERLAY: : { }`; `OVERLAY: {` is a syntax error.
@@ -183,7 +187,7 @@ fn statement(p: &mut Parser, state: LexMode) -> bool {
     if state == LexMode::Script {
         // `x=1;` is one name for ld, unless it names a section, as in
         // `x=1 : { }`.
-        let assignment = match assignment_at(p) {
+        let assignment = match script_assignment_at(p) {
             Some(Assignment::Read(_)) => true,
             Some(Assignment::Glued { name, .. }) => !section_header_follows(p, name),
             None => false,
@@ -199,7 +203,7 @@ fn statement(p: &mut Parser, state: LexMode) -> bool {
     match top_level_cmd(p) {
         Some(Cmd::Provide) => assignment_stmt(p, state),
         Some(Cmd::Assert) => assert_cmd(p),
-        Some(Cmd::Include) => include_cmd(p),
+        Some(Cmd::Include) => include_cmd(p, state),
         _ => return false,
     }
     true
@@ -451,6 +455,9 @@ fn section_header_follows(p: &Parser, n: usize) -> bool {
 fn output_section(p: &mut Parser) {
     let m = p.start();
     section_name(p, false);
+    // GNU ld reads the token after the name in its SCRIPT state, and the
+    // address in its EXPRESSION state.
+    skip_what_script_skips(p);
     if !at_section_type(p, 0) && !p.at(COLON) && at_expr_start(p) {
         address(p);
     }
@@ -620,6 +627,17 @@ fn keyword(p: &mut Parser, kind: SyntaxKind) {
 /// (see [`misplaced_lma`]).
 fn section_tail(p: &mut Parser) {
     loop {
+        // What GNU ld skips in its SCRIPT state is skipped here before
+        // the next part of the tail, and before the next item otherwise
+        // (see `item`): in a fragment of a section body, that of a section
+        // where none goes is followed by input section descriptions.
+        if matches!(
+            token_after_script_skipped(p.nth_rest(0)),
+            Some((GT | COLON | EQ | COMMA, _) | (IDENT, "AT"))
+        ) && skip_what_script_skips(p)
+        {
+            continue;
+        }
         if p.at_kw("AT") && p.nth(1) == L_PAREN {
             misplaced_lma(p);
         } else if p.at(GT) {
@@ -1193,6 +1211,10 @@ fn overlay_sections(p: &mut Parser) {
     p.bump(L_CURLY);
     loop {
         let before = p.progress();
+        if skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
         match p.current() {
             R_CURLY | EOF => break,
             SEMICOLON => p.err_and_bump("expected an overlay section"),
@@ -1208,6 +1230,8 @@ fn overlay_sections(p: &mut Parser) {
 fn overlay_section(p: &mut Parser) {
     let m = p.start();
     section_name(p, true);
+    // GNU ld reads the `{` after the name in its WILD state.
+    skip_what_wild_skips(p);
     if p.at(L_CURLY) {
         body(p);
     } else {

@@ -280,6 +280,31 @@ impl<'t> Parser<'t> {
         self.relex(mode);
     }
 
+    /// Lexes the first `len` bytes of the text from the current token on as
+    /// characters that start no token, one `ERROR` token (trivia), for
+    /// good, and the text after them in the mode the current token is
+    /// lexed in. GNU ld skips characters that start no token in the state
+    /// it is in, such as `|` where it reads commands, which starts an
+    /// operator in expressions.
+    pub(crate) fn skip_as_invalid(&mut self, len: usize) {
+        let lexer = self.lexer.get_mut();
+        let Some(token) = lexer.get(self.pos) else {
+            return;
+        };
+        let start = usize::from(token.range.start());
+        debug_assert!(0 < len && start + len <= self.text.len());
+        // Rewinding keeps the trivia before the token, up to `start`.
+        lexer.kept = start;
+        lexer.rewind(self.pos);
+        lexer.all.push(Token {
+            kind: ERROR,
+            len: TextSize::try_from(len).expect("token length fits in u32"),
+        });
+        lexer.end = start + len;
+        lexer.kept = lexer.end;
+        lexer.resume();
+    }
+
     /// The mode the current token is lexed in.
     pub(crate) fn lex_mode(&self) -> LexMode {
         let lexer = self.lexer.borrow();

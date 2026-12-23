@@ -1,7 +1,7 @@
 //! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`,
 //! where a name may be quoted.
 
-use super::{at_command_start, expr, script_name};
+use super::{at_command_start, expr, script_name, skip_what_script_skips};
 use crate::parser::Parser;
 use crate::SyntaxKind::*;
 
@@ -10,6 +10,10 @@ pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
     loop {
         let before = p.progress();
+        if skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
         match p.current() {
             R_CURLY | EOF => break,
             IDENT if !at_command_start(p) => phdr(p),

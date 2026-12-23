@@ -6,7 +6,7 @@ mod phdrs;
 mod sections;
 mod version;
 
-use crate::lexer::LexMode;
+use crate::lexer::{next_token, script_skipped_len, Before, LexMode};
 use crate::parser::Parser;
 use crate::FragmentKind;
 use crate::SyntaxKind::{self, *};
@@ -164,6 +164,54 @@ pub(crate) fn glued_name_error(p: &mut Parser, len: usize, short: usize, what: &
     );
 }
 
+/// Skips what starts a token where commands are lexed ([`LexMode::Script`])
+/// but none in GNU ld's SCRIPT state, which skips it with a warning
+/// ("ignoring invalid character"), as it does `@`: `|`, `%` or `<` say
+/// (see [`script_skipped_len`]). It is kept as `ERROR` trivia. Callers
+/// call this where ld reads the next token in its SCRIPT state: at the
+/// start of a command, of an item of `SECTIONS` or `OVERLAY` and of an
+/// argument of most commands, right after the keyword of a command and
+/// after the name that starts an assignment or an output section. Returns
+/// whether there was anything to skip.
+pub(crate) fn skip_what_script_skips(p: &mut Parser) -> bool {
+    if p.lex_mode() != LexMode::Script {
+        return false;
+    }
+    let mut skipped = false;
+    loop {
+        let len = script_skipped_len(p.nth_rest(0));
+        if len == 0 {
+            return skipped;
+        }
+        p.skip_as_invalid(len);
+        skipped = true;
+    }
+}
+
+/// Where characters that GNU ld's SCRIPT state skips start `rest` (see
+/// [`script_skipped_len`]), the token after them and the whitespace and
+/// comments around them, lexed where commands are, with its text: `=` in
+/// `| = 1` and `<= 1`.
+pub(crate) fn token_after_script_skipped(mut rest: &str) -> Option<(SyntaxKind, &str)> {
+    let mut skipped = false;
+    loop {
+        let len = script_skipped_len(rest);
+        if len > 0 {
+            skipped = true;
+            rest = &rest[len..];
+            continue;
+        }
+        if !skipped || rest.is_empty() {
+            return None;
+        }
+        let (kind, len) = next_token(rest, &mut Before::default(), LexMode::Script);
+        if !kind.is_trivia() {
+            return Some((kind, &rest[..len]));
+        }
+        rest = &rest[len..];
+    }
+}
+
 /// The whole input, as a script or as the inside of the block it is
 /// included in, in a `SCRIPT` node.
 pub(crate) fn fragment(p: &mut Parser, kind: FragmentKind) {
@@ -243,13 +291,26 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     }
     match top_level_cmd(p) {
         None => false,
-        Some(Cmd::Block(_)) => p.nth(1) == L_CURLY,
-        Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Assert | Cmd::Provide) => p.nth(1) == L_PAREN,
+        Some(Cmd::Block(_)) => opener_follows(p, L_CURLY),
+        Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Provide) => opener_follows(p, L_PAREN),
+        // ld reads the `(` of `ASSERT` in its EXPRESSION state.
+        Some(Cmd::Assert) => p.nth(1) == L_PAREN,
         // Without an opener, a keyword in an argument list such as
         // `EXTERN(INCLUDE)` is only a name; it starts a command unless
         // the list ends or goes on right after it.
         Some(Cmd::Bare | Cmd::Include | Cmd::Insert) => !matches!(p.nth(1), R_PAREN | COMMA),
     }
+}
+
+/// Whether `opener` follows the keyword that is the current token, or
+/// follows characters after it that GNU ld skips where it reads commands,
+/// in its SCRIPT state, as in `SECTIONS | {` (see
+/// [`skip_what_script_skips`]).
+fn opener_follows(p: &Parser, opener: SyntaxKind) -> bool {
+    p.nth(1) == opener
+        || (p.lex_mode() == LexMode::Script
+            && matches!(token_after_script_skipped(p.nth_rest(1)),
+                Some((kind, _)) if kind == opener))
 }
 
 /// An assignment that starts here, as GNU ld reads names in commands; see
@@ -282,6 +343,23 @@ pub(crate) fn assignment_at(p: &Parser) -> Option<Assignment> {
     Some(Assignment::Glued { target, name })
 }
 
+/// Like [`assignment_at`], where GNU ld reads commands, in its SCRIPT
+/// state: there it skips characters such as `|` and `<` between the target
+/// and the operator (see [`skip_what_script_skips`]), so that `x | = 1;` and
+/// `x <= 1;` assign 1 to `x`.
+pub(crate) fn script_assignment_at(p: &Parser) -> Option<Assignment> {
+    assignment_at(p).or_else(|| {
+        let name = match p.current() {
+            STRING => 1,
+            IDENT => ld_script_name_len(p, 0),
+            _ => return None,
+        };
+        token_after_script_skipped(p.nth_rest(name))
+            .filter(|(kind, _)| ASSIGN_OPS.contains(kind))
+            .map(|_| Assignment::Read(name))
+    })
+}
+
 /// Like [`at_command_start`], in an expression, where GNU ld reads the
 /// keywords of commands without arguments and `INSERT` as symbol names.
 pub(crate) fn at_command_start_in_expression(p: &Parser) -> bool {
@@ -289,15 +367,18 @@ pub(crate) fn at_command_start_in_expression(p: &Parser) -> bool {
 }
 
 fn top_level_item(p: &mut Parser) {
+    if skip_what_script_skips(p) {
+        return;
+    }
     match p.current() {
         SEMICOLON => p.bump(SEMICOLON),
         R_CURLY => p.err_and_bump("unmatched `}`"),
-        _ if assignment_at(p).is_some() => assignment_stmt(p, LexMode::Script),
+        _ if script_assignment_at(p).is_some() => assignment_stmt(p, LexMode::Script),
         _ => match top_level_cmd(p) {
             Some(Cmd::Block(kind)) => block_command(p, kind),
             Some(Cmd::Paren) => paren_command(p, COMMAND),
             Some(Cmd::Bare) => bare_command(p),
-            Some(Cmd::Include) => include_cmd(p),
+            Some(Cmd::Include) => include_cmd(p, LexMode::Script),
             Some(Cmd::Insert) => insert_cmd(p),
             Some(Cmd::RegionAlias) => paren_command(p, REGION_ALIAS_CMD),
             Some(Cmd::Assert) => assert_cmd(p),
@@ -317,13 +398,18 @@ fn bare_command(p: &mut Parser) {
 fn paren_command(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
     let files = matches!(p.current_text(), "INPUT" | "GROUP");
+    // GNU ld reads the arguments of `EXTERN` in its EXPRESSION state, and
+    // those of other commands in its SCRIPT state; it reads the `(` in its
+    // SCRIPT state.
+    let commands = p.current_text() != "EXTERN";
     p.bump(IDENT);
+    skip_what_script_skips(p);
     if !p.at(L_PAREN) {
         p.error("expected `(`");
     } else if files {
         file_list(p);
     } else {
-        arg_list(p, NAME_TOKENS);
+        arg_list(p, NAME_TOKENS, commands);
     }
     m.complete(p, kind);
 }
@@ -334,18 +420,19 @@ fn file_list(p: &mut Parser) {
     let m = p.start();
     p.bump(L_PAREN);
     let list = p.relex_until_close(LexMode::FileList);
-    args(p, FILE_NAME_TOKENS);
+    args(p, FILE_NAME_TOKENS, false);
     p.expect(R_PAREN);
     list.end(p);
     m.complete(p, ARG_LIST);
 }
 
 /// `( names )` as an `ARG_LIST`, where a name is made of the tokens of
-/// `names` written without spaces between them.
-fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
+/// `names` written without spaces between them; see [`args`] for
+/// `commands`.
+fn arg_list(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
     let m = p.start();
     p.bump(L_PAREN);
-    args(p, names);
+    args(p, names, commands);
     p.expect(R_PAREN);
     m.complete(p, ARG_LIST);
 }
@@ -353,11 +440,17 @@ fn arg_list(p: &mut Parser, names: &[SyntaxKind]) {
 /// The names in parentheses, up to `)`, where commas between them are
 /// optional (as in `INPUT` and `GROUP`) and `AS_NEEDED(...)` nests as a
 /// `COMMAND`. In a file list, `;`, `{` and `}` are taken in where a `)`
-/// closes the list after them; see [`file_list_goes_on`].
-fn args(p: &mut Parser, names: &[SyntaxKind]) {
+/// closes the list after them; see [`file_list_goes_on`]. Where GNU ld
+/// reads the names in its SCRIPT state (`commands`), what it skips there
+/// is skipped; see [`skip_what_script_skips`].
+fn args(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
     let files = p.lex_mode() == LexMode::FileList;
     loop {
         let before = p.progress();
+        if commands && skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
             if !p.enter() {
                 expr::skip_too_deep(p);
@@ -365,7 +458,7 @@ fn args(p: &mut Parser, names: &[SyntaxKind]) {
             }
             let m = p.start();
             p.bump(IDENT);
-            arg_list(p, names);
+            arg_list(p, names, commands);
             m.complete(p, COMMAND);
             p.leave();
         } else if at_name_start(p) {
@@ -435,10 +528,14 @@ fn name(p: &mut Parser, names: &[SyntaxKind]) {
     m.complete(p, NAME);
 }
 
-/// `INCLUDE file`.
-fn include_cmd(p: &mut Parser) {
+/// `INCLUDE file`, where GNU ld reads `file` in `state` (see
+/// [`skip_what_script_skips`]).
+fn include_cmd(p: &mut Parser, state: LexMode) {
     let m = p.start();
     p.bump(IDENT);
+    if state == LexMode::Script {
+        skip_what_script_skips(p);
+    }
     if at_name_start(p) {
         name(p, NAME_TOKENS);
     } else {
@@ -451,8 +548,10 @@ fn include_cmd(p: &mut Parser) {
 fn insert_cmd(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
+    skip_what_script_skips(p);
     if p.at_kw("AFTER") || p.at_kw("BEFORE") {
         p.bump(IDENT);
+        skip_what_script_skips(p);
         if at_name_start(p) {
             name(p, NAME_TOKENS);
         } else {
@@ -493,7 +592,13 @@ fn assignment_stmt(p: &mut Parser, target: LexMode) {
     let kind = if matches!(top_level_cmd(p), Some(Cmd::Provide)) && !ASSIGN_OPS.contains(&p.nth(1))
     {
         p.bump(IDENT);
+        if target == LexMode::Script {
+            skip_what_script_skips(p);
+        }
         if p.expect(L_PAREN) {
+            if target == LexMode::Script {
+                skip_what_script_skips(p);
+            }
             let inner = p.start();
             assignment(p, true, target);
             inner.complete(p, ASSIGNMENT);
@@ -535,6 +640,9 @@ fn assignment(p: &mut Parser, only_eq: bool, target: LexMode) {
     let op_in_wild = wild && p.at_any(ASSIGN_OPS);
     if wild && !op_in_wild {
         p.relex(LexMode::Script);
+    }
+    if target == LexMode::Script {
+        skip_what_script_skips(p);
     }
     if !p.at_any(ASSIGN_OPS) {
         p.error(if has_target {
@@ -595,6 +703,7 @@ fn script_target(p: &mut Parser) -> bool {
 fn block_command(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
     p.bump(IDENT);
+    skip_what_script_skips(p);
     if p.at(L_CURLY) {
         match kind {
             MEMORY_CMD => memory::block(p),
