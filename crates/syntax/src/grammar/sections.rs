@@ -1109,6 +1109,9 @@ pub(super) fn wild_target(p: &mut Parser) -> bool {
 /// [`body_item`], or `None` where none starts: the item is then read in GNU
 /// ld's WILD state.
 fn statement_item(p: &mut Parser) -> Option<bool> {
+    if wild_keyword_glued(p) {
+        return None;
+    }
     if statement(p, LexMode::Wild) {
         return Some(true);
     }
@@ -1147,6 +1150,22 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// Whether a keyword of GNU ld's WILD state is here with a character of
+/// patterns right after it, as `ASCIZ]` or `INCLUDE*e.ld`: ld reads the
+/// longest name it can, which is then the name of an input file. A `/*`
+/// after it is taken for a comment, as for other names (see
+/// [`at_pattern_cut_by_comment`]).
+fn wild_keyword_glued(p: &Parser) -> bool {
+    if !p.at(IDENT) {
+        return false;
+    }
+    let word = p.current_text();
+    let after = &p.nth_rest(0)[word.len()..];
+    after.starts_with(is_wild_char)
+        && !after.starts_with("/*")
+        && WILD_KEYWORDS.binary_search(&word).is_ok()
 }
 
 /// `ASCIZ text`, which places the text, quoted or a name of GNU ld's WILD

@@ -844,6 +844,36 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// GNU ld's WILD state reads the longest name it can: a keyword of it with
+/// a character of patterns right after it, as `ASCIZ]`, `INCLUDE*e.ld` or
+/// `CONSTRUCTORS]`, is a name there, of an input file (probes
+/// accept_wild_keyword_glued_patterns, linkfail_wild_keyword_glued_file).
+#[test]
+fn a_keyword_of_the_wild_state_glued_to_a_pattern_is_a_name() {
+    let body = |items: &str| format!("SECTIONS {{ .t : {{ {items} *(.text) }} }}");
+    for (items, pattern) in [
+        ("ASCIZ]\"x\"", "ASCIZ]"),
+        ("INCLUDE*e.ld", "INCLUDE*e.ld"),
+        ("INCLUDE?e.ld", "INCLUDE?e.ld"),
+        ("CONSTRUCTORS]", "CONSTRUCTORS]"),
+        ("LINKER_VERSION]", "LINKER_VERSION]"),
+        ("CREATE_OBJECT_SYMBOLS]", "CREATE_OBJECT_SYMBOLS]"),
+        ("CONSTRUCTORS+", "CONSTRUCTORS+"),
+        ("ASCIZ+\"x\"", "ASCIZ+"),
+        ("KEEP*(.a)", "KEEP*"),
+    ] {
+        let text = body(items);
+        let tree = parse(&text);
+        assert!(tree.errors().is_empty(), "{items:?}: {:?}", tree.errors());
+        let first = tree
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::FILE_PATTERN)
+            .map(|n| n.text().to_string());
+        assert_eq!(first.as_deref(), Some(pattern), "{items:?}");
+    }
+}
+
 /// GNU ld reads the text of `ASCIZ` in its WILD state, which skips `|`,
 /// `%`, `<` and `>` with a warning ("ignoring invalid character"): it
 /// places `x` for `ASCIZ|"x"` (probe accept_asciz_after_skipped_characters).
