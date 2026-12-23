@@ -1088,6 +1088,29 @@ fn add_spaces_around_glued_slashes() {
     }
 }
 
+/// Right after a name, `/*` opens no comment for GNU ld: a space before it
+/// does. Spaces around the `/` would break the comment up (`y / * c */`),
+/// a syntax error for ld (probes reject_comment_glued_to_expression_name,
+/// reject_segment_type_glued_comment).
+#[test]
+fn a_space_before_a_comment_glued_to_a_name() {
+    assert_fix(
+        "y = 8;\nx = y/* c */;\n",
+        "Add a space before `/*`",
+        "y = 8;\nx = y /* c */;\n",
+    );
+    assert_fix(
+        "y = 8;\nx = y/2/**/;\n",
+        "Add spaces around `/`",
+        "y = 8;\nx = y / 2 /**/;\n",
+    );
+    assert_fix(
+        "PHDRS { p PT_LOAD/* c */; }\nSECTIONS { .text : { *(.text) } :p }\n",
+        "Add a space before `/*`",
+        "PHDRS { p PT_LOAD /* c */; }\nSECTIONS { .text : { *(.text) } :p }\n",
+    );
+}
+
 #[test]
 fn no_spaces_where_ld_would_reject_them() {
     // `~` is only a prefix operator for ld: `a ~ b` and `a ~b` are syntax

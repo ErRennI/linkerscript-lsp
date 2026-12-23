@@ -549,7 +549,9 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
 /// (`a/~b`); the last one may also be a function called (`y/MAX(a, b)`),
 /// or what follows a name that ends in `/` (`y/ 2`, `y/-1`). For ld `~` is
 /// no operator between two operands, so a name with one there (`a~b`,
-/// `a/b~c`) gets no fix.
+/// `a/b~c`) gets no fix. Where a comment follows a name that ends in `/`,
+/// as in `y/* c */`, that `/` is spaced before only, which makes ld read
+/// the comment ("Add a space before `/*`").
 fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let text = an.file_text(file);
     let written = &text[d.range];
@@ -573,16 +575,30 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
             return None;
         }
     }
-    let mut spaced = pieces.join(" / ");
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        spaced.truncate(spaced.trim_end().len());
-    }
+    // Right after the name, `/*` opens no comment for ld; with a space
+    // before it, it does.
+    let comment = pieces[last].is_empty() && rest.starts_with('*') && rest[1..].contains("*/");
+    let (spaced, title) = if comment {
+        let spaced = format!("{} /", pieces[..last].join(" / "));
+        let title = if last == 1 {
+            "Add a space before `/*`"
+        } else {
+            "Add spaces around `/`"
+        };
+        (spaced, title)
+    } else {
+        let mut spaced = pieces.join(" / ");
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            spaced.truncate(spaced.trim_end().len());
+        }
+        (spaced, "Add spaces around `/`")
+    };
     let edit = FileEdit {
         file,
         range: d.range,
         new_text: spaced,
     };
-    Some(("Add spaces around `/`".to_string(), edit))
+    Some((title.to_string(), edit))
 }
 
 /// Whether `text` alone reads as one operand in an expression: `.`, a
