@@ -1150,10 +1150,12 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
 }
 
 /// `ASCIZ text`, which places the text, quoted or a name of GNU ld's WILD
-/// state, as a string ended by a zero byte.
+/// state, as a string ended by a zero byte. What that state skips before
+/// the text is skipped, as `|` in `ASCIZ|"x"`.
 fn asciz(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
+    while skip_what_wild_skips(p) {}
     let text = p.start();
     if p.at(STRING) {
         p.bump(STRING);

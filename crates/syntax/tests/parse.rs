@@ -844,6 +844,43 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// GNU ld reads the text of `ASCIZ` in its WILD state, which skips `|`,
+/// `%`, `<` and `>` with a warning ("ignoring invalid character"): it
+/// places `x` for `ASCIZ|"x"` (probe accept_asciz_after_skipped_characters).
+#[test]
+fn the_text_of_asciz_comes_after_what_the_wild_state_skips() {
+    let body = |items: &str| format!("SECTIONS {{ .t : {{ {items} *(.text) }} }}");
+    for items in [
+        "ASCIZ|\"x\"",
+        "ASCIZ%\"x\"",
+        "ASCIZ<\"x\"",
+        "ASCIZ>\"x\"",
+        "ASCIZ |\"x\"",
+        "ASCIZ %\"x\"",
+        "ASCIZ| \"x\"",
+        "ASCIZ|\n\"x\"",
+        "ASCIZ ||\"x\"",
+        "ASCIZ| |x",
+    ] {
+        let text = body(items);
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{items:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+    // What comes after them must still be a text.
+    for items in ["ASCIZ|", "ASCIZ| ;"] {
+        let text = format!("SECTIONS {{ .t : {{ {items} }} }}");
+        assert_eq!(
+            parse(&text).errors().len(),
+            1,
+            "{items:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+}
+
 /// In a section body GNU ld wants `;` or `,` after `ASSERT(...)`, as after
 /// an assignment; elsewhere it does not (probes reject_assert_in_body_unended
 /// and accept_assert_separators).
