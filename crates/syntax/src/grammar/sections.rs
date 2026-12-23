@@ -473,7 +473,9 @@ fn output_section(p: &mut Parser) {
     // GNU ld reads the token after the name in its SCRIPT state, and the
     // address in its EXPRESSION state.
     skip_what_script_skips(p);
-    if !at_section_type(p, 0) && !p.at(COLON) && (at_expr_start(p) || at_slash_name(p)) {
+    if p.at_kw("BIND") && p.nth(1) == L_PAREN {
+        bind_address(p);
+    } else if !at_section_type(p, 0) && !p.at(COLON) && (at_expr_start(p) || at_slash_name(p)) {
         address_glued_to_colon(p);
         first_word_of_address(p);
         address(p);
@@ -656,6 +658,17 @@ fn one_word_address(p: &mut Parser) {
     }
     keyword_as_name(p, |_| 1, SCRIPT_KEYWORDS);
     p.script_name_at(1);
+}
+
+/// `BIND(addr)`, with `BLOCK(align)` after it or not, as a `SECTION_ADDR`
+/// of their calls: the address of an output section in the syntax of
+/// SunOS's linker, which GNU ld 2.42 still reads there, and nowhere else.
+/// ld takes no other expression with it (`BIND(addr) + 1` is a syntax
+/// error) and does not use the expression of `BLOCK`.
+fn bind_address(p: &mut Parser) {
+    let m = p.start();
+    p.section_address(expr::bind_calls);
+    m.complete(p, SECTION_ADDR);
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr

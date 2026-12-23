@@ -500,6 +500,19 @@ fn name_ref(p: &mut Parser) -> CompletedMarker {
     m.complete(p, if dot && !glued { DOT_EXPR } else { NAME_REF })
 }
 
+/// The calls of a `BIND(addr)` address of an output section, with
+/// `BLOCK(align)` after it or not; see `sections::bind_address`.
+pub(crate) fn bind_calls(p: &mut Parser) {
+    p.expression(|p| {
+        p.relex(LexMode::Expression);
+        call_expr(p);
+        if p.at_kw("BLOCK") && p.nth(1) == L_PAREN {
+            call_expr(p);
+        }
+        p.relex_after_trivia(LexMode::Script);
+    });
+}
+
 /// `FUNC(arg, ...)`. Name arguments such as `.text` or `MAXPAGESIZE` come
 /// out as `NAME_REF`s, the message of `ASSERT` as a `LITERAL`.
 fn call_expr(p: &mut Parser) -> CompletedMarker {

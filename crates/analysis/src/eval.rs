@@ -222,6 +222,9 @@ impl<'a> Evaluator<'a> {
         match (call.func_name().as_str(), args.as_slice()) {
             ("ORIGIN", [arg]) => self.region_value(&region_name(arg)?, Bound::Origin),
             ("LENGTH", [arg]) => self.region_value(&region_name(arg)?, Bound::Length),
+            // The address of an output section in the syntax of SunOS's
+            // linker, `.text BIND(0x4000) : {`.
+            ("BIND", [addr]) => self.eval(addr),
             ("MIN", [a, b]) => Some(self.eval(a)?.min(self.eval(b)?)),
             ("MAX", [a, b]) => Some(self.eval(a)?.max(self.eval(b)?)),
             ("LOG2CEIL", [x]) => {

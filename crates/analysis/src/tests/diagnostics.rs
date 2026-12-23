@@ -3142,6 +3142,54 @@ fn fill_expression_ends_before_discard() {
 }
 
 #[test]
+fn bind_addresses_are_fine() {
+    // GNU ld 2.42 reads `BIND(addr)` as the address of an output section,
+    // with `BLOCK(align)` after it, whose expression it never evaluates
+    // (probe accept_address_bind).
+    let memory = "MEMORY { RAM : ORIGIN = 0, LENGTH = 0x100000 }\nx = 0x6000;\n";
+    for address in [
+        "BIND(0x4000)",
+        "BIND (x)",
+        "BIND(0x4000) BLOCK(16)",
+        "BIND(ORIGIN(RAM)) (NOLOAD)",
+        "BIND(0x4000) BLOCK(16) (NOLOAD)",
+        "BIND(0x4000) BLOCK(1 / DEFINED(y))",
+        "BIND(0x4000) BLOCK(CONSTANT(FOO))",
+    ] {
+        let text = format!("{memory}SECTIONS {{ .text {address} : {{ *(.text) }} > RAM }}\n");
+        assert_eq!(diags(&text), [], "{text}");
+    }
+    // Anywhere else, `BIND` is a syntax error for ld, as are a `BIND`
+    // with no argument or two, and an expression after it.
+    for address in [
+        "1 + BIND(0x4000)",
+        "(BIND(0x4000))",
+        "BIND()",
+        "BIND(1, 2)",
+        "BIND(0x4000) + 1",
+        "BIND(o(RAM))",
+    ] {
+        let text = format!("{memory}SECTIONS {{ .text {address} : {{ *(.text) }} > RAM }}\n");
+        let d = diags(&text);
+        assert!(
+            d.iter().any(|d| d.severity == Severity::Error),
+            "{text}: {d:?}"
+        );
+    }
+    for text in [
+        "x = BIND(1);\n",
+        "SECTIONS { OVERLAY BIND(0x4000) : { .a { *(.a) } } }\n",
+        "SECTIONS { .text 0 : AT(BIND(1)) { *(.text) } }\n",
+    ] {
+        let d = diags(text);
+        assert!(
+            d.iter().any(|d| d.severity == Severity::Error),
+            "{text}: {d:?}"
+        );
+    }
+}
+
+#[test]
 fn origin_and_length_abbreviations_start_an_address() {
     // GNU ld 2.42 reads `o` and `org` as `ORIGIN`, and `l` and `len` as
     // `LENGTH`, in the first word of an output section's address (probe

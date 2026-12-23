@@ -16,7 +16,9 @@ use std::ops::Range;
 use syntax::ast::{
     AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, RegionAlias, TernaryExpr,
 };
-use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange, TextSize, WalkEvent};
+use syntax::{
+    NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize, WalkEvent,
+};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -1590,24 +1592,14 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
     let func = call.func_name();
     let doc = docs::lookup(&func);
     let name = name_token.text();
-    let Some(doc) = doc.filter(|d| d.kind == DocKind::Function) else {
-        let message = if doc.is_some() {
-            format!("`{name}` cannot be used in an expression")
-        } else {
-            match docs::lookup(&name.to_ascii_uppercase()) {
-                Some(d) if d.kind == DocKind::Function => {
-                    format!("unknown function `{name}`; did you mean `{}`?", d.name)
-                }
-                _ => format!("unknown function `{name}`"),
-            }
-        };
-        out.push(Diagnostic {
-            range: name_token.text_range(),
-            severity: Severity::Error,
-            code: "unknown-function",
-            message,
-        });
-        return;
+    let bind = func == "BIND" && is_bind_address(&call);
+    let (min, max) = match doc.filter(|d| d.kind == DocKind::Function) {
+        Some(doc) => (usize::from(doc.min_args), usize::from(doc.max_args)),
+        None if bind => (1, 1),
+        None => {
+            unknown_function(&func, &name_token, doc.is_some(), out);
+            return;
+        }
     };
     let range = call.syntax().text_range();
     if errors
@@ -1617,7 +1609,6 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         return;
     }
     let count = call.args().count();
-    let (min, max) = (usize::from(doc.min_args), usize::from(doc.max_args));
     let args = call
         .syntax()
         .children()
@@ -1655,6 +1646,52 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         code: "arg-count",
         message: format!("`{name}` takes {expected}, but {given}"),
     });
+}
+
+/// Reports the call of `func`, which GNU ld knows as no function: a
+/// keyword of another kind if `keyword`.
+fn unknown_function(
+    func: &str,
+    name_token: &SyntaxToken,
+    keyword: bool,
+    out: &mut Vec<Diagnostic>,
+) {
+    let name = name_token.text();
+    let message = if keyword {
+        format!("`{name}` cannot be used in an expression")
+    } else if func == "BIND" {
+        "GNU ld reads `BIND(addr)` only as the whole address of an output section, as in \
+         `.text BIND(0x4000) : {`"
+            .to_string()
+    } else {
+        match docs::lookup(&name.to_ascii_uppercase()) {
+            Some(d) if d.kind == DocKind::Function => {
+                format!("unknown function `{name}`; did you mean `{}`?", d.name)
+            }
+            _ => format!("unknown function `{name}`"),
+        }
+    };
+    out.push(Diagnostic {
+        range: name_token.text_range(),
+        severity: Severity::Error,
+        code: "unknown-function",
+        message,
+    });
+}
+
+/// Whether `call` is the `BIND(addr)` that GNU ld 2.42 reads as the
+/// address of an output section, in the syntax of SunOS's linker: the
+/// first part of the address, which the parser leaves alone in it but for
+/// a `BLOCK(align)`.
+fn is_bind_address(call: &CallExpr) -> bool {
+    let Some(address) = call.syntax().parent() else {
+        return false;
+    };
+    address.kind() == SyntaxKind::SECTION_ADDR
+        && address
+            .parent()
+            .is_some_and(|s| s.kind() == SyntaxKind::OUTPUT_SECTION)
+        && address.first_child().as_ref() == Some(call.syntax())
 }
 
 /// The segment types GNU ld (2.42) knows by name.
@@ -2008,6 +2045,15 @@ fn attribute_evaluated(node: &SyntaxNode) -> Option<(Evaluated, &'static str)> {
         .find(|n| !is_expression(n.kind()) && n.kind() != ARG_LIST)?;
     let statement = attribute.parent()?;
     match (attribute.kind(), statement.kind()) {
+        // ld does not use the `BLOCK(align)` after a `BIND(addr)`.
+        (SECTION_ADDR, OUTPUT_SECTION)
+            if node
+                .ancestors()
+                .find(|n| n.parent().as_ref() == Some(&attribute))
+                .is_some_and(|part| attribute.first_child() != Some(part)) =>
+        {
+            Some((Evaluated::Never, ""))
+        }
         (SECTION_ADDR, OUTPUT_SECTION) => Some((
             kept(&statement),
             ", which it does where the constraint of the output section keeps it",

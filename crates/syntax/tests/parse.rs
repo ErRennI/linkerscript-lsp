@@ -770,6 +770,51 @@ fn a_parenthesis_after_a_function_in_an_address_starts_its_arguments() {
     }
 }
 
+/// GNU ld 2.42 still reads the address of an output section in the
+/// syntax of SunOS's linker, `BIND(addr)`, with `BLOCK(align)` after it,
+/// whose expression it does not use, and a section type (probe
+/// accept_address_bind, each shape checked with ld).
+#[test]
+fn a_bind_address_is_a_call_and_an_optional_block() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for (address, calls, typed) in [
+        ("BIND(0x4000)", 1, false),
+        ("BIND (0x4000)", 1, false),
+        ("BIND(x)", 1, false),
+        ("BIND(0x4000) BLOCK(16)", 2, false),
+        ("BIND(0x4000)BLOCK(16)", 2, false),
+        ("BIND ( 0x4000 ) BLOCK ( 16 )", 2, false),
+        ("BIND(0x4000) (NOLOAD)", 1, true),
+        ("BIND(0x4000) BLOCK(16) (NOLOAD)", 2, true),
+        ("BIND(0x4000) ()", 1, true),
+    ] {
+        let text = section(address);
+        let parse = parse(&text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let node = parse.syntax_node();
+        let address_node = node
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::SECTION_ADDR)
+            .unwrap();
+        let kinds: Vec<_> = address_node.children().map(|n| n.kind()).collect();
+        assert_eq!(kinds, vec![SyntaxKind::CALL_EXPR; calls], "{text:?}");
+        let types = node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::SECTION_TYPE)
+            .count();
+        assert_eq!(types, usize::from(typed), "{text:?}");
+    }
+    for address in [
+        "BIND(0x4000) + 1",
+        "BIND(0x4000) BLOCK(16) BLOCK(16)",
+        "BIND(0x4000) ALIGN(16)",
+        "BIND(0x4000) BLOCK(16) + 1",
+    ] {
+        let text = section(address);
+        assert!(!parse(&text).errors().is_empty(), "{text:?}");
+    }
+}
+
 /// In its SCRIPT state, where GNU ld reads the first word of an output
 /// section's address, `o` and `org` are `ORIGIN`, and `l` and `len` are
 /// `LENGTH`: with a `(` after them they are calls, as in `.text o(RAM) :`
