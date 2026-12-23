@@ -1515,6 +1515,9 @@ fn segment_types_ld_does_not_take() {
         ("PHDRS { p (x ? 1 : 2); }\nx = 1;\n", "x"),
         ("PHDRS { p MIN(x, 1); }\nx = 1;\n", "x"),
         ("PHDRS { p 1 + NEXT(4); }\n", "NEXT(4)"),
+        // Names in that state, not numbers.
+        ("PHDRS { p ABg; }\n", "ABg"),
+        ("PHDRS { p ABh/2; }\n", "ABh/2"),
     ] {
         let (d, found) = only(text, "segment-type");
         assert_eq!(d.severity, Severity::Error, "{text:?}");
@@ -1526,6 +1529,9 @@ fn segment_types_ld_does_not_take() {
         "PHDRS { l PT_GNU_PROPERTY; m \"PT_LOAD\"; n (PT_NOTE); o 0x6474e550; p 1 + 0; }\n",
         "PHDRS { q (1); r -1; s 1 ? 1 : x; t MAX(1, 1); u ABSOLUTE(1); }\n",
         "PHDRS { v DEFINED(x); w CONSTANT(MAXPAGESIZE); }\n",
+        // Words that ld's EXPRESSION state, which reads the type, reads as
+        // numbers (readelf shows type 0xab for `ABh`).
+        "PHDRS { a ABh; b ab; c cafeh; d ffx; e DEADh; f ABh FLAGS(5); g AB FILEHDR; }\n",
     ] {
         assert!(
             !diags(text).iter().any(|d| d.code == "segment-type"),

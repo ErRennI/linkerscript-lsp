@@ -76,6 +76,9 @@ fn segment_type(p: &mut Parser) {
         && !expr::infix_at(p, 1)
         // ld reads the `/` of a comment glued to the name on with it.
         && !glued_comment_follows(p)
+        // ld reads the type in its EXPRESSION state, where `ABh` and `ffx`
+        // are numbers.
+        && !crate::lexer::is_expression_number(p.nth_rest(0))
     {
         p.bump(IDENT);
     } else {
