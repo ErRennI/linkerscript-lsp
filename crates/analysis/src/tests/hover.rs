@@ -114,6 +114,37 @@ fn glued_name_has_no_quotient() {
 }
 
 #[test]
+fn hover_on_a_glued_name_is_that_of_the_whole_name() {
+    // GNU ld 2.42 reads `SIZEOF_HEADERS/2` and `ALIGN/2` as symbols, not
+    // as the keywords they start with (probe linkfail_glued_keywords): an
+    // undefined one has no hover, and no keyword doc.
+    for text in [
+        "x = SIZEOF_HEA$0DERS/2;",
+        "x = AL$0IGN/2;",
+        "x = ALIGN/$02;",
+        "SECTIONS { .t : { *(.text) } > RAM$0:text }",
+    ] {
+        assert_eq!(at(text), None, "{text}");
+    }
+    // A defined one shows its definition, and the hover covers all of it.
+    for (text, name, def) in [
+        ("y/2 = 4; x = y$0/2;", "y/2", "y/2 = 4;"),
+        ("y/2 = 4; x = y/$02;", "y/2", "y/2 = 4;"),
+        ("y$0/2 = 4; x = y/2;", "y/2", "y/2 = 4;"),
+        ("ALIGN/2 = 4; x = AL$0IGN/2;", "ALIGN/2", "ALIGN/2 = 4;"),
+        (
+            "SIZEOF_HEADERS/2 = 4; x = SIZEOF_HEA$0DERS/2;",
+            "SIZEOF_HEADERS/2",
+            "SIZEOF_HEADERS/2 = 4;",
+        ),
+    ] {
+        let (shown, md) = at(text).unwrap_or_else(|| panic!("{text:?}: no hover"));
+        assert_eq!(shown, name, "{text}");
+        assert!(md.contains(def), "{text}: {md}");
+    }
+}
+
+#[test]
 fn hover_known_runtime_symbol() {
     let md = md("EXTERN(x);\nPROVIDE(a = Defaul$0tHandler);");
     assert!(
