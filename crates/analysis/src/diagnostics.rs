@@ -65,6 +65,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         out.push(assignment_as_file(&root, &text[range], range));
     }
     out.extend(include_cycles(an, file));
+    out.extend(include_depth(an, file));
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
             range,
@@ -1041,6 +1042,68 @@ fn include_cycles(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
                     "`{}` includes this file again, and GNU ld stops at an INCLUDE of a file \
                      it is reading: \"linker script file ... appears multiple times\"",
                     file_name(an, target)
+                ),
+            });
+        }
+    }
+    out
+}
+
+/// The most files GNU ld reads in a chain of `INCLUDE`s, the outermost
+/// script included: it stops at the `INCLUDE` of the 11th with "includes
+/// nested too deeply" (checked with GNU ld 2.42, for a script given with
+/// `-T`, with `-dT` or as an input file).
+const MAX_INCLUDE_DEPTH: usize = 10;
+
+/// The `INCLUDE`s of `file` that start chains of more files than GNU ld
+/// reads, with `file` (see [`MAX_INCLUDE_DEPTH`]). `file` may itself be
+/// read through `INCLUDE`s, which only makes the chain longer.
+fn include_depth(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
+    let includes = an.resolved_includes(file);
+    if includes.is_empty() {
+        return Vec::new();
+    }
+    // The files in the longest chain each file starts, itself included,
+    // worked out without recursion; an INCLUDE back into the chain (a
+    // cycle, see `include_cycles`) adds nothing.
+    let mut depth: HashMap<FileId, usize> = HashMap::new();
+    let mut open = HashSet::new();
+    let deepest =
+        |target: FileId, depth: &mut HashMap<FileId, usize>, open: &mut HashSet<FileId>| {
+            let mut stack = vec![(target, false)];
+            while let Some((f, done)) = stack.pop() {
+                if done {
+                    let below = an
+                        .resolved_includes(f)
+                        .into_iter()
+                        .map(|(_, t)| depth.get(&t).copied().unwrap_or(0))
+                        .max()
+                        .unwrap_or(0);
+                    depth.insert(f, below + 1);
+                    open.remove(&f);
+                } else if !depth.contains_key(&f) && open.insert(f) {
+                    stack.push((f, true));
+                    for (_, t) in an.resolved_includes(f) {
+                        if !depth.contains_key(&t) && !open.contains(&t) {
+                            stack.push((t, false));
+                        }
+                    }
+                }
+            }
+            depth.get(&target).copied().unwrap_or(0)
+        };
+    open.insert(file);
+    let mut out = Vec::new();
+    for (range, target) in includes {
+        let files = 1 + deepest(target, &mut depth, &mut open);
+        if files > MAX_INCLUDE_DEPTH {
+            out.push(Diagnostic {
+                range,
+                severity: Severity::Error,
+                code: "include-depth",
+                message: format!(
+                    "this INCLUDE starts a chain of {files} files with this one, and GNU ld reads \
+                     {MAX_INCLUDE_DEPTH} at most: it stops with \"includes nested too deeply\""
                 ),
             });
         }

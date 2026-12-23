@@ -719,6 +719,37 @@ fn include_cycles_stop_ld() {
     assert!(diagnostics(&an, main).is_empty());
 }
 
+/// A chain of `n` files, each but the last including the next.
+fn include_chain(n: usize) -> String {
+    let mut text = String::new();
+    for k in 1..=n {
+        text.push_str(&format!("//- /f{k}.ld\n"));
+        if k < n {
+            text.push_str(&format!("INCLUDE f{}.ld\n", k + 1));
+        } else {
+            text.push_str("x = 1;\n");
+        }
+    }
+    text
+}
+
+#[test]
+fn includes_nested_too_deeply_stop_ld() {
+    // ld 2.42 reads 10 files of an INCLUDE chain at most: "includes nested
+    // too deeply" at the INCLUDE of the 11th.
+    let (an, f1) = multi_fixture(&include_chain(11));
+    let d = diagnostics(&an, f1);
+    assert_eq!(codes(&d), ["include-depth"], "{d:#?}");
+    assert_eq!(d[0].severity, Severity::Error);
+    assert_eq!(&an.file_text(f1)[d[0].range], "f2.ld");
+    // The next file starts a chain of 10, which ld reads; but it may be
+    // read through more INCLUDEs, as here.
+    let f2 = file(&an, "/fixture/f2.ld");
+    assert!(diagnostics(&an, f2).is_empty());
+    let (an, f1) = multi_fixture(&include_chain(10));
+    assert!(diagnostics(&an, f1).is_empty());
+}
+
 #[test]
 fn alias_after_included_region_is_error() {
     // ld 2.42: `main.ld:2: error: redefinition of memory region alias `RAM'`.

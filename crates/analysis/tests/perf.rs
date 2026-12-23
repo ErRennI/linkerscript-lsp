@@ -41,12 +41,18 @@ fn large_script_has_about_the_lines_asked_for() {
 
 #[test]
 fn large_script_and_its_chain_have_no_diagnostics() {
-    let (an, files) = load(2_000, 20);
+    // The longest chain GNU ld reads: 10 files, the script included.
+    let (an, files) = load(2_000, 9);
     for file in files {
         let path = an.file_path(file).display().to_string();
         assert_eq!(diagnostics(&an, file), vec![], "{path}");
-        assert_eq!(an.include_closure(file).len(), 21, "{path}");
+        assert_eq!(an.include_closure(file).len(), 10, "{path}");
     }
+    // One more is too many for ld.
+    let (an, files) = load(2_000, 10);
+    let codes: Vec<_> = diagnostics(&an, files[0]).iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["include-depth"]);
+    assert_eq!(diagnostics(&an, files[1]), vec![]);
 }
 
 #[test]
