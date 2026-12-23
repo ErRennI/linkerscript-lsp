@@ -985,6 +985,23 @@ fn glued_operator_names_the_operator_ld_read_on_through() {
 }
 
 #[test]
+fn a_comment_glued_to_a_name_is_no_comment_for_ld() {
+    // GNU ld 2.42 reads `_end/` and then `* c */`, a syntax error (probe
+    // reject_comment_glued_to_expression_name); with a space before `/*`,
+    // the comment is one (probe accept_comment_after_a_name_with_a_space).
+    let text = "x = _end/* c */;";
+    let (d, covered) = only(text, "glued-operator");
+    assert_eq!(covered, "_end/");
+    assert_eq!(
+        d.message,
+        "ld reads `_end/` as one symbol name, which is not defined in the script: \
+         right after a name, `/*` starts no comment for ld; with a space before \
+         `/*`, it does"
+    );
+    assert_codes("_end = 1; x = _end /* c */;", &[]);
+}
+
+#[test]
 fn glued_tilde_advice_says_it_is_a_prefix_operator() {
     // `x = a ~ b;` is a syntax error for GNU ld 2.42 (probe
     // reject_spaced_tilde): `~` is the complement, a prefix operator only.

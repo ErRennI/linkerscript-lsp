@@ -400,7 +400,9 @@ fn undefined_names(
                 },
             ),
             DefKind::Symbol if !is_exempt_symbol(&mut covering, r, exempting) => {
-                let (code, message) = undefined_symbol(&text[r.range], &r.name);
+                let after = &text[r.range.end().into()..];
+                let comment_after = after.starts_with('*') && after[1..].contains("*/");
+                let (code, message) = undefined_symbol(&text[r.range], &r.name, comment_after);
                 (Severity::Warning, code, message)
             }
             DefKind::Section
@@ -476,16 +478,26 @@ fn lays_out_all_sections(an: &Analysis, file: FileId) -> bool {
 }
 
 /// The code and message of a use, written `written`, of the symbol `name`,
-/// which is not defined. GNU ld reads a name in an expression on through
-/// `/` and `~`, so that `y/2` is a symbol for it, not a division; such a
-/// name, unless quoted, gets the code `glued-operator`, which says so.
-fn undefined_symbol(written: &str, name: &str) -> (&'static str, String) {
+/// which is not defined, and which what reads as a comment follows if
+/// `comment_after`. GNU ld reads a name in an expression on through `/`
+/// and `~`, so that `y/2` is a symbol for it, not a division, and
+/// `_end/* c */` the symbol `_end/` and then `* c */`; such a name, unless
+/// quoted, gets the code `glued-operator`, which says so.
+fn undefined_symbol(written: &str, name: &str, comment_after: bool) -> (&'static str, String) {
     let glued = if written.starts_with('"') {
         None
     } else {
         written.chars().find(|&c| matches!(c, '/' | '~'))
     };
     match glued {
+        Some('/') if comment_after && written.ends_with('/') => (
+            "glued-operator",
+            format!(
+                "ld reads `{name}` as one symbol name, which is not defined in the script: \
+                 right after a name, `/*` starts no comment for ld; with a space before \
+                 `/*`, it does"
+            ),
+        ),
         Some('/') => (
             "glued-operator",
             format!(
