@@ -3767,6 +3767,35 @@ fn unclosed_sections_ends_at_next_command() {
     );
 }
 
+/// GNU ld's WILD state, in which it reads section bodies, knows no command
+/// but `ASSERT`, `INCLUDE` and the `PROVIDE`s: `ENTRY(.text)` there is the
+/// file `ENTRY` with its sections, and `FLOAT` or `INSERT AFTER .x` are
+/// files (ld 2.42: "cannot find ENTRY", which the inputs decide). A block
+/// command with its `{` is a syntax error there, and ends the body.
+#[test]
+fn command_words_in_a_section_body_are_file_names() {
+    for (items, patterns) in [
+        ("ENTRY(.text)", &["ENTRY"][..]),
+        (
+            "INPUT(.text) OUTPUT_FORMAT(.data)",
+            &["INPUT", "OUTPUT_FORMAT"],
+        ),
+        ("REGION_ALIAS(.a .b)", &["REGION_ALIAS"]),
+        ("KEEP(ENTRY(.text))", &["ENTRY"]),
+        ("FLOAT NOFLOAT", &["FLOAT", "NOFLOAT"]),
+        ("INSERT AFTER .x", &["INSERT", "AFTER", ".x"]),
+        ("FORCE_COMMON_ALLOCATION", &["FORCE_COMMON_ALLOCATION"]),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {items} *(.t) }} }}");
+        let tree = parse(&text);
+        assert!(tree.errors().is_empty(), "{text:?}: {:?}", tree.errors());
+        let found = node_texts(&text, SyntaxKind::FILE_PATTERN);
+        assert_eq!(&found[..found.len() - 1], patterns, "{text:?}");
+    }
+    let s = "SECTIONS { .t : { *(.a)\nMEMORY { R : o = 0, l = 1 }";
+    assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
+}
+
 #[test]
 fn keywords_valid_in_sections_do_not_end_it() {
     let s = "SECTIONS { .t : { KEEP(*(.a)) SORT(*)(.b) INPUT_SECTION_FLAGS(SHF_ALLOC) *(.c) \

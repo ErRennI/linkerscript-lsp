@@ -474,6 +474,18 @@ pub(crate) fn at_command_start(p: &Parser) -> bool {
     if ASSIGN_OPS.contains(&p.nth(1)) {
         return false;
     }
+    // GNU ld's WILD state, in which it reads section bodies, has no other
+    // commands than `ASSERT`, `INCLUDE` and the `PROVIDE`s: the names of
+    // the others are names of files there, as in `ENTRY(.text)`. A block
+    // command with its `{` is a syntax error there, which ends the body.
+    if p.in_section_body()
+        && !matches!(
+            cmd,
+            Cmd::Block(_) | Cmd::Provide | Cmd::Assert | Cmd::Include
+        )
+    {
+        return false;
+    }
     match cmd {
         Cmd::Block(_) => opener_follows(p, L_CURLY),
         // In a section body, GNU ld's WILD state reads `PROVIDE`,
