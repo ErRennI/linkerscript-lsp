@@ -841,7 +841,7 @@ fn defined_else_branch_still_warns() {
 }
 
 #[test]
-fn defined_guard_silences() {
+fn defined_guards_silence_only_the_uses_they_guard() {
     assert_codes("x = DEFINED(foo) ? foo : 0;\n", &[]);
     assert_codes("x = !DEFINED(foo) ? 0 : foo;\n", &[]);
     assert_codes("x = (DEFINED(foo)) ? foo : 0;\n", &[]);

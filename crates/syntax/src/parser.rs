@@ -84,9 +84,12 @@ struct Lexer<'t> {
     /// The mode of a list lexed up to the `)` that closes it, and the `(`
     /// of the list still open; see [`Parser::relex_until_close`].
     list: Option<(LexMode, u32)>,
-    /// Where the trivia kept after the last token consumed end, if any
-    /// are: lexing the text again goes on from there. See
-    /// [`Parser::relex_after_trivia`].
+    /// An offset that [`Lexer::rewind`] never forgets text before, so that
+    /// the trivia before it stay as they are lexed, for good, also where
+    /// they come after the last token it keeps. It is set by
+    /// [`Parser::relex_after_trivia`] (to the start of the current token)
+    /// and [`Parser::skip_as_invalid`] (to the end of what it skips); an
+    /// offset before the end of the last token kept has no effect.
     kept: usize,
 }
 
