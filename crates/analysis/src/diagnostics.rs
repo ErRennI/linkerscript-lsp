@@ -2382,6 +2382,52 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     })
 }
 
+/// The diagnostic for `node`, an assignment to `.` in the body of an output
+/// section (or in a `HIDDEN` there), if the constraint of the section may
+/// drop it: GNU ld stops with "invalid assignment to location counter"
+/// there. It drops an `ONLY_IF_RW` section with no input section
+/// description whatever the inputs, an Error; otherwise its input sections
+/// decide, a Warning (see [`kept`]; checked with GNU ld 2.42).
+fn dot_in_dropped_section(node: &SyntaxNode) -> Option<Diagnostic> {
+    if !syntax::ast::Assignment::cast(node.clone())?.target_is_dot() {
+        return None;
+    }
+    let mut parent = node.parent()?;
+    if parent.kind() == SyntaxKind::PROVIDE {
+        let keyword = parent
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .find(|t| !t.kind().is_trivia())?;
+        if keyword.text() != "HIDDEN" {
+            return None;
+        }
+        parent = parent.parent()?;
+    }
+    let section = parent.parent().filter(|s| {
+        parent.kind() == SyntaxKind::SECTION_BODY && s.kind() == SyntaxKind::OUTPUT_SECTION
+    })?;
+    let (severity, when) = match kept(&section) {
+        Evaluated::Surely => return None,
+        Evaluated::Never => (
+            Severity::Error,
+            "with no input section description, `ONLY_IF_RW` drops it whatever the inputs",
+        ),
+        Evaluated::Maybe => (
+            Severity::Warning,
+            "if its constraint drops it, which its input sections decide",
+        ),
+    };
+    Some(Diagnostic {
+        range: node.text_range(),
+        severity,
+        code: "dot-in-dropped-section",
+        message: format!(
+            "GNU ld stops with \"invalid assignment to location counter\" at an assignment \
+             to `.` in a section that it drops: {when}"
+        ),
+    })
+}
+
 /// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no
 /// constant `name`: it knows `MAXPAGESIZE` and `COMMONPAGESIZE`, and stops
 /// with "unknown constant" where it evaluates any other. It evaluates it
@@ -2491,10 +2537,13 @@ fn statement_errors(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             out.extend(discarded_statement(node));
         }
         SyntaxKind::ALIGN_SPEC => out.extend(nonconstant_alignment(node)),
-        SyntaxKind::ASSIGNMENT
-        | SyntaxKind::DATA_CMD
-        | SyntaxKind::ASCIZ_CMD
-        | SyntaxKind::CREATE_OBJECT_SYMBOLS => out.extend(discarded_statement(node)),
+        SyntaxKind::ASSIGNMENT => {
+            out.extend(discarded_statement(node));
+            out.extend(dot_in_dropped_section(node));
+        }
+        SyntaxKind::DATA_CMD | SyntaxKind::ASCIZ_CMD | SyntaxKind::CREATE_OBJECT_SYMBOLS => {
+            out.extend(discarded_statement(node));
+        }
         _ => {}
     }
 }

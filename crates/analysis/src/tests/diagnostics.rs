@@ -1832,6 +1832,55 @@ fn statements_in_discard_stop_ld() {
     }
 }
 
+// dot-in-dropped-section
+
+/// GNU ld stops with "invalid assignment to location counter" at an
+/// assignment to `.` in the body of a section that its constraint drops:
+/// whatever the inputs for `ONLY_IF_RW` with no input section description,
+/// an Error; by its input sections otherwise, a Warning (probes
+/// reject_dot_in_dropped_section, accept_dot_in_kept_sections).
+#[test]
+fn assignments_to_dot_in_dropped_sections_stop_ld() {
+    use Severity::{Error, Warning};
+    for (constraint, body, covered, expected) in [
+        ("ONLY_IF_RW", ". = 4;", ". = 4;", Error),
+        ("ONLY_IF_RW", ". += 1;", ". += 1;", Error),
+        ("ONLY_IF_RW", "x = .; . = ALIGN(4);", ". = ALIGN(4);", Error),
+        ("ONLY_IF_RW", "HIDDEN(. = 4);", ". = 4", Error),
+        ("ONLY_IF_RW", "*(.a) . = . + 1;", ". = . + 1;", Warning),
+        ("ONLY_IF_RO", ". = . + 1; *(.a)", ". = . + 1;", Warning),
+    ] {
+        for name in [".x", "/DISCARD/"] {
+            let text = format!("SECTIONS {{ {name} : {constraint} {{ {body} }} }}\n");
+            let (d, found) = only(&text, "dot-in-dropped-section");
+            assert_eq!(
+                (d.severity, found.as_str()),
+                (expected, covered),
+                "{text:?}"
+            );
+            assert!(
+                d.message.contains("invalid assignment to location counter"),
+                "{}",
+                d.message
+            );
+        }
+    }
+    for text in [
+        "SECTIONS { .x : ONLY_IF_RO { . = 4; } }\n",
+        "SECTIONS { .x : SPECIAL { . = 4; *(.a) } }\n",
+        "SECTIONS { .x : { . = 4; *(.a) } }\n",
+        "SECTIONS { .x : ONLY_IF_RW { x = .; LONG(0) } }\n",
+        "SECTIONS { OVERLAY : { .o1 { . = 4; } } }\n",
+    ] {
+        assert!(
+            !diags(text)
+                .iter()
+                .any(|d| d.code == "dot-in-dropped-section"),
+            "{text:?}"
+        );
+    }
+}
+
 // provided-dot
 
 /// GNU ld stops with "can not PROVIDE assignment to location counter" at
