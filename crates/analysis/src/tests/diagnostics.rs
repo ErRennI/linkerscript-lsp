@@ -2147,6 +2147,12 @@ fn divisions_by_zero_that_ld_meets_as_it_evaluates() {
             Severity::Error,
         ),
         ("x = y / 0;\ny = 1;\n", "/ 0", Severity::Error),
+        // The scaling by `K` wraps to 0.
+        (
+            "x = y / 0x40000000000000K;\ny = 1;\n",
+            "/ 0x40000000000000K",
+            Severity::Error,
+        ),
         (
             "x = 1 / (0 + ABSOLUTE(1 - 1));\n",
             "/ (0 + ABSOLUTE(1 - 1))",

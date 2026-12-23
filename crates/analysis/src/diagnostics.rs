@@ -2370,7 +2370,9 @@ fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     if green_constant_division(&green) {
         fold(expr, &mut parse_time);
     }
-    eval_time_divisions(expr, &parse_time, out);
+    if green_unsure_divisor(&green) {
+        eval_time_divisions(expr, &parse_time, out);
+    }
     out.append(&mut parse_time);
 }
 
@@ -2382,6 +2384,44 @@ fn green_division(node: &rowan::GreenNodeData) -> bool {
             SyntaxKind::SLASH | SyntaxKind::PERCENT
         ),
         NodeOrToken::Node(n) => green_division(n),
+    })
+}
+
+/// Whether the green expression `node` has a `/` or `%` whose divisor is
+/// other than a number that is not 0: only such a divisor may be 0 where
+/// GNU ld evaluates it (see [`eval_time_divisions`]).
+fn green_unsure_divisor(node: &rowan::GreenNodeData) -> bool {
+    let mut division = false;
+    for child in node.children() {
+        match child {
+            NodeOrToken::Token(t) => {
+                let kind = syntax_kind(t.kind());
+                if !kind.is_trivia() {
+                    division = matches!(kind, SyntaxKind::SLASH | SyntaxKind::PERCENT);
+                }
+            }
+            NodeOrToken::Node(n) => {
+                if division && !green_nonzero_number(n) || green_unsure_divisor(n) {
+                    return true;
+                }
+                division = false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the green node `node` is a number whose value is not 0.
+fn green_nonzero_number(node: &rowan::GreenNodeData) -> bool {
+    if syntax_kind(node.kind()) != SyntaxKind::LITERAL {
+        return false;
+    }
+    let mut tokens = node.children().filter_map(NodeOrToken::into_token);
+    tokens.next().is_some_and(|t| {
+        syntax_kind(t.kind()) == SyntaxKind::NUMBER
+            && parse_number(t.text())
+                .or_else(|| ld_number_value(t.text()))
+                .is_some_and(|value| value != 0)
     })
 }
 
