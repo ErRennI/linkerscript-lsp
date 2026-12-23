@@ -2072,7 +2072,8 @@ impl PlacedSections {
 
 /// The Error for `node`, an `ASSERT` statement or call, if its condition
 /// is 0 whatever the input files, where GNU ld surely evaluates it: ld
-/// stops there with its message (checked with GNU ld 2.42).
+/// stops there with its message (checked with GNU ld 2.42). In the
+/// `AT(...)` and `FLAGS(...)` of a segment it does not stop.
 fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
     let args = match node.kind() {
         SyntaxKind::CALL_EXPR => {
@@ -2085,7 +2086,10 @@ fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
     };
     let mut parts = args.children().filter(|c| is_expression(c.kind()));
     let condition = parts.next()?;
-    if constant_value(&condition)? != 0 || !matches!(evaluated(node), Evaluated::Surely) {
+    if constant_value(&condition)? != 0
+        || !matches!(evaluated(node), Evaluated::Surely)
+        || in_segment_attribute(node)
+    {
         return None;
     }
     let message = parts

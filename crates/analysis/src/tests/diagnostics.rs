@@ -1856,6 +1856,9 @@ fn asserts_that_always_fail_stop_ld() {
         format!("ASSERT(SIZEOF(.text) > 0, \"maybe\")\n{S}"),
         format!("x = 0 ? ASSERT(0, \"never\") : 1;\n{S}"),
         "SECTIONS { .text : { *(.text) } PROVIDE(x = ASSERT(0, \"unused\")); }\n".to_string(),
+        // ld works out the `AT(...)` and `FLAGS(...)` of a segment without
+        // stopping at an `ASSERT` (probe accept_assert_in_segment_attributes).
+        format!("PHDRS {{ p PT_LOAD AT(ASSERT(0, \"no\")) FLAGS(ASSERT(0, \"no\")); }}\n{S}"),
     ] {
         assert!(
             !diags(&text).iter().any(|d| d.code == "failing-assert"),
