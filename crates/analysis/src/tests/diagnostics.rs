@@ -2520,7 +2520,13 @@ fn first_word_of_an_address_is_a_name_for_ld() {
     }
     // Words that are no expression in parentheses either, and one that
     // starts with `/`, which ld reads as a name there too.
-    for (address, word) in [("base,x", "base,x"), ("base=1", "base=1"), ("/b-2", "/b-2")] {
+    for (address, word) in [
+        ("base,x", "base,x"),
+        ("base=1", "base=1"),
+        ("/b-2", "/b-2"),
+        ("y/2+0x10", "y/2+0x10"),
+        ("ba~se+0x10", "ba~se+0x10"),
+    ] {
         let text = format!("base = 0x100;\nSECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
         let (d, covered) = only(&text, "glued-operator");
         assert_eq!(covered, word, "{text}");

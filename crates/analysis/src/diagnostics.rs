@@ -569,10 +569,12 @@ pub(crate) fn glued_as_in_commands(written: &str) -> bool {
 /// Whether `written`, a name that GNU ld reads as it reads names in
 /// commands, is an expression in parentheses, where ld reads it as an
 /// expression: a symbol and `+` or `-` with what follows, as `base+0x10`
-/// or `~b-2`, but not `base,x`, `base=1` or `/b-2`.
+/// or `~b-2`, but not `base,x`, `base=1` or `/b-2`, nor `y/2+1` or
+/// `a~b+1`, in which ld reads `y/2` and `a~b` as names in expressions too.
 pub(crate) fn parenthesized_reads_expression(written: &str) -> bool {
     written.starts_with(|c: char| c.is_ascii_alphabetic() || "_.$~".contains(c))
-        && !written.contains([',', '=', '[', ']'])
+        && !written.contains([',', '=', '[', ']', '/'])
+        && !written[1..].contains('~')
 }
 
 /// Whether the use `r`, `written`, is the first word of an output
