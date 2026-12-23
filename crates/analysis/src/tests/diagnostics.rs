@@ -372,10 +372,11 @@ fn a_segment_type_name_is_no_symbol() {
             &[],
         );
     }
-    // In an expression it is a symbol, as ld reads it.
+    // In an expression it is a symbol, as ld reads it, which makes the type
+    // nonconstant for ld.
     assert_codes(
         "PHDRS { p PT_LOAD + x ; } SECTIONS { .text : { *(.text) } :p }",
-        &["undefined-symbol", "undefined-symbol"],
+        &["undefined-symbol", "segment-type", "undefined-symbol"],
     );
 }
 
@@ -1311,6 +1312,44 @@ fn hexadecimal_words_are_numbers_in_expressions() {
         "x = $AB/2 + ABh/2;\n",
         &["glued-operator", "glued-operator"],
     );
+}
+
+// segment-type
+
+/// GNU ld knows twelve names of segment types, and stops with "unknown phdr
+/// type" at any other name, quoted or in parentheses; an expression for a
+/// type must be constant as ld reads the script: a symbol in it stops ld
+/// with "nonconstant expression for program header type" (probes
+/// linkfail_unknown_segment_type, linkfail_nonconstant_segment_type,
+/// accept_segment_types).
+#[test]
+fn segment_types_ld_does_not_take() {
+    for (text, covered) in [
+        ("PHDRS { p PT_load; }\n", "PT_load"),
+        ("PHDRS { p PT_GNU_SFRAME FLAGS(4); }\n", "PT_GNU_SFRAME"),
+        ("PHDRS { p \"pt_load\"; }\n", "\"pt_load\""),
+        ("PHDRS { p (T); }\nT = 1;\n", "T"),
+        ("PHDRS { p T + 0; }\nT = 1;\n", "T"),
+        ("PHDRS { p 1 + SIZEOF_HEADERS; }\n", "SIZEOF_HEADERS"),
+        ("PHDRS { p (x ? 1 : 2); }\nx = 1;\n", "x"),
+    ] {
+        let (d, found) = only(text, "segment-type");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+        assert_eq!(found, covered, "{text:?}");
+    }
+    for text in [
+        "PHDRS { a PT_NULL; b PT_LOAD; c PT_DYNAMIC; d PT_INTERP; e PT_NOTE; f PT_SHLIB; }\n",
+        "PHDRS { g PT_PHDR; h PT_TLS; i PT_GNU_EH_FRAME; j PT_GNU_STACK; k PT_GNU_RELRO; }\n",
+        "PHDRS { l PT_GNU_PROPERTY; m \"PT_LOAD\"; n (PT_NOTE); o 0x6474e550; p 1 + 0; }\n",
+        "PHDRS { q (1); r -1; s 1 ? 1 : x; t MAX(1, 1); u ABSOLUTE(1); }\n",
+        "PHDRS { v DEFINED(x); w CONSTANT(MAXPAGESIZE); }\n",
+    ] {
+        assert!(
+            !diags(text).iter().any(|d| d.code == "segment-type"),
+            "{text:?}\n{:#?}",
+            diags(text)
+        );
+    }
 }
 
 // unknown-constant

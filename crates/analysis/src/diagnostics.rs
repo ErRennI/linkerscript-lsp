@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use syntax::ast::{AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
-use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange, WalkEvent};
+use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, WalkEvent};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -95,6 +95,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
                 walked.extend(glued_comma(&node));
             }
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
+            SyntaxKind::PHDR => walked.extend(segment_type(&node)),
             _ => {}
         }
     }
@@ -1137,6 +1138,92 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         code: "arg-count",
         message: format!("`{name}` takes {expected}, but {given}"),
     });
+}
+
+/// The segment types GNU ld (2.42) knows by name.
+const SEGMENT_TYPES: &[&str] = &[
+    "PT_NULL",
+    "PT_LOAD",
+    "PT_DYNAMIC",
+    "PT_INTERP",
+    "PT_NOTE",
+    "PT_SHLIB",
+    "PT_PHDR",
+    "PT_TLS",
+    "PT_GNU_EH_FRAME",
+    "PT_GNU_STACK",
+    "PT_GNU_RELRO",
+    "PT_GNU_PROPERTY",
+];
+
+/// The Error for the type of the segment `phdr`, a `PHDR`, where GNU ld
+/// stops at it: a name alone, quoted or in parentheses, that is none of
+/// [`SEGMENT_TYPES`] ("unknown phdr type"), or an expression that is not
+/// constant as ld reads the script, because it evaluates a symbol,
+/// `SIZEOF_HEADERS` or the address or size of a section ("nonconstant
+/// expression for program header type"; checked with GNU ld 2.42).
+fn segment_type(phdr: &SyntaxNode) -> Option<Diagnostic> {
+    use SyntaxKind::*;
+    let ty = phdr
+        .children_with_tokens()
+        .skip_while(|e| e.kind() != NAME)
+        .skip(1)
+        .find(|e| !e.kind().is_trivia())?;
+    let unknown = |name: &str, range: TextRange| {
+        let known = SEGMENT_TYPES.contains(&name);
+        let hint = match SEGMENT_TYPES.iter().find(|t| t.eq_ignore_ascii_case(name)) {
+            Some(t) if !known => format!("; did you mean `{t}`?"),
+            _ => String::new(),
+        };
+        (!known).then(|| Diagnostic {
+            range,
+            severity: Severity::Error,
+            code: "segment-type",
+            message: format!(
+                "GNU ld knows no segment type `{name}`, and stops with \"unknown phdr type\": \
+                 give a number or a name such as `PT_LOAD`{hint}"
+            ),
+        })
+    };
+    let expr = match ty {
+        NodeOrToken::Token(t) if t.kind() == IDENT => return unknown(t.text(), t.text_range()),
+        NodeOrToken::Node(n) if is_expression(n.kind()) => n,
+        _ => return None,
+    };
+    let mut inner = expr.clone();
+    while inner.kind() == PAREN_EXPR {
+        inner = inner.children().find(|c| is_expression(c.kind()))?;
+    }
+    if inner.kind() == LITERAL {
+        let token = inner.first_token()?;
+        return match token.kind() {
+            NUMBER => None,
+            STRING => unknown(token.text().trim_matches('"'), inner.text_range()),
+            _ => unknown(&inner.text().to_string(), inner.text_range()),
+        };
+    }
+    let nonconstant = expr.descendants().find(|n| {
+        let evaluates = match n.kind() {
+            NAME_REF => n.parent().is_none_or(|parent| parent.kind() != ARG_LIST),
+            CALL_EXPR => {
+                let name = n.first_token();
+                let name = name.as_ref().map(SyntaxToken::text);
+                matches!(name, Some("ADDR" | "SIZEOF" | "LOADADDR" | "ALIGNOF"))
+            }
+            _ => false,
+        };
+        evaluates && matches!(evaluated(n), Evaluated::Surely)
+    })?;
+    let what = nonconstant.text().to_string();
+    Some(Diagnostic {
+        range: nonconstant.text_range(),
+        severity: Severity::Error,
+        code: "segment-type",
+        message: format!(
+            "GNU ld wants a segment type it can work out as it reads the script: with `{what}` \
+             in it, it stops with \"nonconstant expression for program header type\""
+        ),
+    })
 }
 
 /// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no
