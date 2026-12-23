@@ -426,14 +426,16 @@ const COMMENTS_GLUED_TO_NAMES: &[(&str, &str, &[&str])] = &[
         "SECTIONS {\n    .t : {\n        LONG/**/(1)\n        *(.text)\n    }\n}\n",
         &[],
     ),
+    // (`PT_LOAD/**/` and `FLAGS/**/(5)` are syntax errors for ld; after a
+    // quoted name or a `)` a comment opens.)
     (
-        "PHDRS { text PT_LOAD/**/; }",
-        "PHDRS {\n    text PT_LOAD/**/;\n}\n",
+        "PHDRS { text \"PT_LOAD\"/**/; }",
+        "PHDRS {\n    text \"PT_LOAD\" /**/;\n}\n",
         &[],
     ),
     (
-        "PHDRS { text PT_LOAD FLAGS/**/(5); }",
-        "PHDRS {\n    text PT_LOAD FLAGS/**/ (5);\n}\n",
+        "PHDRS { text (PT_LOAD)/**/ FLAGS(5)/**/; }",
+        "PHDRS {\n    text (PT_LOAD) /**/ FLAGS(5) /**/;\n}\n",
         &[],
     ),
     // After an expression's number or `)`, and after a section's `)`,

@@ -885,6 +885,28 @@ fn hexadecimal_words_are_numbers_where_ld_reads_them_so() {
     }
 }
 
+/// GNU ld reads a segment type as an expression, where the `/` of a
+/// comment written right after a name goes on with the name: `PT_LOAD/*
+/// c */` is `PT_LOAD/ * c * /`, a syntax error; so is `FLAGS/` (probes
+/// reject_segment_type_glued_comment, reject_segment_flags_glued_comment).
+#[test]
+fn a_comment_glued_to_a_segment_type_is_no_comment() {
+    for text in [
+        "PHDRS { p PT_LOAD/* c */; }",
+        "PHDRS { p PT_LOAD FLAGS/**/(5); }",
+        "PHDRS { p PT_LOAD FILEHDR/**/ PHDRS; }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+    for text in [
+        "PHDRS { p PT_LOAD /* c */; }",
+        "PHDRS { p \"PT_LOAD\"/**/ FILEHDR /**/; }",
+        "PHDRS { p (PT_LOAD)/**/ FLAGS(5)/**/; }",
+    ] {
+        assert_no_errors(text);
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {

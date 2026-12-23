@@ -39,6 +39,16 @@ fn phdr(p: &mut Parser) {
     name.complete(p, NAME);
     segment_type(p);
     loop {
+        if p.at(IDENT) && glued_comment_follows(p) {
+            // ld reads `FLAGS/` as a name of its own, which ends the segment
+            // with a syntax error.
+            let message = format!(
+                "ld reads `{}/` as one name here and stops with a syntax error: right after a \
+                 name, `/*` starts no comment for ld; write a space before `/*`",
+                p.current_text()
+            );
+            p.error_at_next(1, &message);
+        }
         if p.at_kw("FILEHDR") || (p.at_kw("PHDRS") && p.nth(1) != L_CURLY) {
             p.bump(IDENT);
         } else if (p.at_kw("AT") || p.at_kw("FLAGS")) && p.nth(1) == L_PAREN {
@@ -61,7 +71,12 @@ fn segment_type(p: &mut Parser) {
     let starts_expr = p.at_any(&[IDENT, NUMBER, STRING, L_PAREN, MINUS, PLUS, TILDE, BANG]);
     if !starts_expr || p.at_kw("FILEHDR") {
         p.error("expected a segment type");
-    } else if p.at(IDENT) && p.nth(1) != L_PAREN && !expr::infix_at(p, 1) {
+    } else if p.at(IDENT)
+        && p.nth(1) != L_PAREN
+        && !expr::infix_at(p, 1)
+        // ld reads the `/` of a comment glued to the name on with it.
+        && !glued_comment_follows(p)
+    {
         p.bump(IDENT);
     } else {
         expr::segment_type(p);
@@ -78,4 +93,10 @@ fn call(p: &mut Parser) {
     p.expect(R_PAREN);
     args.complete(p, ARG_LIST);
     m.complete(p, CALL_EXPR);
+}
+
+/// Whether a comment is written right after the current token, which GNU
+/// ld reads on with a name there: `PT_LOAD/` and `FLAGS/` are names.
+fn glued_comment_follows(p: &Parser) -> bool {
+    p.nth_rest(0)[p.current_text().len()..].starts_with("/*")
 }
