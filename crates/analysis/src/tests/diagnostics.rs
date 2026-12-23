@@ -1712,6 +1712,54 @@ fn provided_location_counter_stops_ld() {
     assert_eq!(diags(text), [], "{text:?}");
 }
 
+// failing-assert
+
+/// GNU ld stops with the message of an `ASSERT` whose condition is 0,
+/// wherever it surely evaluates it (probes reject_failing_assert,
+/// accept_assert_conditions).
+#[test]
+fn asserts_that_always_fail_stop_ld() {
+    const S: &str = "SECTIONS { .text : { *(.text) } }\n";
+    for (text, covered) in [
+        (format!("ASSERT(0, \"no\")\n{S}"), "0"),
+        (format!("ASSERT(0x0, \"no\")\n{S}"), "0x0"),
+        (format!("ASSERT(4 - 2 * 2, \"no\")\n{S}"), "4 - 2 * 2"),
+        (format!("ASSERT(1 ? 0 : 1, \"no\")\n{S}"), "1 ? 0 : 1"),
+        (
+            "SECTIONS { .text : { *(.text) } ASSERT(1 - 1, \"no\") }\n".to_string(),
+            "1 - 1",
+        ),
+        (
+            "SECTIONS { .text : { *(.text) ASSERT(0, \"no\"); } }\n".to_string(),
+            "0",
+        ),
+        (
+            "SECTIONS { .text : { *(.text) } x = ASSERT(0, \"no\"); }\n".to_string(),
+            "0",
+        ),
+    ] {
+        let (d, found) = only(&text, "failing-assert");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+        assert!(d.message.contains("\"no\""), "{}", d.message);
+    }
+    for text in [
+        format!("ASSERT(1, \"yes\")\n{S}"),
+        format!("ASSERT(DEFINED(x) ? 1 : 0, \"maybe\")\n{S}"),
+        format!("ASSERT(SIZEOF(.text) > 0, \"maybe\")\n{S}"),
+        format!("x = 0 ? ASSERT(0, \"never\") : 1;\n{S}"),
+        "SECTIONS { .text : { *(.text) } PROVIDE(x = ASSERT(0, \"unused\")); }\n".to_string(),
+    ] {
+        assert!(
+            !diags(&text).iter().any(|d| d.code == "failing-assert"),
+            "{text:?}"
+        );
+    }
+}
+
 // unplaced-section
 
 /// GNU ld places output sections one after the other, and knows the

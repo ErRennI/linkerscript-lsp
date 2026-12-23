@@ -106,6 +106,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             SyntaxKind::CALL_EXPR => {
                 call(&node, parse.errors(), &mut walked);
                 section_uses.extend(section_use(&node));
+                walked.extend(failing_assert(&node));
                 exempting.add(node);
             }
             SyntaxKind::COMMAND => exempting.add(node),
@@ -132,10 +133,13 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
                 walked.extend(provided_dot(&node));
                 walked.extend(discarded_statement(&node));
             }
-            SyntaxKind::ASSIGNMENT
-            | SyntaxKind::DATA_CMD
-            | SyntaxKind::ASSERT_CMD
-            | SyntaxKind::CREATE_OBJECT_SYMBOLS => walked.extend(discarded_statement(&node)),
+            SyntaxKind::ASSERT_CMD => {
+                walked.extend(failing_assert(&node));
+                walked.extend(discarded_statement(&node));
+            }
+            SyntaxKind::ASSIGNMENT | SyntaxKind::DATA_CMD | SyntaxKind::CREATE_OBJECT_SYMBOLS => {
+                walked.extend(discarded_statement(&node))
+            }
             _ => {}
         }
     }
@@ -1900,6 +1904,38 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
             ),
         });
     }
+}
+
+/// The Error for `node`, an `ASSERT` statement or call, if its condition
+/// is 0 whatever the input files, where GNU ld surely evaluates it: ld
+/// stops there with its message (checked with GNU ld 2.42).
+fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
+    let args = match node.kind() {
+        SyntaxKind::CALL_EXPR => {
+            if CallExpr::cast(node.clone())?.func_name() != "ASSERT" {
+                return None;
+            }
+            node.children().find(|c| c.kind() == SyntaxKind::ARG_LIST)?
+        }
+        _ => node.children().find(|c| c.kind() == SyntaxKind::ARG_LIST)?,
+    };
+    let mut parts = args.children().filter(|c| is_expression(c.kind()));
+    let condition = parts.next()?;
+    if constant_value(&condition)? != 0 || !matches!(evaluated(node), Evaluated::Surely) {
+        return None;
+    }
+    let message = parts
+        .next()
+        .map_or_else(String::new, |m| m.text().to_string());
+    Some(Diagnostic {
+        range: condition.text_range(),
+        severity: Severity::Error,
+        code: "failing-assert",
+        message: format!(
+            "the condition of this `ASSERT` is 0 whatever the input files: GNU ld stops \
+             here with its message, {message}"
+        ),
+    })
 }
 
 /// The Error for `node`, a `PROVIDE` or `PROVIDE_HIDDEN` of the location
