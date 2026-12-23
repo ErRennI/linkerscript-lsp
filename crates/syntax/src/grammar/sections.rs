@@ -470,7 +470,7 @@ fn output_section(p: &mut Parser) {
     } else if has_colon {
         p.error("expected `{`");
     }
-    section_tail(p);
+    section_tail(p, false);
     m.complete(p, OUTPUT_SECTION);
 }
 
@@ -625,9 +625,31 @@ fn keyword(p: &mut Parser, kind: SyntaxKind) {
 }
 
 /// `>region`, `AT>region`, `:phdr`s and `=fill` after a section's body,
-/// then an optional `,`. An `AT(lma)` among them is reported and skipped
-/// (see [`misplaced_lma`]).
-fn section_tail(p: &mut Parser) {
+/// then an optional `,`. GNU ld takes them in this order, each once but
+/// the `:phdr`s, and after a section of an `OVERLAY` (a `member`) no
+/// regions; a part out of place is reported, and read all the same. An
+/// `AT(lma)` among them is reported and skipped (see [`misplaced_lma`]).
+fn section_tail(p: &mut Parser, member: bool) {
+    // The parts read so far: 1 after `>region`, 2 after `AT>region`, 3
+    // after a `:phdr`, 4 after `=fill`.
+    let mut part = 0;
+    let mut reported = false;
+    let mut place = |p: &mut Parser, this: u8, what: &str| {
+        let fits = (!member || this >= 3) && (this > part || (this == 3 && part == 3));
+        if !fits && !reported {
+            reported = true;
+            let message = if member && this < 3 {
+                format!("{what} cannot follow a section of an `OVERLAY`")
+            } else {
+                format!(
+                    "{what} is out of place: GNU ld takes `>region`, `AT>region`, `:phdr`s \
+                     and `=fill` in this order, each once but the `:phdr`s"
+                )
+            };
+            p.error_at_current(&message);
+        }
+        part = part.max(this);
+    };
     loop {
         // What GNU ld skips in its SCRIPT state is skipped here before
         // the next part of the tail, and before the next item otherwise
@@ -643,12 +665,16 @@ fn section_tail(p: &mut Parser) {
         if p.at_kw("AT") && p.nth(1) == L_PAREN {
             misplaced_lma(p);
         } else if p.at(GT) {
+            place(p, 1, "`>region`");
             name_ref_after(p, 1, REGION_REF, "expected a memory region name");
         } else if p.at_kw("AT") && p.nth(1) == GT {
+            place(p, 2, "`AT>region`");
             name_ref_after(p, 2, LMA_REGION_REF, "expected a memory region name");
         } else if p.at(COLON) {
+            place(p, 3, "`:phdr`");
             name_ref_after(p, 1, PHDR_REF, "expected a segment name");
         } else if p.at(EQ) {
+            place(p, 4, "`=fill`");
             let m = p.start();
             p.bump(EQ);
             expr::expr(p);
@@ -1219,7 +1245,7 @@ fn overlay(p: &mut Parser) {
     } else if has_colon {
         p.error("expected `{`");
     }
-    section_tail(p);
+    section_tail(p, false);
     m.complete(p, OVERLAY_CMD);
 }
 
@@ -1255,6 +1281,6 @@ fn overlay_section(p: &mut Parser) {
     } else {
         p.error("expected `{`");
     }
-    section_tail(p);
+    section_tail(p, true);
     m.complete(p, OVERLAY_SECTION);
 }

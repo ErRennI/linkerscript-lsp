@@ -515,6 +515,47 @@ fn command_arguments_are_read_as_ld_reads_them() {
     );
 }
 
+/// GNU ld takes the parts of the tail of an output section in one order,
+/// each once: `>region`, `AT>region`, `:phdr`s, `=fill` and a `,`; the
+/// tail of a section of an `OVERLAY` has no regions (probes
+/// accept_section_tails and reject_section_tail_*).
+#[test]
+fn section_tails_are_in_the_order_ld_takes() {
+    let sections = |tail: &str| format!("SECTIONS {{ .t : {{ *(.text) }} {tail} .u : {{ }} }}");
+    let overlay = |tail: &str| {
+        format!("SECTIONS {{ OVERLAY : {{ .o1 {{ *(.text) }} {tail} .o2 {{ }} }} >RAM }}")
+    };
+    for tail in [
+        ">RAM AT>ROM :text :data =0x90 ,",
+        "> RAM AT > ROM : text = 0",
+        "AT >ROM",
+        ">RAM, AT>ROM",
+        ":text :data",
+    ] {
+        assert_no_errors(&sections(tail));
+    }
+    for tail in [":text :data =0", "=0x90", ":text"] {
+        assert_no_errors(&overlay(tail));
+    }
+    for tail in [
+        ">RAM > AT>RAM",
+        ">RAM >ROM",
+        "AT>ROM >RAM",
+        "AT>ROM AT>ROM",
+        ":text >RAM",
+        ":text AT>ROM",
+        "=0 :text",
+        "=0 AT>ROM",
+        "=0 =1",
+        ":text =0 :data",
+    ] {
+        assert!(!parse(&sections(tail)).errors().is_empty(), "{tail:?}");
+    }
+    for tail in [">RAM", "AT>ROM", ":text >RAM", "=0 :text"] {
+        assert!(!parse(&overlay(tail)).errors().is_empty(), "{tail:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
