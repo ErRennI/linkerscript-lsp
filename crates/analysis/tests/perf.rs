@@ -249,7 +249,7 @@ fn deep_expression_format_budget() {
 /// about once in all. So do those of a `?:` chain with an invalid
 /// character in each link, whose nodes are found and told in or out of a
 /// file list the same way. Runs on a thread with the stack the server
-/// gives the analysis; checks nothing in a debug build.
+/// gives the analysis; checks nothing but the diagnostics in a debug build.
 #[test]
 fn deep_expression_diagnostics_budget() {
     let links = 5_000;
@@ -264,23 +264,22 @@ fn deep_expression_diagnostics_budget() {
         let median = std::thread::Builder::new()
             .stack_size(ANALYSIS_STACK_SIZE)
             .spawn(move || {
+                let load = || {
+                    let mut an = Analysis::default();
+                    let file = an.set_file("/bench/long.ld".into(), text.clone());
+                    (an, file)
+                };
+                let (an, file) = load();
+                let found = diagnostics(&an, file);
+                assert_eq!(found.len(), warnings);
+                assert!(found.iter().all(|d| d.severity == Severity::Warning));
                 // Dropped after the timing, on the large stack: dropping a
                 // tree recurses as deep as it nests.
-                let mut done = Vec::new();
-                let median = median_time(
-                    3,
-                    || {
-                        let mut an = Analysis::default();
-                        let file = an.set_file("/bench/long.ld".into(), text.clone());
-                        (an, file)
-                    },
-                    |(an, file)| {
-                        let found = diagnostics(&an, file);
-                        assert_eq!(found.len(), warnings);
-                        assert!(found.iter().all(|d| d.severity == Severity::Warning));
-                        done.push(an);
-                    },
-                );
+                let mut done = vec![an];
+                let median = median_time(3, load, |(an, file)| {
+                    black_box(diagnostics(&an, file));
+                    done.push(an);
+                });
                 drop(done);
                 median
             })
@@ -288,8 +287,8 @@ fn deep_expression_diagnostics_budget() {
             .join()
             .expect("the thread ran");
         let Some(median) = median else {
-            eprintln!("deep_expression_diagnostics_budget: skipped in a debug build");
-            return;
+            eprintln!("deep_expression_diagnostics_budget: not timed in a debug build");
+            continue;
         };
         assert!(median < Duration::from_millis(100), "median {median:?}");
     }
@@ -299,23 +298,23 @@ fn deep_expression_diagnostics_budget() {
 /// takes them, takes less than 20 ms: the green tree's cache of nodes
 /// keeps the hash of each, so that it hashes no node again as it grows.
 /// Runs on a thread with the stack the server gives the analysis; checks
-/// nothing in a debug build.
+/// nothing but the parse in a debug build.
 #[test]
 fn deep_parens_parse_budget() {
     let text = deep_parens(4_900);
     let median = std::thread::Builder::new()
         .stack_size(ANALYSIS_STACK_SIZE)
         .spawn(move || {
+            let parse = syntax::parse(&text);
+            assert!(parse.errors().is_empty());
             // Dropped after the timing, on the large stack: dropping a tree
             // recurses as deep as it nests.
-            let mut done = Vec::new();
+            let mut done = vec![parse];
             let median = median_time(
                 5,
                 || (),
                 |()| {
-                    let parse = syntax::parse(&text);
-                    assert!(parse.errors().is_empty());
-                    done.push(parse);
+                    done.push(black_box(syntax::parse(&text)));
                 },
             );
             drop(done);
