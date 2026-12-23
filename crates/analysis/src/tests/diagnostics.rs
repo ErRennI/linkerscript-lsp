@@ -938,6 +938,24 @@ fn glued_operator_names_the_operator_ld_read_on_through() {
 }
 
 #[test]
+fn glued_tilde_advice_says_it_is_a_prefix_operator() {
+    // `x = a ~ b;` is a syntax error for GNU ld 2.42 (probe
+    // reject_spaced_tilde): `~` is the complement, a prefix operator only.
+    let (d, _) = only("a = 1; b = 2; x = a~b;", "glued-operator");
+    assert_eq!(
+        d.message,
+        "ld reads `a~b` as one symbol name, which is not defined in the script; `~` is only \
+         a prefix operator for ld (the complement), so `a ~ b` is no expression either"
+    );
+    let (d, _) = only("x = a~ + 1;", "glued-operator");
+    assert!(
+        d.message.ends_with("so `a ~` is no expression either"),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
 fn glued_names_that_are_defined_or_quoted_are_no_glued_operators() {
     // GNU ld 2.42 links these: the glued names are defined, or guarded by
     // `DEFINED`, and the division has spaces.

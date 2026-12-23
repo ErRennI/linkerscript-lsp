@@ -477,20 +477,23 @@ fn undefined_symbol(written: &str, name: &str) -> (&'static str, String) {
         written.chars().find(|&c| matches!(c, '/' | '~'))
     };
     match glued {
-        Some(op) => {
-            let what = if op == '/' {
-                "a division"
-            } else {
-                "an operator"
-            };
-            (
-                "glued-operator",
-                format!(
-                    "ld reads `{name}` as one symbol name, which is not defined in the \
-                     script; with spaces around `{op}`, ld reads {what}"
-                ),
-            )
-        }
+        Some('/') => (
+            "glued-operator",
+            format!(
+                "ld reads `{name}` as one symbol name, which is not defined in the script; \
+                 with spaces around `/`, ld reads a division"
+            ),
+        ),
+        // `a ~ b` is a syntax error for ld.
+        Some(_) => (
+            "glued-operator",
+            format!(
+                "ld reads `{name}` as one symbol name, which is not defined in the script; \
+                 `~` is only a prefix operator for ld (the complement), so `{}` is no \
+                 expression either",
+                name.replacen('~', " ~ ", 1).trim_end()
+            ),
+        ),
         None => (
             "undefined-symbol",
             format!("symbol `{name}` is not defined in the script; it may come from an input file"),
