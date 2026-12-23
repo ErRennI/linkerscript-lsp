@@ -64,6 +64,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     for &range in parse.assignments_read_as_files() {
         out.push(assignment_as_file(&root, &text[range], range));
     }
+    out.extend(include_cycles(an, file));
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
             range,
@@ -1008,6 +1009,43 @@ fn read_file<'m>(
     order.defs.extend(defs);
     stack.pop();
     read.insert(file, start..order.defs.len());
+}
+
+/// The `INCLUDE`s of `file` that are part of an include cycle: the file
+/// they include reads `file` again, through its own `INCLUDE`s. GNU ld
+/// stops at an `INCLUDE` of a file it is reading ("linker script file
+/// 'a.ld' appears multiple times"), which such a cycle comes to wherever
+/// ld starts reading it; a file read twice one after the other is fine
+/// (checked with GNU ld 2.42).
+fn include_cycles(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (range, target) in an.resolved_includes(file) {
+        let mut seen = HashSet::new();
+        let mut next = vec![target];
+        let mut cycle = false;
+        while let Some(f) = next.pop() {
+            if f == file {
+                cycle = true;
+                break;
+            }
+            if seen.insert(f) {
+                next.extend(an.resolved_includes(f).into_iter().map(|(_, t)| t));
+            }
+        }
+        if cycle {
+            out.push(Diagnostic {
+                range,
+                severity: Severity::Error,
+                code: "include-cycle",
+                message: format!(
+                    "`{}` includes this file again, and GNU ld stops at an INCLUDE of a file \
+                     it is reading: \"linker script file ... appears multiple times\"",
+                    file_name(an, target)
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// The uses of regions in `file` that GNU ld reads before the

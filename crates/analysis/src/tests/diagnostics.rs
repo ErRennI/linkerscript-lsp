@@ -693,6 +693,32 @@ fn region_alias_order_follows_includes() {
     assert!(diagnostics(&an, main).is_empty());
 }
 
+/// GNU ld stops at an `INCLUDE` of a file it is reading: "linker script
+/// file 'a.ld' appears multiple times". Reading a file twice, one after
+/// the other, is no such cycle (probes in `included/`: cycle_a.ld and
+/// cycle_b.ld, linkfail_include_cycle, accept_include_twice).
+#[test]
+fn include_cycles_stop_ld() {
+    let (an, a) = multi_fixture(
+        "//- /a.ld\nINCLUDE b.ld\nSECTIONS { .t : { *(.t) } }\n\
+         //- /b.ld\nx = 1;\nINCLUDE a.ld\n",
+    );
+    let b = file(&an, "/fixture/b.ld");
+    for (file, covered) in [(a, "b.ld"), (b, "a.ld")] {
+        let d = diagnostics(&an, file);
+        assert_eq!(codes(&d), ["include-cycle"], "{d:#?}");
+        assert_eq!(d[0].severity, Severity::Error);
+        assert_eq!(&an.file_text(file)[d[0].range], covered);
+    }
+    let (an, main) = multi_fixture("//- /main.ld\nINCLUDE main.ld\n");
+    assert_eq!(codes(&diagnostics(&an, main)), ["include-cycle"]);
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE x.ld\nSECTIONS { .t : { *(.t) } }\nINCLUDE x.ld\n\
+         //- /x.ld\ny = 1;\n",
+    );
+    assert!(diagnostics(&an, main).is_empty());
+}
+
 #[test]
 fn alias_after_included_region_is_error() {
     // ld 2.42: `main.ld:2: error: redefinition of memory region alias `RAM'`.
@@ -819,9 +845,13 @@ fn duplicates_in_an_include_cycle_terminate() {
          //- /b.ld\nINCLUDE a.ld\nMEMORY { R : o = 2, l = 1 }\n",
     );
     let b = file(&an, "/fixture/b.ld");
-    // Read from `a.ld`, the region of `b.ld` comes second.
-    assert_eq!(codes(&diagnostics(&an, b)), ["duplicate-region"]);
-    assert!(diagnostics(&an, a).is_empty());
+    // Read from `a.ld`, the region of `b.ld` comes second. (ld stops at
+    // the cycle; see `include_cycles_stop_ld`.)
+    assert_eq!(
+        codes(&diagnostics(&an, b)),
+        ["include-cycle", "duplicate-region"]
+    );
+    assert_eq!(codes(&diagnostics(&an, a)), ["include-cycle"]);
 }
 
 #[test]
