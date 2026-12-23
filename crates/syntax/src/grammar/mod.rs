@@ -68,6 +68,169 @@ const TOP_LEVEL: &[(&str, Cmd)] = &[
     ("HIDDEN", Cmd::Provide),
 ];
 
+/// The words that GNU ld 2.42's lexer returns as keywords in its SCRIPT
+/// state, where it reads commands and the names in them, so that none of
+/// them is a name there: `AT = 1;`, `l = 0x100;` and `ENTRY(NEXT)` are
+/// syntax errors for ld. (Each was probed as `WORD = 1;`.)
+pub(crate) const SCRIPT_KEYWORDS: &[&str] = &[
+    "ABSOLUTE",
+    "ADDR",
+    "AFTER",
+    "ALIGN",
+    "ALIGNOF",
+    "ALIGN_WITH_INPUT",
+    "ASSERT",
+    "AT",
+    "BEFORE",
+    "BIND",
+    "BLOCK",
+    "CONSTANT",
+    "DATA_SEGMENT_ALIGN",
+    "DATA_SEGMENT_END",
+    "DATA_SEGMENT_RELRO_END",
+    "DEFINED",
+    "ENTRY",
+    "EXTERN",
+    "FLOAT",
+    "FORCE_COMMON_ALLOCATION",
+    "FORCE_GROUP_ALLOCATION",
+    "GROUP",
+    "HIDDEN",
+    "HLL",
+    "INCLUDE",
+    "INHIBIT_COMMON_ALLOCATION",
+    "INPUT",
+    "INSERT",
+    "LD_FEATURE",
+    "LENGTH",
+    "LOADADDR",
+    "LOG2CEIL",
+    "MAP",
+    "MAX",
+    "MEMORY",
+    "MIN",
+    "NEXT",
+    "NOCROSSREFS",
+    "NOCROSSREFS_TO",
+    "NOFLOAT",
+    "ONLY_IF_RO",
+    "ONLY_IF_RW",
+    "ORIGIN",
+    "OUTPUT",
+    "OUTPUT_ARCH",
+    "OUTPUT_FORMAT",
+    "OVERLAY",
+    "PHDRS",
+    "PROVIDE",
+    "PROVIDE_HIDDEN",
+    "REGION_ALIAS",
+    "SEARCH_DIR",
+    "SECTIONS",
+    "SEGMENT_START",
+    "SIZEOF",
+    "SIZEOF_HEADERS",
+    "SPECIAL",
+    "STARTUP",
+    "SUBALIGN",
+    "SYSLIB",
+    "TARGET",
+    "VERSION",
+    "l",
+    "len",
+    "o",
+    "org",
+];
+
+/// The words that ld's lexer returns as keywords in its EXPRESSION state,
+/// so that none of them is a symbol there: `x = AT;` and `x = NOLOAD;` are
+/// syntax errors for ld. (Each was probed as `x = WORD;`.) Where ld wants
+/// a name there, as the message of `ASSERT` and the names of `EXTERN`,
+/// `SIZEOF_HEADERS` is none either.
+pub(crate) const EXPRESSION_KEYWORDS: &[&str] = &[
+    "ABSOLUTE",
+    "ADDR",
+    "ALIGN",
+    "ALIGNOF",
+    "ALIGN_WITH_INPUT",
+    "ASSERT",
+    "AT",
+    "BIND",
+    "BLOCK",
+    "CONSTANT",
+    "COPY",
+    "DATA_SEGMENT_ALIGN",
+    "DATA_SEGMENT_END",
+    "DATA_SEGMENT_RELRO_END",
+    "DEFINED",
+    "DSECT",
+    "HIDDEN",
+    "INCLUDE",
+    "INFO",
+    "LENGTH",
+    "LOADADDR",
+    "LOG2CEIL",
+    "MAX",
+    "MIN",
+    "NEXT",
+    "NOCROSSREFS",
+    "NOCROSSREFS_TO",
+    "NOLOAD",
+    "ONLY_IF_RO",
+    "ONLY_IF_RW",
+    "ORIGIN",
+    "OVERLAY",
+    "PROVIDE",
+    "PROVIDE_HIDDEN",
+    "READONLY",
+    "SEGMENT_START",
+    "SIZEOF",
+    "SPECIAL",
+    "SUBALIGN",
+    "TYPE",
+];
+
+/// The words that ld's lexer returns as keywords in its WILD state, where
+/// it reads section bodies: `KEEP = 1;` there is a syntax error for ld.
+/// (Each was probed as `WORD = 1;` in a body.)
+pub(crate) const WILD_KEYWORDS: &[&str] = &[
+    "ASCIZ",
+    "ASSERT",
+    "AT",
+    "BYTE",
+    "CONSTRUCTORS",
+    "CREATE_OBJECT_SYMBOLS",
+    "EXCLUDE_FILE",
+    "FILL",
+    "HIDDEN",
+    "INCLUDE",
+    "INPUT_SECTION_FLAGS",
+    "KEEP",
+    "LINKER_VERSION",
+    "LONG",
+    "PROVIDE",
+    "PROVIDE_HIDDEN",
+    "QUAD",
+    "REVERSE",
+    "SHORT",
+    "SORT",
+    "SORT_BY_ALIGNMENT",
+    "SORT_BY_INIT_PRIORITY",
+    "SORT_BY_NAME",
+    "SORT_NONE",
+    "SQUAD",
+];
+
+/// Reports a name of the next `len` tokens that is a word of `keywords`
+/// alone, which GNU ld reads as that keyword, where it wants a name.
+pub(crate) fn keyword_as_name(p: &mut Parser, len: usize, keywords: &[&str]) {
+    if len == 1 && p.at(IDENT) && keywords.contains(&p.current_text()) {
+        let word = p.current_text();
+        p.error_at_current(&format!(
+            "`{word}` is a keyword for GNU ld here, not a name; quote it to use it as a name"
+        ));
+    }
+}
+
 /// The tokens of the assignment operators.
 pub const ASSIGN_OPS: &[SyntaxKind] = &[
     EQ, PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, SHL_EQ, SHR_EQ, AMP_EQ, PIPE_EQ, CARET_EQ,
@@ -684,6 +847,11 @@ fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
             break;
         } else if at_state_name_start(p, state) {
             check.name(p);
+            if state == LexMode::Expression {
+                expr::expression_keyword_as_name(p);
+            } else {
+                keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+            }
             let (string, rest, start) = (p.at(STRING), p.nth_rest(0), p.position());
             let len = name(p, tokens);
             // ld reads the `/` of a comment written right after a name as
@@ -836,6 +1004,7 @@ fn insert_cmd(p: &mut Parser) {
         p.bump(IDENT);
         skip_what_script_skips(p);
         if at_name_start(p) {
+            keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
             name(p, NAME_TOKENS);
         } else {
             p.error("expected an output section name");

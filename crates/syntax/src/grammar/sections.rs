@@ -3,8 +3,9 @@
 
 use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
-    include_cmd, ld_script_name_len, paren_command, script_assignment_at, skip_what_script_skips,
-    token_after_script_skipped, top_level_cmd, Assignment, Cmd, ASSIGN_OPS, LD_SCRIPT_NAME_TOKENS,
+    include_cmd, keyword_as_name, ld_script_name_len, paren_command, script_assignment_at,
+    skip_what_script_skips, token_after_script_skipped, top_level_cmd, Assignment, Cmd, ASSIGN_OPS,
+    LD_SCRIPT_NAME_TOKENS, SCRIPT_KEYWORDS,
 };
 use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -482,6 +483,7 @@ fn output_section(p: &mut Parser) {
 /// name is read as meant.
 fn section_name(p: &mut Parser, overlay: bool) {
     let m = p.start();
+    keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
         let mut short = 1;
         while SECTION_NAME_TOKENS.contains(&p.nth(short)) && p.nth_joined(short) {
@@ -706,6 +708,7 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
         ld_script_name_len(p, 0)
     };
     if at_name && (!at_section_line(p) || section_header_after(p, len, false)) {
+        keyword_as_name(p, len, SCRIPT_KEYWORDS);
         let name = p.start();
         if !p.eat(STRING) {
             p.bump_any();

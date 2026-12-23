@@ -556,6 +556,65 @@ fn section_tails_are_in_the_order_ld_takes() {
     }
 }
 
+/// A word that GNU ld's lexer returns as a keyword in the state where it
+/// reads a name is no name for it, but a syntax error (probes
+/// reject_keyword_as_*): `AT` and `l` in commands, `NOLOAD` in
+/// expressions, `KEEP` in section bodies. Glued to more of a name, or
+/// quoted, the word is a name.
+#[test]
+fn keywords_of_lds_lexer_are_no_names() {
+    let s = "SECTIONS { .text : { *(.text) } }";
+    for text in [
+        format!("AT = 1; {s}"),
+        format!("l = 0x100; {s}"),
+        format!("len = 0x100; {s}"),
+        format!("TARGET = 1; {s}"),
+        format!("PROVIDE(NEXT = 1); {s}"),
+        format!("ENTRY(AT) {s}"),
+        format!("ENTRY(SIZEOF_HEADERS) {s}"),
+        format!("EXTERN(NOLOAD) {s}"),
+        format!("EXTERN(SIZEOF_HEADERS) {s}"),
+        format!("{s} x = AT;"),
+        format!("{s} x = NOLOAD + 1;"),
+        format!("{s} x = ALIGN;"),
+        format!("{s} x = DEFINED(NEXT);"),
+        format!("{s} x = DEFINED(SIZEOF_HEADERS);"),
+        format!("{s} ASSERT(1, NEXT);"),
+        format!("{s} ASSERT(1, CONSTANT);"),
+        format!("{s} ASSERT(1, SIZEOF_HEADERS);"),
+        "SECTIONS { .text : { *(.text) } x = SIZEOF(AT); }".to_string(),
+        "SECTIONS { .text : { *(.text) } AT = 1; }".to_string(),
+        "SECTIONS { .text : { *(.text) } AT : { *(.data) } }".to_string(),
+        "SECTIONS { .text : { *(.text) KEEP = 1; } }".to_string(),
+        "SECTIONS { .text : { *(.text) AT = 1; } }".to_string(),
+        "SECTIONS { .text : { *(.text) } =NEXT }".to_string(),
+        "MEMORY { l : ORIGIN = 0, LENGTH = 1M }".to_string(),
+        "PHDRS { AT PT_LOAD; }".to_string(),
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1M } SECTIONS { .t : { } > AT }".to_string(),
+        format!("{s} INSERT AFTER NEXT"),
+    ] {
+        assert!(!parse(&text).errors().is_empty(), "{text:?}");
+    }
+    for text in [
+        format!("\"AT\" = 1; {s}"),
+        format!("NOLOAD = 1; {s}"),
+        format!("{s} x = AT/2;"),
+        format!("{s} x = SIZEOF_HEADERS;"),
+        format!("{s} x = NEXT(4) + BLOCK(4);"),
+        format!("{s} x = \"AT\";"),
+        format!("{s} ASSERT(1, AT/2);"),
+        format!("EXTERN(\"NOLOAD\") {s}"),
+        "SECTIONS { .text : { *(.text) l = 1; NEXT = 2; } }".to_string(),
+        "SECTIONS { .text : { *(.text) } x = SIZEOF(NOLOAD); }".to_string(),
+    ] {
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
@@ -1160,7 +1219,7 @@ fn legacy_commands_parse() {
 #[test]
 fn keyword_names_in_arg_lists_are_names() {
     for s in [
-        "EXTERN(INCLUDE)",
+        "EXTERN(MEMORY)",
         "INPUT(INSERT)",
         "INPUT(a FORCE_COMMON_ALLOCATION, b)",
     ] {
@@ -1176,7 +1235,9 @@ fn keyword_names_in_arg_lists_are_names() {
 
 #[test]
 fn keyword_named_symbol_assignment() {
-    for s in ["HIDDEN = 5;", "ENTRY = 1; INSERT += 2;", "FLOAT = 1;"] {
+    // ld 2.42 links these: none of the words is a keyword of its SCRIPT
+    // state (`HIDDEN = 5;` and `ENTRY = 1;` are syntax errors).
+    for s in ["NOLOAD = 5;", "FILEHDR = 1; KEEP = 2;", "SORT = 1;"] {
         assert_no_errors(s);
         assert!(
             has_node(&parse(s).syntax_node(), SyntaxKind::ASSIGNMENT),
@@ -2319,7 +2380,7 @@ fn sections_forms_parse_without_errors() {
          .b { *(.b) }, } >RAM AT>FLASH :ph =0 }",
         "SECTIONS { OVERLAY 0x1000 : AT (0x4000) { .text0 { o1/*.o(.text) } } }",
         // Names that match top-level keywords are output sections here.
-        "SECTIONS { INPUT (NOLOAD) : { } FLOAT : { } HIDDEN : { } }",
+        "SECTIONS { KEEP (NOLOAD) : { } FILL : { } SORT : { } }",
     ] {
         assert_no_errors(s);
     }
@@ -2408,8 +2469,19 @@ fn output_section_parts() {
 #[test]
 fn call_with_type_keyword_argument_is_a_call() {
     // Without a `:` after it, `(NOLOAD)` is the argument list of a call.
+    // (`NOLOAD` and `INFO` are keywords of ld's EXPRESSION state, no
+    // symbols, which is the only error.)
     let s = "x = f(NOLOAD);\nSECTIONS { .a g(INFO) + 1 : {} }";
-    assert_no_errors(s);
+    let messages: Vec<String> = parse(s)
+        .errors()
+        .iter()
+        .map(|e| e.message.clone())
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages.iter().all(|m| m.contains("is a keyword")),
+        "{messages:?}"
+    );
     assert_eq!(
         node_texts(s, SyntaxKind::CALL_EXPR),
         ["f(NOLOAD)", "g(INFO)"]

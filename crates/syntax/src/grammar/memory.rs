@@ -1,8 +1,8 @@
 //! `MEMORY { name (attrs) : ORIGIN = expr, LENGTH = expr ... }`.
 
 use super::{
-    at_command_start, expr, glued_name_error, include_cmd, ld_script_name_len, script_name,
-    script_name_len, skip_what_script_skips,
+    at_command_start, expr, glued_name_error, include_cmd, keyword_as_name, ld_script_name_len,
+    script_name, script_name_len, skip_what_script_skips, SCRIPT_KEYWORDS,
 };
 use crate::lexer::LexMode;
 use crate::parser::Parser;
@@ -69,6 +69,7 @@ fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
     let mut glued = false;
+    keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
         let ld = ld_script_name_len(p, 0);
         let short = script_name_len(p, 0);

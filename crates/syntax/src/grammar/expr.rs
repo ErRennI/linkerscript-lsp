@@ -112,6 +112,12 @@ const EXPRESSION_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE];
 /// `DOT_EXPR`. GNU ld reads it with the characters of file names, so `a-b`
 /// and `y/2` are targets, and in section bodies with those of patterns.
 pub(crate) fn target(p: &mut Parser, len: usize) {
+    let keywords = if p.in_section_body() {
+        super::WILD_KEYWORDS
+    } else {
+        super::SCRIPT_KEYWORDS
+    };
+    super::keyword_as_name(p, len, keywords);
     let m = p.start();
     let dot = len <= 1 && p.at(IDENT) && p.current_text() == ".";
     for _ in 0..len.max(1) {
@@ -139,6 +145,7 @@ fn script_name_arg_ref(p: &mut Parser) {
     p.relex(LexMode::Script);
     super::skip_what_script_skips(p);
     if p.at(IDENT) {
+        super::keyword_as_name(p, super::script_name_len(p, 0), super::SCRIPT_KEYWORDS);
         script_name_ref(p);
     } else {
         expr(p);
@@ -173,6 +180,7 @@ pub(crate) fn assert_message(p: &mut Parser) {
             p.bump_any();
         }
     } else if p.at(IDENT) {
+        expression_keyword_as_name(p);
         p.bump(IDENT);
         while p.at_any(EXPRESSION_NAME_TOKENS) && p.at_joined() {
             p.bump_any();
@@ -183,6 +191,19 @@ pub(crate) fn assert_message(p: &mut Parser) {
     m.complete(p, LITERAL);
     if commands {
         p.relex(LexMode::Script);
+    }
+}
+
+/// Reports the current word, if it is alone and one that GNU ld's
+/// EXPRESSION state reads as a keyword where it wants a name, as the
+/// message of `ASSERT` or the name of `DEFINED`: one of
+/// [`super::EXPRESSION_KEYWORDS`], or `SIZEOF_HEADERS`.
+pub(crate) fn expression_keyword_as_name(p: &mut Parser) {
+    let alone = !(p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1)));
+    if p.at_kw("SIZEOF_HEADERS") {
+        super::keyword_as_name(p, usize::from(alone), &["SIZEOF_HEADERS"]);
+    } else {
+        super::keyword_as_name(p, usize::from(alone), super::EXPRESSION_KEYWORDS);
     }
 }
 
@@ -387,6 +408,11 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
             if p.nth(1) == L_PAREN && !super::sections::section_type_follows(p) {
                 call_expr(p)
             } else {
+                // An expression that the text ends in, as `ALIGN` being
+                // typed, has its error at the end.
+                let alone = !(p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1)))
+                    && p.nth(1) != EOF;
+                super::keyword_as_name(p, usize::from(alone), super::EXPRESSION_KEYWORDS);
                 name_ref(p)
             },
         ),
@@ -417,6 +443,7 @@ fn name_ref(p: &mut Parser) -> CompletedMarker {
 fn call_expr(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     let assert = p.current_text() == "ASSERT";
+    let defined = p.current_text() == "DEFINED";
     let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text());
     p.bump(IDENT);
     let args = p.start();
@@ -429,6 +456,10 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
                     assert_message(p);
                 } else if script_name_arg && index == 0 {
                     script_name_arg_ref(p);
+                } else if defined && index == 0 && p.at_kw("SIZEOF_HEADERS") {
+                    // ld wants a name here, and `SIZEOF_HEADERS` is none.
+                    expression_keyword_as_name(p);
+                    expr(p);
                 } else {
                     expr(p);
                 }
