@@ -660,6 +660,11 @@ impl<'t> Parser<'t> {
     }
 
     /// Reports `message` at the current token, without consuming it.
+    /// Reports `message` over `range`, text the parser has read already.
+    pub(crate) fn error_at_range(&mut self, message: &str, range: TextRange) {
+        self.push_error(message, range);
+    }
+
     pub(crate) fn error_at_current(&mut self, message: &str) {
         match self.token(self.pos) {
             Some((_, range)) => self.push_error(message, range),

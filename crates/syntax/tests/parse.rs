@@ -98,7 +98,7 @@ fn snapshot_commands() {
         "INCLUDE ../common/memory.ld\n\
          INPUT(-lc crt0.o, /usr/lib/crt1.o)\n\
          OUTPUT(a.out)\n\
-         SEARCH_DIR(=/usr/lib)\n\
+         SEARCH_DIR(/usr/lib)\n\
          STARTUP(crt0.o)\n\
          OUTPUT_FORMAT(\"elf32-littlearm\", \"elf32-bigarm\", \"elf32-littlearm\")\n\
          OUTPUT_ARCH(i386:x86-64)\n\
@@ -371,6 +371,148 @@ fn characters_ld_skips_before_tail_names_are_invalid_characters() {
         let refs = node_texts(&text, kind);
         assert!(refs.iter().any(|r| r.ends_with(name)), "{text:?}: {refs:?}");
     }
+}
+
+/// GNU ld's grammar for the arguments of each command (probes
+/// accept_command_arguments and reject_command_arguments*): `ENTRY` and
+/// the like take one name, `OUTPUT_FORMAT` one or three with commas, the
+/// others lists whose commas stand where the grammar says. A comma written
+/// right after a name ld reads in its SCRIPT state is part of the name,
+/// and a name starts there with a letter, `_`, `.`, `$`, `\`, `/` or `~`
+/// (but a `~` alone is the complement operator); `EXTERN` reads its names
+/// in the EXPRESSION state.
+#[test]
+fn command_arguments_are_read_as_ld_reads_them() {
+    for text in [
+        "ENTRY(_start)",
+        "ENTRY(x,)",
+        "ENTRY(x,y)",
+        "ENTRY(x=)",
+        "ENTRY(x:)",
+        "ENTRY(x-)",
+        "ENTRY(*x)",
+        "ENTRY([x)",
+        "ENTRY(x |)",
+        "ENTRY(/**/x)",
+        "ENTRY(x /**/)",
+        "ENTRY(\"x\"/**/)",
+        "ENTRY(/)",
+        "ENTRY(~~)",
+        "ENTRY($x)",
+        "OUTPUT(o.out)",
+        "OUTPUT_FORMAT(\"a\", \"b\", \"c\")",
+        "OUTPUT_FORMAT(a ,b ,c)",
+        "OUTPUT_FORMAT(a)",
+        "NOCROSSREFS()",
+        "NOCROSSREFS(.text ,)",
+        "NOCROSSREFS(.text , .data ,)",
+        "NOCROSSREFS(.text, .data)",
+        "NOCROSSREFS(.text/*c*/ .data)",
+        "NOCROSSREFS(.text / .data)",
+        "NOCROSSREFS(~.text)",
+        "HLL()",
+        "HLL(x , y)",
+        "SYSLIB()",
+        "SYSLIB(,x)",
+        "SYSLIB(x y)",
+        "EXTERN(x y)",
+        "EXTERN(x , y)",
+        "EXTERN(a~b a/b a.b$c x/)",
+        "EXTERN(/**/x)",
+        "EXTERN(\"a-b\")",
+        "INPUT(a.o, b.o)",
+        "INPUT(a.o,)",
+        "GROUP(AS_NEEDED(a.o b.o) c.o)",
+        "REGION_ALIAS(\"A\", RAM)",
+        "REGION_ALIAS(A ,RAM)",
+        "REGION_ALIAS(\"A\",\"RAM\")",
+    ] {
+        assert!(
+            parse(text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
+    }
+    for text in [
+        "ENTRY()",
+        "ENTRY(a b)",
+        "ENTRY(_start ~)",
+        "ENTRY(_start =)",
+        "ENTRY(_start <=)",
+        "ENTRY(,x)",
+        "ENTRY(x ,)",
+        "ENTRY(\"x\" y)",
+        "ENTRY(\"x\",)",
+        "ENTRY(x\"y\")",
+        "ENTRY(=x)",
+        "ENTRY(-x)",
+        "ENTRY(:x)",
+        "ENTRY(1x)",
+        "ENTRY(~)",
+        "ENTRY(x/**/)",
+        "ENTRY(x/* c */y)",
+        "TARGET(x/**/)",
+        "OUTPUT()",
+        "SEARCH_DIR(x y)",
+        "OUTPUT_ARCH(a b)",
+        "LD_FEATURE(a b)",
+        "MAP()",
+        "OUTPUT_FORMAT()",
+        "OUTPUT_FORMAT(a b)",
+        "OUTPUT_FORMAT(a, b)",
+        "OUTPUT_FORMAT(\"a\" \"b\" \"c\")",
+        "OUTPUT_FORMAT(\"a\",\"b\")",
+        "OUTPUT_FORMAT(\"a\",\"b\",\"c\",\"d\")",
+        "OUTPUT_FORMAT(\"a\",,\"b\",\"c\")",
+        "NOCROSSREFS(.text + .data)",
+        "NOCROSSREFS(.text - .data)",
+        "NOCROSSREFS(.text , , .data)",
+        "NOCROSSREFS(,.text)",
+        "NOCROSSREFS(~)",
+        "NOCROSSREFS(.text =)",
+        "HLL(x ,)",
+        "HLL(,x)",
+        "HLL(~)",
+        "SYSLIB(x ,)",
+        "SYSLIB(x , , y)",
+        "EXTERN()",
+        "EXTERN(x,)",
+        "EXTERN(,x)",
+        "EXTERN(x,,y)",
+        "EXTERN(=x)",
+        "EXTERN(-x)",
+        "EXTERN(a-b)",
+        "EXTERN(a:b)",
+        "EXTERN(ab=)",
+        "EXTERN(~x)",
+        "EXTERN(/x)",
+        "EXTERN(1)",
+        "EXTERN(x/**/)",
+        "INPUT()",
+        "GROUP()",
+        "INPUT(,a.o)",
+        "INPUT(a.o ,)",
+        "INPUT(a.o , , b.o)",
+        "INPUT(AS_NEEDED())",
+        "INPUT(AS_NEEDED(,a.o))",
+        "INPUT(AS_NEEDED(a.o ,))",
+        "REGION_ALIAS(A, RAM)",
+        "REGION_ALIAS(\"A\" RAM)",
+        "REGION_ALIAS(\"A\",RAM ,)",
+        "REGION_ALIAS(\"A\")",
+        "REGION_ALIAS()",
+        "REGION_ALIAS(\"A\",,RAM)",
+        "REGION_ALIAS(,\"A\",RAM)",
+        "REGION_ALIAS(\"A\",RAM x)",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+    // A name ld reads on through a comma is one name.
+    assert_eq!(node_texts("ENTRY(x,y)", SyntaxKind::NAME), ["x,y"]);
+    assert_eq!(
+        node_texts("NOCROSSREFS(.a, .b)", SyntaxKind::NAME),
+        [".a,", ".b"]
+    );
 }
 
 #[test]
@@ -804,7 +946,8 @@ fn every_top_level_command_parses_without_errors() {
         "INPUT(a.o b.o, -lc)",
         "GROUP(libc.a AS_NEEDED(libm.so, libdl.so))",
         "OUTPUT(firmware.elf)",
-        "SEARCH_DIR(\"=/usr/local/lib\"); SEARCH_DIR(=/usr/lib)",
+        // Unquoted, `=/usr/lib` is a syntax error for GNU ld 2.42.
+        "SEARCH_DIR(\"=/usr/local/lib\"); SEARCH_DIR(/usr/lib)",
         "STARTUP(crt0.o)",
         "OUTPUT_FORMAT(elf32-littlearm)",
         "OUTPUT_FORMAT(\"elf32-littlearm\", \"elf32-bigarm\", \"elf32-littlearm\")",

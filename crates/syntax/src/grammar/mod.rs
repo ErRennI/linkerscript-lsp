@@ -452,61 +452,278 @@ fn bare_command(p: &mut Parser) {
 /// `KEYWORD(args)` as a node of `kind`.
 fn paren_command(p: &mut Parser, kind: SyntaxKind) {
     let m = p.start();
-    let files = matches!(p.current_text(), "INPUT" | "GROUP");
+    let keyword = p.current_text();
     // GNU ld reads the arguments of `EXTERN` in its EXPRESSION state, and
-    // those of other commands in its SCRIPT state; it reads the `(` in its
-    // SCRIPT state.
-    let commands = p.current_text() != "EXTERN";
+    // those of other commands in its SCRIPT state (`INPUT` and `GROUP` in
+    // its INPUTLIST state); it reads the `(` in its SCRIPT state.
+    let state = match keyword {
+        "INPUT" | "GROUP" => LexMode::FileList,
+        "EXTERN" => LexMode::Expression,
+        _ => LexMode::Script,
+    };
     p.bump(IDENT);
     skip_what_script_skips(p);
     if !p.at(L_PAREN) {
         p.error("expected `(`");
-    } else if files {
-        file_list(p);
+    } else if state == LexMode::FileList {
+        file_list(p, keyword);
     } else {
-        arg_list(p, NAME_TOKENS, commands);
+        arg_list(p, keyword, state);
     }
     m.complete(p, kind);
 }
 
+/// What GNU ld's grammar takes in the parentheses of a command: how many
+/// names, and where a comma may stand between them. (A comma written
+/// right after a name that ld reads in its SCRIPT or INPUTLIST state, as
+/// in `x,`, is part of the name.)
+#[derive(Clone, Copy, PartialEq)]
+enum ArgGrammar {
+    /// One name, as in `ENTRY(_start)`.
+    One,
+    /// One name, or three with a comma between each, as in `OUTPUT_FORMAT`.
+    Format,
+    /// Two names with a comma between them, as in `REGION_ALIAS`.
+    Pair,
+    /// Names, each followed by a comma or not, as in `NOCROSSREFS`.
+    CommaAfter,
+    /// Names, each after a comma or not, as in `SYSLIB`.
+    CommaBefore,
+    /// Names with a comma between two or not, as in `HLL`; at least one
+    /// unless `empty`, as in `EXTERN`, `INPUT` and `AS_NEEDED`.
+    CommaBetween { empty: bool },
+}
+
+impl ArgGrammar {
+    fn of(keyword: &str) -> ArgGrammar {
+        match keyword {
+            "OUTPUT_FORMAT" => ArgGrammar::Format,
+            "REGION_ALIAS" => ArgGrammar::Pair,
+            "NOCROSSREFS" | "NOCROSSREFS_TO" => ArgGrammar::CommaAfter,
+            "SYSLIB" => ArgGrammar::CommaBefore,
+            "HLL" => ArgGrammar::CommaBetween { empty: true },
+            "EXTERN" | "INPUT" | "GROUP" | "AS_NEEDED" => ArgGrammar::CommaBetween { empty: false },
+            _ => ArgGrammar::One,
+        }
+    }
+}
+
+/// What came last in an argument list, for [`ArgCheck`].
+#[derive(Clone, Copy, PartialEq)]
+enum ArgLast {
+    Open,
+    Name,
+    Comma,
+}
+
+/// The names and commas of the argument list of `keyword` read so far,
+/// checked against its [`ArgGrammar`]. The first error is reported, as ld
+/// stops with a syntax error there.
+struct ArgCheck<'k> {
+    keyword: &'k str,
+    grammar: ArgGrammar,
+    names: usize,
+    last: ArgLast,
+    failed: bool,
+}
+
+impl<'k> ArgCheck<'k> {
+    fn new(keyword: &'k str) -> ArgCheck<'k> {
+        ArgCheck {
+            keyword,
+            grammar: ArgGrammar::of(keyword),
+            names: 0,
+            last: ArgLast::Open,
+            failed: false,
+        }
+    }
+
+    /// Before a name, the current token.
+    fn name(&mut self, p: &mut Parser) {
+        let fits = match self.grammar {
+            ArgGrammar::One => self.names == 0,
+            ArgGrammar::Format => {
+                self.names == 0 || (self.names < 3 && self.last == ArgLast::Comma)
+            }
+            ArgGrammar::Pair => self.names == 0 || (self.names == 1 && self.last == ArgLast::Comma),
+            _ => true,
+        };
+        if !fits {
+            let message = self.takes();
+            self.fail(p, &message);
+        }
+        self.names += 1;
+        self.last = ArgLast::Name;
+    }
+
+    /// Before a comma, the current token.
+    fn comma(&mut self, p: &mut Parser) {
+        let fits = match self.grammar {
+            ArgGrammar::One => false,
+            ArgGrammar::Format => self.last == ArgLast::Name && self.names < 3,
+            ArgGrammar::Pair => self.last == ArgLast::Name && self.names == 1,
+            ArgGrammar::CommaAfter | ArgGrammar::CommaBetween { .. } => self.last == ArgLast::Name,
+            ArgGrammar::CommaBefore => self.last != ArgLast::Comma,
+        };
+        if !fits {
+            self.fail(p, "unexpected `,`");
+        }
+        self.last = ArgLast::Comma;
+    }
+
+    /// At the end of the list, the current token. A list left unclosed at
+    /// the end of the file misses its `)` first.
+    fn end(&mut self, p: &mut Parser) {
+        if p.at(EOF) {
+            return;
+        }
+        let fits = match self.grammar {
+            ArgGrammar::One => self.names == 1,
+            ArgGrammar::Format => matches!(self.names, 1 | 3) && self.last == ArgLast::Name,
+            ArgGrammar::Pair => self.names == 2 && self.last == ArgLast::Name,
+            ArgGrammar::CommaAfter => true,
+            ArgGrammar::CommaBefore => self.last != ArgLast::Comma,
+            ArgGrammar::CommaBetween { empty } => {
+                self.last == ArgLast::Name || (empty && self.last == ArgLast::Open)
+            }
+        };
+        if !fits {
+            let message = if self.last == ArgLast::Comma {
+                "expected a name after `,`".to_string()
+            } else {
+                self.takes()
+            };
+            self.fail(p, &message);
+        }
+    }
+
+    /// Reports `message` at the current token, unless an error came first.
+    fn fail(&mut self, p: &mut Parser, message: &str) {
+        if !self.failed {
+            self.failed = true;
+            p.error_at_current(message);
+        }
+    }
+
+    fn takes(&self) -> String {
+        let keyword = self.keyword;
+        match self.grammar {
+            ArgGrammar::One => format!("`{keyword}` takes one name"),
+            ArgGrammar::Format => {
+                format!("`{keyword}` takes one name, or three with commas between them")
+            }
+            ArgGrammar::Pair => format!("`{keyword}` takes two names with a comma between them"),
+            _ => format!("`{keyword}` takes at least one name"),
+        }
+    }
+}
+
+/// The tokens of a name of GNU ld's EXPRESSION state, as in `EXTERN`:
+/// those of a name in an expression, and `[` and `]`, which ld skips
+/// there with a warning.
+const EXTERN_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE, L_BRACK, R_BRACK];
+
+/// Whether a name of the argument list of a command starts here, as GNU
+/// ld reads names in `state`: a quoted string, or a word whose first
+/// character is one that starts a name there (`FILENAMECHAR1` in its
+/// `ldlex.l` in the SCRIPT state, where a `~` alone is the complement
+/// operator; a letter, `_`, `.`, `$` or `\` in the EXPRESSION state).
+fn at_state_name_start(p: &Parser, state: LexMode) -> bool {
+    if at_command_start(p) {
+        return false;
+    }
+    if p.at(STRING) {
+        return true;
+    }
+    let first = p.current_text().chars().next().unwrap_or(' ');
+    let letter = first.is_ascii_alphabetic() || matches!(first, '_' | '.' | '$' | '\\');
+    match state {
+        LexMode::Expression => (p.at(IDENT) && letter) || p.at_any(&[L_BRACK, R_BRACK]),
+        _ => {
+            (p.at(IDENT) && letter)
+                || p.at(SLASH)
+                || (p.at(TILDE) && p.nth_joined(1) && LD_SCRIPT_NAME_TOKENS.contains(&p.nth(1)))
+        }
+    }
+}
+
 /// The `( files )` of `INPUT` and `GROUP`, which GNU ld lexes in its
 /// INPUTLIST state ([`LexMode::FileList`]) up to the `)` that closes it.
-fn file_list(p: &mut Parser) {
+fn file_list(p: &mut Parser, keyword: &str) {
     let m = p.start();
     p.bump(L_PAREN);
     let list = p.relex_until_close(LexMode::FileList);
-    args(p, FILE_NAME_TOKENS, false);
+    files(p, keyword);
     p.expect(R_PAREN);
     list.end(p);
     m.complete(p, ARG_LIST);
 }
 
-/// `( names )` as an `ARG_LIST`, where a name is made of the tokens of
-/// `names` written without spaces between them; see [`args`] for
-/// `commands`.
-fn arg_list(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
+/// `( names )` of `keyword` as an `ARG_LIST`, where GNU ld reads the names
+/// in `state` and takes what its [`ArgGrammar`] says. In the SCRIPT state,
+/// what ld skips is skipped; see [`skip_what_script_skips`].
+fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
     let m = p.start();
     p.bump(L_PAREN);
-    args(p, names, commands);
+    let mut check = ArgCheck::new(keyword);
+    let tokens = if state == LexMode::Expression {
+        EXTERN_NAME_TOKENS
+    } else {
+        LD_SCRIPT_NAME_TOKENS
+    };
+    loop {
+        let before = p.progress();
+        if state == LexMode::Script && skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
+        if p.at(COMMA) {
+            check.comma(p);
+            p.bump(COMMA);
+        } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
+            break;
+        } else if at_state_name_start(p, state) {
+            check.name(p);
+            let (string, rest, start) = (p.at(STRING), p.nth_rest(0), p.position());
+            let len = name(p, tokens);
+            // ld reads the `/` of a comment written right after a name as
+            // part of the name, and then what is in the comment: `x/` and
+            // `/` in `x/**/`; in its EXPRESSION state it stops at the `*`.
+            let cut = !string && rest.get(len..).is_some_and(|r| r.starts_with("/*"));
+            let more = state == LexMode::Expression
+                || matches!(check.grammar, ArgGrammar::One | ArgGrammar::Format);
+            if cut && more && !check.failed {
+                check.failed = true;
+                if let Some(range) = p.range_since(start) {
+                    p.error_at_range(
+                        "ld reads the `/` of a comment written right after a name as part of \
+                         the name, and the rest of the comment as more of the list; write a \
+                         space before `/*`",
+                        range,
+                    );
+                }
+            }
+        } else {
+            check.failed = true;
+            p.err_and_bump("expected a name");
+        }
+        p.ensure_progress(before);
+    }
+    check.end(p);
     p.expect(R_PAREN);
     m.complete(p, ARG_LIST);
 }
 
-/// The names in parentheses, up to `)`, where commas between them are
-/// optional (as in `INPUT` and `GROUP`) and `AS_NEEDED(...)` nests as a
-/// `COMMAND`. In a file list, `;`, `{` and `}` are taken in where a `)`
-/// closes the list after them; see [`file_list_goes_on`]. Where GNU ld
-/// reads the names in its SCRIPT state (`commands`), what it skips there
-/// is skipped; see [`skip_what_script_skips`].
-fn args(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
-    let files = p.lex_mode() == LexMode::FileList;
+/// The files of `keyword`, `INPUT`, `GROUP` or `AS_NEEDED`, up to `)`,
+/// with a comma between two or not, where `AS_NEEDED(...)` nests as a
+/// `COMMAND`. `;`, `{` and `}` are taken in where a `)` closes the list
+/// after them; see [`file_list_goes_on`].
+fn files(p: &mut Parser, keyword: &str) {
+    let mut check = ArgCheck::new(keyword);
     loop {
         let before = p.progress();
-        if commands && skip_what_script_skips(p) {
-            p.ensure_progress(before);
-            continue;
-        }
         if p.at_kw("AS_NEEDED") && p.nth(1) == L_PAREN {
+            check.name(p);
             if !p.enter() {
                 expr::skip_too_deep(p);
                 p.ensure_progress(before);
@@ -514,22 +731,30 @@ fn args(p: &mut Parser, names: &[SyntaxKind], commands: bool) {
             }
             let m = p.start();
             p.bump(IDENT);
-            arg_list(p, names, commands);
+            let args = p.start();
+            p.bump(L_PAREN);
+            files(p, "AS_NEEDED");
+            p.expect(R_PAREN);
+            args.complete(p, ARG_LIST);
             m.complete(p, COMMAND);
             p.leave();
         } else if at_name_start(p) {
-            name(p, names);
+            check.name(p);
+            name(p, FILE_NAME_TOKENS);
         } else if p.at(COMMA) {
+            check.comma(p);
             p.bump(COMMA);
-        } else if files && p.at_any(&[SEMICOLON, L_CURLY, R_CURLY]) && file_list_goes_on(p) {
+        } else if p.at_any(&[SEMICOLON, L_CURLY, R_CURLY]) && file_list_goes_on(p) {
             p.bump_any();
         } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
             break;
         } else {
+            check.failed = true;
             p.err_and_bump("expected a name");
         }
         p.ensure_progress(before);
     }
+    check.end(p);
 }
 
 /// How many tokens [`file_list_goes_on`] looks at.
@@ -573,15 +798,19 @@ fn at_name_start(p: &Parser) -> bool {
 
 /// `NAME`: a quoted string, or tokens of `names` written without spaces
 /// between them. Callers check [`at_name_start`] first.
-fn name(p: &mut Parser, names: &[SyntaxKind]) {
+/// Returns the length of its text.
+fn name(p: &mut Parser, names: &[SyntaxKind]) -> usize {
     let m = p.start();
+    let mut len = p.current_text().len();
     if !p.eat(STRING) {
         p.bump_any();
         while p.at_any(names) && p.at_joined() {
+            len += p.current_text().len();
             p.bump_any();
         }
     }
     m.complete(p, NAME);
+    len
 }
 
 /// `INCLUDE file`, where GNU ld reads `file` in `state` (see

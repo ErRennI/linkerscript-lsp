@@ -378,10 +378,9 @@ const COMMENTS_GLUED_TO_NAMES: &[(&str, &str, &[&str])] = &[
         "PROVIDE(x-1/*c*/ = 1);\n",
         &["x-1"],
     ),
-    ("ENTRY(_start/**/)", "ENTRY(_start/**/)\n", &[]),
     (
-        "OUTPUT_ARCH(i386:x86-64/*c*/)",
-        "OUTPUT_ARCH(i386:x86-64/*c*/)\n",
+        "SECTIONS { .text : { *(.text) } .data : { *(.data) } }\nNOCROSSREFS(.text/**/ .data)",
+        "SECTIONS {\n    .text : {\n        *(.text)\n    }\n    .data : {\n        *(.data)\n    }\n}\nNOCROSSREFS(.text/**/ .data)\n",
         &[],
     ),
     (
@@ -626,32 +625,26 @@ fn format_keeps_spacing_ld_reads_in_command_arguments() {
          GROUP(b.o , b.o)\n\
          INPUT(AS_NEEDED(b.o , b.o))\n\
          REGION_ALIAS(R2 , R1)\n\
-         REGION_ALIAS(R2,R1)\n\
-         OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)\n\
+         REGION_ALIAS(R2 ,R1)\n\
+         OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64 ,elf64-x86-64)\n\
          OUTPUT_ARCH(i386:x86-64 )\n\
-         TARGET(binary , elf)\n\
-         SEARCH_DIR(/a , /b)\n\
-         OUTPUT(a.out , b)\n\
-         STARTUP(crt0.o , x)\n\
-         MAP(a.map , b)\n\
+         NOCROSSREFS(.a , .b)\n\
+         NOCROSSREFS(.a, .b)\n\
          ENTRY( main )\n\
-         OUTPUT_FORMAT( \"a\" ,\"b\" )\n",
+         OUTPUT_FORMAT( \"a\" ,\"b\",\"c\" )\n",
         expect![[r#"
             INPUT(b.o , c.o)
             INPUT(b.o,c.o)
             GROUP(b.o , b.o)
             INPUT(AS_NEEDED(b.o , b.o))
             REGION_ALIAS(R2 , R1)
-            REGION_ALIAS(R2,R1)
-            OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)
+            REGION_ALIAS(R2 ,R1)
+            OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64 ,elf64-x86-64)
             OUTPUT_ARCH(i386:x86-64)
-            TARGET(binary , elf)
-            SEARCH_DIR(/a , /b)
-            OUTPUT(a.out , b)
-            STARTUP(crt0.o , x)
-            MAP(a.map , b)
+            NOCROSSREFS(.a , .b)
+            NOCROSSREFS(.a, .b)
             ENTRY(main)
-            OUTPUT_FORMAT("a", "b")
+            OUTPUT_FORMAT("a", "b", "c")
         "#]],
     );
 }
