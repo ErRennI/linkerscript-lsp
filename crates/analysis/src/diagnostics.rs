@@ -2741,6 +2741,12 @@ const EVAL_TIME_BUDGET: usize = 1 << 16;
 /// attribute of an output section that ld uses only for some inputs (see
 /// [`evaluated_by_ld`]), that is a Warning. ld works out the `AT(...)` and
 /// `FLAGS(...)` of a segment without stopping at a division.
+///
+/// A `DEFINED(y)` is 0 where ld evaluates it unless something defines `y`
+/// before: an input file or a `--defsym` given before the script, or the
+/// script. So a divisor that is 0 where every `DEFINED(...)` is 0 is a
+/// Warning too, where the script assigns none of their names (and
+/// includes no file, which may).
 fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut Vec<Diagnostic>) {
     let green = expr.green();
     let pages = |name: &str| -> Vec<u64> {
@@ -2755,24 +2761,65 @@ fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut V
     if nodes.saturating_mul(max.len() * common.len()) > EVAL_TIME_BUDGET {
         return;
     }
-    // The divisions by 0 for every page size.
-    let mut zero: Option<Vec<(TextRange, SyntaxKind)>> = None;
-    for &max in &max {
-        for &common in &common {
-            let mut found = Vec::new();
-            fold_by(expr, |node, operands| {
-                eval_time_value(node, operands, (max, common), &mut found)
-            });
-            zero = Some(match zero {
-                None => found,
-                Some(before) => before.into_iter().filter(|d| found.contains(d)).collect(),
-            });
-            if zero.as_ref().is_some_and(Vec::is_empty) {
-                return;
+    // The divisions by 0 for every page size, where `DEFINED(...)` is
+    // `defined`.
+    let zero_for = |defined: Option<u64>| {
+        let mut zero: Option<Vec<(TextRange, SyntaxKind)>> = None;
+        for &max in &max {
+            for &common in &common {
+                let mut found = Vec::new();
+                fold_by(expr, |node, operands| {
+                    eval_time_value(node, operands, (max, common, defined), &mut found)
+                });
+                zero = Some(match zero {
+                    None => found,
+                    Some(before) => before.into_iter().filter(|d| found.contains(d)).collect(),
+                });
+                if zero.as_ref().is_some_and(Vec::is_empty) {
+                    return Vec::new();
+                }
             }
         }
+        zero.unwrap_or_default()
+    };
+    let whatever = zero_for(None);
+    let defined = green_names_constant(&green, "DEFINED")
+        .then(|| defined_names(expr))
+        .filter(|names| !names.is_empty() && !script_may_define(expr, names));
+    if let Some(names) = &defined {
+        let mut unless_defined = zero_for(Some(0));
+        unless_defined.retain(|d| !whatever.contains(d));
+        let names = names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        for (range, op) in unless_defined {
+            let Some(division) = covering_node(expr, range) else {
+                continue;
+            };
+            if in_segment_attribute(&division) {
+                continue;
+            }
+            let op = if op == SyntaxKind::PERCENT { "%" } else { "/" };
+            let when = match evaluated_by_ld(&division) {
+                (Evaluated::Never, _) => continue,
+                (Evaluated::Maybe, "") => " if it evaluates this".to_string(),
+                (_, when) => format!(" where it evaluates this{when}"),
+            };
+            out.push(Diagnostic {
+                range,
+                severity: Severity::Warning,
+                code: "constant-division",
+                message: format!(
+                    "the divisor is 0 unless {names} is defined before this, by an input \
+                     file or a `--defsym` given before the script: GNU ld stops with \
+                     \"{op} by zero\"{when}"
+                ),
+            });
+        }
     }
-    for (range, op) in zero.unwrap_or_default() {
+    for (range, op) in whatever {
         if parse_time.iter().any(|d| d.range.start() == range.start()) {
             continue;
         }
@@ -2810,6 +2857,44 @@ fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut V
     }
 }
 
+/// The names in the `DEFINED(...)` calls of `expr`.
+fn defined_names(expr: &SyntaxNode) -> Vec<String> {
+    let mut names: Vec<String> = expr
+        .descendants()
+        .filter_map(CallExpr::cast)
+        .filter(|call| call.func_name() == "DEFINED")
+        .filter_map(|call| call.args().next())
+        .map(|arg| {
+            arg.syntax()
+                .text()
+                .to_string()
+                .trim_matches('"')
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether the file of `expr` may define one of `names`: it assigns one
+/// of them, also in a `PROVIDE`, or includes a file, which may.
+fn script_may_define(expr: &SyntaxNode, names: &[String]) -> bool {
+    let Some(root) = expr.ancestors().last() else {
+        return true;
+    };
+    root.descendants().any(|n| match n.kind() {
+        SyntaxKind::INCLUDE_CMD => true,
+        SyntaxKind::ASSIGNMENT => syntax::ast::Assignment::cast(n)
+            .and_then(|a| a.target())
+            .is_some_and(|t| {
+                let text = t.syntax().text().to_string();
+                names.iter().any(|name| *name == text.trim_matches('"'))
+            }),
+        _ => false,
+    })
+}
+
 /// The node of `expr` that covers `range`, the smallest.
 fn covering_node(expr: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
     match expr.covering_element(range) {
@@ -2839,7 +2924,7 @@ fn in_segment_attribute(node: &SyntaxNode) -> bool {
 fn eval_time_value(
     node: &SyntaxNode,
     operands: &[Option<u64>],
-    pages: (u64, u64),
+    (max_page, common_page, defined): (u64, u64, Option<u64>),
     zero: &mut Vec<(TextRange, SyntaxKind)>,
 ) -> Option<u64> {
     use SyntaxKind::*;
@@ -2885,11 +2970,12 @@ fn eval_time_value(
                         .children()
                         .find(|c| c.kind() == NAME_REF)?;
                     match arg.text().to_string().as_str() {
-                        "MAXPAGESIZE" => Some(pages.0),
-                        "COMMONPAGESIZE" => Some(pages.1),
+                        "MAXPAGESIZE" => Some(max_page),
+                        "COMMONPAGESIZE" => Some(common_page),
                         _ => None,
                     }
                 }
+                ("DEFINED", _) => defined,
                 _ => parse_time_value(node, operands, &mut Vec::new()),
             }
         }

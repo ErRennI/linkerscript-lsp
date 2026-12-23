@@ -2376,8 +2376,53 @@ fn divisions_by_zero_that_ld_meets_as_it_evaluates() {
         // 0 only for a page size below 0x1000, which `-z max-page-size`
         // may set.
         "x = 1 / (CONSTANT(MAXPAGESIZE) / 0x1000);\n",
-        "x = 1 / DEFINED(y);\n",
         "PHDRS { p PT_LOAD FLAGS(1 / ABSOLUTE(0)) AT(y / 0); }\nSECTIONS { .t : { *(.t) } :p }\n",
+    ] {
+        assert!(
+            !diags(text).iter().any(|d| d.code == "constant-division"),
+            "{text:?}: {:?}",
+            diags(text)
+        );
+    }
+}
+
+/// `DEFINED(y)` is 0 where GNU ld evaluates it unless something defines
+/// `y` before: an input file named before the script, a `--defsym` before
+/// it, or the script (ld 2.42 links `x = 1 / DEFINED(y);` with `t.o -T`
+/// where `t.o` defines `y`, or with `--defsym y=1 -T`, and stops with "/
+/// by zero" with `-T script t.o`). So a divisor that is 0 where every
+/// `DEFINED(...)` is 0 is a Warning, where the script defines none of
+/// their names; where it does, the order decides, which the server does
+/// not follow (probe linkfail_division_by_defined).
+#[test]
+fn divisions_by_defined_symbols_are_warnings() {
+    for (text, covered) in [
+        ("x = 1 / DEFINED(y);\n", "/ DEFINED(y)"),
+        (
+            "x = 1 % (DEFINED(a) + DEFINED(b));\n",
+            "% (DEFINED(a) + DEFINED(b))",
+        ),
+        (
+            "SECTIONS { .text : { *(.text) LONG(4 / DEFINED(y)) } }\n",
+            "/ DEFINED(y)",
+        ),
+        ("x = 1 / (DEFINED(y) * 4 + 0);\n", "/ (DEFINED(y) * 4 + 0)"),
+    ] {
+        let (d, found) = only(text, "constant-division");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Warning, covered),
+            "{text:?}"
+        );
+        assert!(d.message.contains("unless"), "{}", d.message);
+    }
+    for text in [
+        "y = 1;\nx = 1 / DEFINED(y);\n",
+        "x = 1 / DEFINED(y);\nPROVIDE(y = 1);\n",
+        "x = 1 / !DEFINED(y);\n",
+        "x = 1 / (DEFINED(y) + 1);\n",
+        "x = 0 ? 1 / DEFINED(y) : 1;\n",
+        "INCLUDE other.ld\nx = 1 / DEFINED(y);\n",
     ] {
         assert!(
             !diags(text).iter().any(|d| d.code == "constant-division"),
