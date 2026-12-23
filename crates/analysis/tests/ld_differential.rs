@@ -252,3 +252,256 @@ fn probes_report_their_expected_code() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A script that nests `n` levels of a construct, each on a line of its
+/// own, so that ld's message names the level it stops at.
+type Nesting = fn(usize) -> String;
+
+const SECTIONS: &str = "SECTIONS { .text : { *(.text) } }\n";
+
+/// Constructs that nest, and the most levels of each that GNU ld 2.42
+/// reads: one more makes its parser run out of stack ("memory
+/// exhausted"). These are the probes of both sides of each boundary,
+/// generated, as they are large.
+const NESTINGS: &[(&str, Nesting, usize)] = &[
+    (
+        "?: chain",
+        |n| format!("{SECTIONS}c = 1;\na = {}0;\n", "c ? 1 :\n".repeat(n)),
+        2_497,
+    ),
+    (
+        "? branches",
+        |n| {
+            format!(
+                "{SECTIONS}c = 1;\na = {}c{};\n",
+                "c ?\n".repeat(n),
+                " : c".repeat(n)
+            )
+        },
+        4_994,
+    ),
+    (
+        "calls",
+        |n| {
+            format!(
+                "{SECTIONS}a = {}1{};\n",
+                "ABSOLUTE(\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        4_995,
+    ),
+    (
+        "second arguments",
+        |n| {
+            format!(
+                "{SECTIONS}a = {}1{};\n",
+                "MAX(1,\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        2_497,
+    ),
+    (
+        "segment starts",
+        |n| {
+            format!(
+                "{SECTIONS}a = {}1{};\n",
+                "SEGMENT_START(text ,\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        1_665,
+    ),
+    (
+        "in a body",
+        |n| {
+            format!(
+                "c = 1;\nSECTIONS {{ .text : {{ *(.text) a = {}0; }} }}\n",
+                "c ? 1 :\n".repeat(n)
+            )
+        },
+        2_494,
+    ),
+    (
+        "in a fill",
+        |n| {
+            format!(
+                "c = 1;\nSECTIONS {{ .text : {{ *(.text) }} = {}0 }}\n",
+                "c ? 1 :\n".repeat(n)
+            )
+        },
+        2_493,
+    ),
+    (
+        "in a memory region",
+        |n| {
+            format!("MEMORY {{ Q : ORIGIN = 0, LENGTH = 1M\nR : ORIGIN = {}1{}, LENGTH = 1M }}\n{SECTIONS}", "ABSOLUTE(\n".repeat(n), ")".repeat(n))
+        },
+        4_991,
+    ),
+    (
+        "in a segment",
+        |n| {
+            format!("PHDRS {{ t PT_LOAD FILEHDR AT(0) FLAGS({}1{}); }}\nSECTIONS {{ .text : {{ *(.text) }} :t }}\n", "ABSOLUTE(\n".repeat(n), ")".repeat(n))
+        },
+        4_989,
+    ),
+    (
+        "extern blocks",
+        |n| {
+            format!(
+                "{SECTIONS}VERSION {{ v {{ global: {}x;{} }}; }}\n",
+                "extern \"C++\" {\n".repeat(n),
+                " };".repeat(n)
+            )
+        },
+        2_496,
+    ),
+    (
+        "extern blocks of an anonymous node",
+        |n| {
+            format!(
+                "{SECTIONS}VERSION {{ {{ {}x;{} }}; }}\n",
+                "extern \"C++\" {\n".repeat(n),
+                " };".repeat(n)
+            )
+        },
+        2_497,
+    ),
+    (
+        "extern blocks after patterns",
+        |n| {
+            format!(
+                "{SECTIONS}VERSION {{ v {{ {}x;{} }}; }}\n",
+                "a; extern \"C++\" {\n".repeat(n),
+                " };".repeat(n)
+            )
+        },
+        1_664,
+    ),
+    (
+        "AS_NEEDED in INPUT",
+        |n| {
+            format!(
+                "{SECTIONS}INPUT({}t.o{})\n",
+                "AS_NEEDED(\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        3_330,
+    ),
+    (
+        "AS_NEEDED in GROUP",
+        |n| {
+            format!(
+                "{SECTIONS}GROUP({}t.o{})\n",
+                "AS_NEEDED(\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        3_329,
+    ),
+    (
+        "AS_NEEDED after files",
+        |n| {
+            format!(
+                "{SECTIONS}GROUP({}t.o{})\n",
+                "t.o AS_NEEDED(\n".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        2_497,
+    ),
+    (
+        "NOCROSSREFS",
+        |n| {
+            format!(
+                "SECTIONS {{ .text : {{ *(.text) }} .a : {{ *(.a) }} }}\nNOCROSSREFS({})\n",
+                ".a\n".repeat(n)
+            )
+        },
+        9_992,
+    ),
+    (
+        "segment qualifiers",
+        |n| {
+            format!(
+                "PHDRS {{ t PT_LOAD {}; }}\nSECTIONS {{ .text : {{ *(.text) }} :t }}\n",
+                "FILEHDR\n".repeat(n)
+            )
+        },
+        4_994,
+    ),
+];
+
+/// The line of the first Error "parser-stack" of `text`, if any.
+fn parser_stack_line(text: &str) -> Option<usize> {
+    let text = text.to_string();
+    std::thread::Builder::new()
+        .stack_size(analysis::ANALYSIS_STACK_SIZE)
+        .spawn(move || {
+            let mut an = Analysis::default();
+            let file = an.set_file("/probe/deep.ld".into(), text.clone());
+            let found = diagnostics(&an, file);
+            found
+                .iter()
+                .find(|d| d.code == "parser-stack" && d.severity == Severity::Error)
+                .map(|d| text[..usize::from(d.range.start())].matches('\n').count() + 1)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn parser_stack_runs_out_where_lds_does() {
+    let ld = gnu_ld_available();
+    let work = WorkDir(std::env::temp_dir().join(format!("ld-stack-{}", std::process::id())));
+    fs::create_dir_all(&work.0).unwrap();
+    let object = work.0.join("t.o");
+    let ld = ld && assemble(&object);
+    if !ld {
+        eprintln!("GNU ld or `as` is missing: only the server's side is checked");
+    }
+    let mut failures = Vec::new();
+    for &(what, nesting, most) in NESTINGS {
+        for n in [most, most + 1] {
+            let text = nesting(n);
+            let ours = parser_stack_line(&text);
+            let theirs = ld.then(|| {
+                let script = work.0.join("deep.ld");
+                fs::write(&script, &text).unwrap();
+                let run = Command::new("ld")
+                    .current_dir(&work.0)
+                    .arg("-T")
+                    .arg(&script)
+                    .arg(&object)
+                    .arg("-o")
+                    .arg(work.0.join("a.out"))
+                    .output()
+                    .expect("ld runs");
+                let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+                stderr.lines().find_map(|l| {
+                    let (_, rest) = l.split_once("deep.ld:")?;
+                    let (line, message) = rest.split_once(':')?;
+                    (message.trim() == "memory exhausted").then(|| line.parse::<usize>().ok())?
+                })
+            });
+            let expected = (n > most).then_some(());
+            if ours.map(|_| ()) != expected {
+                failures.push(format!(
+                    "{what}, {n} levels: the server's error at {ours:?}"
+                ));
+            }
+            if let Some(theirs) = theirs {
+                if theirs != ours {
+                    failures.push(format!(
+                        "{what}, {n} levels: ld stops at line {theirs:?}, the server at {ours:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

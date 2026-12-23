@@ -119,30 +119,49 @@ fn long_sum_of_names() {
     });
 }
 
+/// The offset of link `k` (from 1) of a `?:` chain of `c ? 1 : ` links
+/// in `text`.
+fn link(text: &str, k: usize) -> TextSize {
+    let start = text.find("c ? 1 : ").unwrap() + (k - 1) * "c ? 1 : ".len();
+    TextSize::try_from(start).unwrap()
+}
+
 #[test]
 fn long_ternary_chain() {
     // The longest chain the parser takes: each link nests one level deeper
     // in the tree. GNU ld 2.42 links chains of up to 2 497 links, with x = 0
     // (checked with nm), and stops with "memory exhausted" on longer ones,
-    // which get no error here up to 5 000 links.
+    // at the condition of link 2 499 here.
     let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(5_000)));
     every_feature(text.clone(), 8, move |an, file| {
-        assert_eq!(diagnostics(an, file), []);
+        let d = diagnostics(an, file);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].code, "parser-stack");
+        assert_eq!(d[0].range.start(), link(&text, 2_499));
         assert_eq!(format(an, file).as_deref(), Some(text.as_str()));
         assert_eq!(value_of(an, file, "x"), Some(0));
+    });
+    let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(2_497)));
+    every_feature(text, 4, |an, file| {
+        assert_eq!(diagnostics(an, file), []);
     });
 }
 
 #[test]
 fn long_ternary_chains_of_undefined_names() {
     // Every use of `c` gets its warning, each found without a walk up the
-    // chain, as no `DEFINED(c)` can guard it.
+    // chain, as no `DEFINED(c)` can guard it; the chain is too long for
+    // GNU ld's parser.
     let links = 5_000;
     let text = script(&format!("x = {}0;", "c ? 1 : ".repeat(links)));
     every_feature(text, 4, move |an, file| {
-        let warnings = diagnostics(an, file);
+        let (warnings, errors): (Vec<_>, Vec<_>) = diagnostics(an, file)
+            .into_iter()
+            .partition(|d| d.severity == Severity::Warning);
         assert_eq!(warnings.len(), links);
         assert!(warnings.iter().all(|d| d.code == "undefined-symbol"));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "parser-stack");
     });
     // Those guarded by `DEFINED(c)` get none.
     let text = script(&format!("x = {}0;", "DEFINED(c) ? c : ".repeat(1_000)));
@@ -152,19 +171,21 @@ fn long_ternary_chains_of_undefined_names() {
 }
 
 /// Runs every feature on a `?:` chain of `links` links, with a hover on
-/// the use of its value, then checks that the one Error is the nesting
-/// limit's.
+/// the use of its value, then checks that the Errors are GNU ld's, where
+/// its parser runs out of stack, and the nesting limit's.
 fn ternary_chain_past_the_cap(links: usize) {
     let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(links)));
     let use_of_x = TextSize::try_from(text.find("y = x").unwrap() + 4).unwrap();
-    every_feature(text, 4, move |an, file| {
+    every_feature(text.clone(), 4, move |an, file| {
         let _ = hover(an, file, use_of_x);
         let errors: Vec<_> = diagnostics(an, file)
             .into_iter()
             .filter(|d| d.severity == Severity::Error)
             .collect();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].message, "nesting is too deep");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0].code, "parser-stack");
+        assert_eq!(errors[0].range.start(), link(&text, 2_499));
+        assert_eq!(errors[1].message, "nesting is too deep");
     });
 }
 

@@ -21,7 +21,9 @@ use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange, TextSi
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
 use crate::model::defining_node;
-use crate::{eval, parse_number, Analysis, Def, DefKind, FileId, FragmentKind, Model, Ref};
+use crate::{
+    eval, ld_stack, parse_number, Analysis, Def, DefKind, FileId, FragmentKind, Model, Ref,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Severity {
@@ -66,6 +68,16 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     }
     out.extend(include_cycles(an, file));
     out.extend(include_depth(an, file));
+    if let Some(range) = ld_stack::overflow(&root) {
+        out.push(Diagnostic {
+            range,
+            severity: Severity::Error,
+            code: "parser-stack",
+            message: "GNU ld's parser runs out of stack here: it holds 10 000 states at most, \
+                      and the nesting this far takes more; ld stops with \"memory exhausted\""
+                .to_string(),
+        });
+    }
     for (range, path) in an.unresolved_includes(file) {
         out.push(Diagnostic {
             range,

@@ -326,8 +326,14 @@ fn deep_expression_diagnostics_budget() {
                 };
                 let (an, file) = load();
                 let found = diagnostics(&an, file);
+                // And one Error: GNU ld's parser runs out of stack in a
+                // chain of more than 2 497 links.
+                let (errors, found): (Vec<_>, Vec<_>) = found
+                    .into_iter()
+                    .partition(|d| d.severity == Severity::Error);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].code, "parser-stack");
                 assert_eq!(found.len(), warnings);
-                assert!(found.iter().all(|d| d.severity == Severity::Warning));
                 // Dropped after the timing, on the large stack: dropping a
                 // tree recurses as deep as it nests.
                 let mut done = vec![an];

@@ -12,6 +12,7 @@ mod format;
 mod hover;
 mod inlay;
 pub mod known_symbols;
+mod ld_stack;
 mod model;
 mod navigation;
 mod semantic_tokens;
