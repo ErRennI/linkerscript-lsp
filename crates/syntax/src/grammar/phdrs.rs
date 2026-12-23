@@ -32,7 +32,7 @@ pub(super) fn block(p: &mut Parser) {
 fn phdr(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
-    keyword_as_name(p, super::ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+    keyword_as_name(p, |p| super::ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
         script_name(p);
     }

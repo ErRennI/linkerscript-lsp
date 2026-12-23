@@ -72,6 +72,7 @@ const TOP_LEVEL: &[(&str, Cmd)] = &[
 /// state, where it reads commands and the names in them, so that none of
 /// them is a name there: `AT = 1;`, `l = 0x100;` and `ENTRY(NEXT)` are
 /// syntax errors for ld. (Each was probed as `WORD = 1;`.)
+/// Sorted, for [`keyword_as_name`].
 pub(crate) const SCRIPT_KEYWORDS: &[&str] = &[
     "ABSOLUTE",
     "ADDR",
@@ -146,6 +147,7 @@ pub(crate) const SCRIPT_KEYWORDS: &[&str] = &[
 /// syntax errors for ld. (Each was probed as `x = WORD;`.) Where ld wants
 /// a name there, as the message of `ASSERT` and the names of `EXTERN`,
 /// `SIZEOF_HEADERS` is none either.
+/// Sorted, for [`keyword_as_name`].
 pub(crate) const EXPRESSION_KEYWORDS: &[&str] = &[
     "ABSOLUTE",
     "ADDR",
@@ -192,6 +194,7 @@ pub(crate) const EXPRESSION_KEYWORDS: &[&str] = &[
 /// The words that ld's lexer returns as keywords in its WILD state, where
 /// it reads section bodies: `KEEP = 1;` there is a syntax error for ld.
 /// (Each was probed as `WORD = 1;` in a body.)
+/// Sorted, for [`keyword_as_name`].
 pub(crate) const WILD_KEYWORDS: &[&str] = &[
     "ASCIZ",
     "ASSERT",
@@ -220,10 +223,22 @@ pub(crate) const WILD_KEYWORDS: &[&str] = &[
     "SQUAD",
 ];
 
-/// Reports a name of the next `len` tokens that is a word of `keywords`
-/// alone, which GNU ld reads as that keyword, where it wants a name.
-pub(crate) fn keyword_as_name(p: &mut Parser, len: usize, keywords: &[&str]) {
-    if len == 1 && p.at(IDENT) && keywords.contains(&p.current_text()) {
+/// Reports a name of the next `len(p)` tokens that is a word of `keywords`
+/// alone, which GNU ld reads as that keyword, where it wants a name. The
+/// length is worked out only for a keyword. `keywords` is sorted, as the
+/// lists of keywords here are (see the test `keyword_lists_are_sorted`).
+pub(crate) fn keyword_as_name(
+    p: &mut Parser,
+    len: impl FnOnce(&Parser) -> usize,
+    keywords: &[&str],
+) {
+    // Every keyword starts with a letter; most names, such as `_end` or
+    // `.text`, do not, and need no search of the list.
+    let keyword = p.at(IDENT) && {
+        let text = p.current_text();
+        text.starts_with(|c: char| c.is_ascii_alphabetic()) && keywords.binary_search(&text).is_ok()
+    };
+    if keyword && len(p) == 1 {
         let word = p.current_text();
         p.error_at_current(&format!(
             "`{word}` is a keyword for GNU ld here, not a name; quote it to use it as a name"
@@ -450,28 +465,31 @@ fn top_level_cmd_named(word: &str) -> Option<Cmd> {
 /// `(` if it takes one. Requiring the opener keeps names such as
 /// `INPUT(TARGET)` from being mistaken for commands during recovery.
 pub(crate) fn at_command_start(p: &Parser) -> bool {
+    // Most words are no keyword, and need no look at the next token.
+    let Some(cmd) = top_level_cmd(p) else {
+        return false;
+    };
     // `HIDDEN = 5;` is an assignment to a symbol that happens to be named
     // like a keyword.
     if ASSIGN_OPS.contains(&p.nth(1)) {
         return false;
     }
-    match top_level_cmd(p) {
-        None => false,
-        Some(Cmd::Block(_)) => opener_follows(p, L_CURLY),
+    match cmd {
+        Cmd::Block(_) => opener_follows(p, L_CURLY),
         // In a section body, GNU ld's WILD state reads `PROVIDE`,
         // `PROVIDE_HIDDEN` and `HIDDEN` as keywords wherever its name ends
         // with them, also with no `(` after them (a syntax error); the
         // names of other commands are names of files there.
-        Some(Cmd::Provide) if p.in_section_body() => {
+        Cmd::Provide if p.in_section_body() => {
             wild_name_len(p.nth_rest(0)) == p.current_text().len()
         }
-        Some(Cmd::Paren | Cmd::RegionAlias | Cmd::Provide) => opener_follows(p, L_PAREN),
+        Cmd::Paren | Cmd::RegionAlias | Cmd::Provide => opener_follows(p, L_PAREN),
         // ld reads the `(` of `ASSERT` in its EXPRESSION state.
-        Some(Cmd::Assert) => p.nth(1) == L_PAREN,
+        Cmd::Assert => p.nth(1) == L_PAREN,
         // Without an opener, a keyword in an argument list such as
         // `EXTERN(INCLUDE)` is only a name; it starts a command unless
         // the list ends or goes on right after it.
-        Some(Cmd::Bare | Cmd::Include | Cmd::Insert) => !matches!(p.nth(1), R_PAREN | COMMA),
+        Cmd::Bare | Cmd::Include | Cmd::Insert => !matches!(p.nth(1), R_PAREN | COMMA),
     }
 }
 
@@ -864,7 +882,7 @@ fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
             if state == LexMode::Expression {
                 expr::expression_keyword_as_name(p);
             } else {
-                keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+                keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
             }
             let (string, rest, start) = (p.at(STRING), p.nth_rest(0), p.position());
             let len = name(p, tokens);
@@ -1034,7 +1052,7 @@ fn insert_cmd(p: &mut Parser) {
         skip_what_script_skips(p);
         if at_name_start(p) {
             number_as_name(p);
-            keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+            keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
             name(p, NAME_TOKENS);
         } else {
             p.error("expected an output section name");
@@ -1195,4 +1213,19 @@ fn block_command(p: &mut Parser, kind: SyntaxKind) {
         p.error("expected `{`");
     }
     m.complete(p, kind);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keyword_lists_are_sorted() {
+        // `keyword_as_name` looks words up in them with a binary search.
+        for list in [
+            super::SCRIPT_KEYWORDS,
+            super::EXPRESSION_KEYWORDS,
+            super::WILD_KEYWORDS,
+        ] {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
+        }
+    }
 }

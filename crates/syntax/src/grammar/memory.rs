@@ -73,7 +73,7 @@ fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
     let mut glued = false;
-    keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+    keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
         let ld = ld_script_name_len(p, 0);
         let short = script_name_len(p, 0);

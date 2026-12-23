@@ -218,6 +218,11 @@ fn continues_glob(before: Before, after: &str) -> bool {
 /// Lexes one token at the start of `rest` (which must be non-empty), right
 /// after the tokens `before`, in `mode`. Returns its kind and byte length,
 /// and updates `before` to include it.
+///
+/// It runs for every token, and the compiler does not inline it into the
+/// parser's `Lexer::lex_next` by itself since grammar helpers that look
+/// past skipped characters call it too.
+#[inline(always)]
 pub(crate) fn next_token(rest: &str, before: &mut Before, mode: LexMode) -> (SyntaxKind, usize) {
     let (kind, len, in_name) = match mode {
         LexMode::Script => {

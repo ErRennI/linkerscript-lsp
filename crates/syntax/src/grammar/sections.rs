@@ -492,7 +492,7 @@ fn output_section(p: &mut Parser) {
 /// name is read as meant.
 fn section_name(p: &mut Parser, overlay: bool) {
     let m = p.start();
-    keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
+    keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
         let mut short = 1;
         while SECTION_NAME_TOKENS.contains(&p.nth(short)) && p.nth_joined(short) {
@@ -786,7 +786,7 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
         ld_script_name_len(p, 0)
     };
     if at_name && (!at_section_line(p) || section_header_after(p, len, false)) {
-        keyword_as_name(p, len, SCRIPT_KEYWORDS);
+        keyword_as_name(p, |_| len, SCRIPT_KEYWORDS);
         let name = p.start();
         if !p.eat(STRING) {
             p.bump_any();
@@ -1469,7 +1469,7 @@ fn pattern(p: &mut Parser, kind: SyntaxKind) {
     // A keyword the text ends in, as `KEEP` being typed, has its error at
     // the end.
     if p.nth(1) != EOF {
-        keyword_as_name(p, pattern_len(p), WILD_KEYWORDS);
+        keyword_as_name(p, pattern_len, WILD_KEYWORDS);
     }
     let m = p.start();
     if !p.eat(STRING) {

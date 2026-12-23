@@ -115,7 +115,7 @@ pub(crate) fn target(p: &mut Parser, len: usize) {
     } else {
         super::SCRIPT_KEYWORDS
     };
-    super::keyword_as_name(p, len, keywords);
+    super::keyword_as_name(p, |_| len, keywords);
     let m = p.start();
     let dot = len <= 1 && p.at(IDENT) && p.current_text() == ".";
     for _ in 0..len.max(1) {
@@ -157,7 +157,7 @@ fn script_name_arg_ref(p: &mut Parser, segment: bool) {
         } else {
             short
         };
-        super::keyword_as_name(p, short, super::SCRIPT_KEYWORDS);
+        super::keyword_as_name(p, |_| short, super::SCRIPT_KEYWORDS);
         if let Some(comma) = (short..ld).find(|&n| p.nth(n) == COMMA) {
             super::glued_name_error(p, ld, comma, "a segment");
             script_name_ref(p);
@@ -248,11 +248,12 @@ pub(crate) fn assert_message(p: &mut Parser) {
 /// message of `ASSERT` or the name of `DEFINED`: one of
 /// [`super::EXPRESSION_KEYWORDS`], or `SIZEOF_HEADERS`.
 pub(crate) fn expression_keyword_as_name(p: &mut Parser) {
-    let alone = !(p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1)));
+    let alone =
+        |p: &Parser| usize::from(!(p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1))));
     if p.at_kw("SIZEOF_HEADERS") {
-        super::keyword_as_name(p, usize::from(alone), &["SIZEOF_HEADERS"]);
+        super::keyword_as_name(p, alone, &["SIZEOF_HEADERS"]);
     } else {
-        super::keyword_as_name(p, usize::from(alone), super::EXPRESSION_KEYWORDS);
+        super::keyword_as_name(p, alone, super::EXPRESSION_KEYWORDS);
     }
 }
 
@@ -467,9 +468,11 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
             } else {
                 // An expression that the text ends in, as `ALIGN` being
                 // typed, has its error at the end.
-                let alone = !(p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1)))
-                    && p.nth(1) != EOF;
-                super::keyword_as_name(p, usize::from(alone), super::EXPRESSION_KEYWORDS);
+                let alone = |p: &Parser| {
+                    let glued = p.nth_joined(1) && EXPRESSION_NAME_TOKENS.contains(&p.nth(1));
+                    usize::from(!glued && p.nth(1) != EOF)
+                };
+                super::keyword_as_name(p, alone, super::EXPRESSION_KEYWORDS);
                 name_ref(p)
             },
         ),
