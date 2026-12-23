@@ -1198,9 +1198,21 @@ fn a_colon_glued_to_a_section_address_is_part_of_it() {
         "SECTIONS { .t ALIGN(4): { } }",
         "SECTIONS { .t x (NOLOAD): { } }",
         "SECTIONS { .t \"x\": { } }",
+        // With the `:` of the section after it, the address is the symbol
+        // `x:` (ld: "non constant or forward reference address
+        // expression", unless an input defines `x:`).
+        "SECTIONS { .t x: : { } }",
+        "SECTIONS { .t x-1: (NOLOAD) : { } }",
     ] {
         assert_no_errors(text);
     }
+    let text = "SECTIONS { .t x: : { } }";
+    assert_eq!(
+        node_texts(text, SyntaxKind::NAME_REF),
+        ["x:"],
+        "{}",
+        debug_tree(text)
+    );
 }
 
 #[test]

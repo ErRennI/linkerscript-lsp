@@ -2716,6 +2716,9 @@ fn first_word_of_an_address_is_a_name_for_ld() {
         ("/b-2", "/b-2"),
         ("y/2+0x10", "y/2+0x10"),
         ("ba~se+0x10", "ba~se+0x10"),
+        // Before the `:` of the section (ld: "non constant or forward
+        // reference address expression").
+        ("base:", "base:"),
     ] {
         let text = format!("base = 0x100;\nSECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
         let (d, covered) = only(&text, "glued-operator");

@@ -566,7 +566,7 @@ fn address_glued_to_colon(p: &mut Parser) {
 /// to start with a letter, `_`, `.`, `$`, `/`, `\` or `~`; a number is a
 /// number, but for `$1000-2`, a name longer than the number `$1000`). A
 /// word with a `:` in it is an error, and stays as it is (see
-/// [`address_glued_to_colon`]).
+/// [`address_glued_to_colon`]), unless the `:` of the section follows it.
 fn first_word_of_address(p: &mut Parser) {
     if p.at(NUMBER) && p.current_text().starts_with(|c: char| c.is_ascii_digit()) {
         number_as_first_word(p);
@@ -587,6 +587,11 @@ fn first_word_of_address(p: &mut Parser) {
         return;
     }
     if (1..ld).any(|n| p.nth(n) == COLON) {
+        // With the `:` of the section after it, as in `.t x: : {`, the word
+        // is the address; without, an error (see `address_glued_to_colon`).
+        if section_header_follows(p, ld) {
+            p.script_name_at(ld);
+        }
         return;
     }
     if p.nth(ld) == L_PAREN && !at_section_type(p, ld) {
