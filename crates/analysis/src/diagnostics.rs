@@ -181,24 +181,41 @@ fn is_file_list(node: &SyntaxNode) -> bool {
             .is_some_and(|kw| matches!(kw.text(), "INPUT" | "GROUP"))
 }
 
-/// The warning for a pattern `node` that ends in a comma. GNU ld (2.42)
-/// reads a comma next to a name, as in `*(.text, .data)`, as part of the
-/// name, so that `.text,` is one pattern, which matches no `.text`
-/// sections; `.text` is then placed by no one. A file name pattern is
-/// glued the same way in an `EXCLUDE_FILE` list (the file is not
-/// excluded) and, if it has wildcard characters, before a section list
-/// (it matches no files); a plain name there, and in `INPUT` or `GROUP`,
-/// makes ld stop with "cannot find", which it says itself.
+/// The warning for a pattern `node` that ends in a comma, or that a comma
+/// is written right before. GNU ld (2.42) reads a comma next to a name, as
+/// in `*(.text, .data)` or `*(.text ,.data)`, as part of the name, so that
+/// `.text,` and `,.data` are patterns, which match no `.text` and `.data`
+/// sections; those are then placed by no one. (The parser leaves a comma
+/// before a name out of the pattern.) A file name pattern is glued the
+/// same way in an `EXCLUDE_FILE` list (the file is not excluded) and, if
+/// it has wildcard characters, before a section list (it matches no
+/// files); a plain name there, and in `INPUT` or `GROUP`, makes ld stop
+/// with "cannot find", which it says itself.
 fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
-    let comma = node
-        .last_token()
-        .filter(|t| t.kind() == SyntaxKind::COMMA)?;
     let first = node.first_token()?;
-    if first == comma || first.kind() == SyntaxKind::STRING {
+    if first.kind() == SyntaxKind::STRING {
         return None;
     }
-    let text = node.text().to_string();
-    let name = text.trim_end_matches(',');
+    let before = node
+        .prev_sibling_or_token()
+        .and_then(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::COMMA);
+    let after = node
+        .last_token()
+        .filter(|t| t.kind() == SyntaxKind::COMMA && *t != first);
+    let pattern = node.text().to_string();
+    let (range, text) = match before {
+        Some(comma) => (
+            TextRange::new(comma.text_range().start(), node.text_range().end()),
+            format!(",{pattern}"),
+        ),
+        None if after.is_some() => (node.text_range(), pattern.clone()),
+        None => return None,
+    };
+    let name = pattern.trim_end_matches(',');
+    if name.is_empty() {
+        return None;
+    }
     let (what, effect) = if node.kind() == SyntaxKind::SECTION_PATTERN {
         ("sections", "so that no such section is placed here")
     } else if node
@@ -212,7 +229,7 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
         return None;
     };
     Some(Diagnostic {
-        range: node.text_range(),
+        range,
         severity: Severity::Warning,
         code: "glued-comma",
         message: format!(

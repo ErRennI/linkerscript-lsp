@@ -1068,6 +1068,31 @@ fn glued_comma_warning() {
 }
 
 #[test]
+fn comma_glued_before_a_pattern() {
+    // GNU ld 2.42 reads `,.data` as one pattern: its map places no `.data`
+    // in `.foo` (probe accept_comma_before_pattern).
+    for (text, covered, name) in [
+        ("SECTIONS { .foo : { *(.text ,.data) } }", ",.data", ".data"),
+        ("SECTIONS { .foo : { *(.a ,.b, .c) } }", ",.b,", ".b"),
+        (
+            "SECTIONS { .o : { *(EXCLUDE_FILE(a.o ,b.o) .t) } }",
+            ",b.o",
+            "b.o",
+        ),
+    ] {
+        assert_codes(text, &["glued-comma"]);
+        let (d, got) = only(text, "glued-comma");
+        assert_eq!(got, covered, "{text}");
+        assert!(
+            d.message.contains(&format!("`{covered}`"))
+                && d.message.contains(&format!("no `{name}`")),
+            "{text}: {}",
+            d.message
+        );
+    }
+}
+
+#[test]
 fn glued_comma_in_every_pattern_context() {
     for (text, covered) in [
         ("SECTIONS { .o : { KEEP(*(.a, .b)) } }", ".a,"),
@@ -1084,8 +1109,8 @@ fn glued_comma_in_every_pattern_context() {
 #[test]
 fn glued_comma_spaced_is_silent() {
     assert_codes("SECTIONS { .foo : { *(.text .data) } }", &[]);
-    // A comma before a name is a separator for ld.
-    assert_codes("SECTIONS { .foo : { *(.text ,.data) } }", &[]);
+    // A comma alone is a name of its own for ld, which matches no section
+    // and leaves the names around it as they are.
     assert_codes("SECTIONS { .foo : { *(.text , .data) } }", &[]);
     // `INPUT(a.o, b.o)` is a link error in ld, not a misplacement.
     assert_codes("INPUT(a.o, b.o)", &[]);
