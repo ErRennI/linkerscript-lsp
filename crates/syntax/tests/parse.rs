@@ -1906,6 +1906,25 @@ fn names_after_section_bodies_go_on_as_ld_reads_them() {
     assert_eq!(node_texts(s, SyntaxKind::FILL_EXPR), ["=0x90"]);
 }
 
+/// A quoted symbol starts an address as a name does: GNU ld 2.42 places
+/// `.text` at `base - 2` and `.t` at `start` (probe
+/// accept_quoted_section_address).
+#[test]
+fn quoted_symbols_start_section_addresses() {
+    for (s, addr) in [
+        ("SECTIONS { .text \"base\"-2 : { *(.text) } }", "\"base\"-2"),
+        ("SECTIONS { .t \"start\" : { } }", "\"start\""),
+        ("SECTIONS { .t \"start\" (NOLOAD) : { } }", "\"start\""),
+        (
+            "SECTIONS { OVERLAY \"start\" : AT(0x8000) { .o { } } }",
+            "\"start\"",
+        ),
+    ] {
+        assert_no_errors(s);
+        assert_eq!(node_texts(s, SyntaxKind::SECTION_ADDR), [addr], "{s}");
+    }
+}
+
 #[test]
 fn output_section_parts() {
     let s = "SECTIONS { .data 0x100 (NOLOAD) : AT(_sidata) ALIGN(4) SUBALIGN(2) { } \

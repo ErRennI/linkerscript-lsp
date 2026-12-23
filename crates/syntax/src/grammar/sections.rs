@@ -501,8 +501,10 @@ fn section_name(p: &mut Parser, overlay: bool) {
     m.complete(p, NAME);
 }
 
+/// Whether an expression starts here, as the address of an output section
+/// or `OVERLAY`: a quoted name is a symbol there, as in `.t "start" : {`.
 fn at_expr_start(p: &Parser) -> bool {
-    p.at_any(&[IDENT, NUMBER, L_PAREN, MINUS, PLUS, BANG, TILDE])
+    p.at_any(&[IDENT, NUMBER, STRING, L_PAREN, MINUS, PLUS, BANG, TILDE])
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr
