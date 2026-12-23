@@ -686,6 +686,43 @@ fn assignment_and_assert_nodes() {
     assert!(has_node(&root, SyntaxKind::ASSERT_CMD));
 }
 
+/// GNU ld reads the message of `ASSERT(exp, message)` as one name of its
+/// EXPRESSION state, or a quoted string (`ASSERT '(' exp ',' NAME ')'`):
+/// `a/2` and `a~b` are messages, `a-b` and `1` syntax errors (probes
+/// accept_bare_assert_messages and reject_assert_message_expression).
+#[test]
+fn bare_assert_messages_are_one_name() {
+    for (text, message) in [
+        ("a = 1; ASSERT(1, a/2);", "a/2"),
+        ("ASSERT(1, stack_overflow)", "stack_overflow"),
+        ("x = ASSERT(1, a~b);", "a~b"),
+        ("SECTIONS { .t : { . = ASSERT(1, $x.y); } }", "$x.y"),
+        ("ASSERT(1, \"m\")", "\"m\""),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(
+            node_texts(text, SyntaxKind::LITERAL).last().unwrap(),
+            message
+        );
+        assert!(
+            !node_texts(text, SyntaxKind::NAME_REF).contains(&message.to_string()),
+            "{text:?}"
+        );
+    }
+    for text in [
+        "ASSERT(1, 1);",
+        "ASSERT(1, a-b);",
+        "ASSERT(1, a - b);",
+        "ASSERT(1, (a));",
+        "ASSERT(1, -a);",
+        "x = ASSERT(1, a+b);",
+        // ld reads `a/` and stops at the `*`.
+        "ASSERT(1, a/**/);",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+}
+
 #[test]
 fn block_commands_wrap_balanced_bodies() {
     for (text, kind) in [

@@ -60,15 +60,29 @@ pub(crate) fn infix_at(p: &Parser, n: usize) -> bool {
     infix_bp(p.nth(n)).is_some()
 }
 
-/// The message of `ASSERT(exp, message)`: a quoted one is a `LITERAL`,
-/// as it names no symbol.
+/// The message of `ASSERT(exp, message)`, as a `LITERAL`: it names no
+/// symbol. GNU ld reads it as one name of its EXPRESSION state (its grammar
+/// is `ASSERT '(' exp ',' NAME ')'`): a quoted string, or a name such as
+/// `stack_overflow` or `a/2` (see [`EXPRESSION_NAME_TOKENS`]). It stops
+/// with a syntax error at anything else, as at the `-` of `a-b`, which the
+/// parser reports where the `)` is expected.
 pub(crate) fn assert_message(p: &mut Parser) {
-    if p.at(STRING) {
-        let m = p.start();
-        p.bump(STRING);
-        m.complete(p, LITERAL);
-    } else {
-        expr(p);
+    let commands = p.lex_mode() == LexMode::Script;
+    if commands {
+        p.relex(LexMode::Expression);
+    }
+    let m = p.start();
+    if p.at(IDENT) {
+        p.bump(IDENT);
+        while p.at_any(EXPRESSION_NAME_TOKENS) && p.at_joined() {
+            p.bump_any();
+        }
+    } else if !p.eat(STRING) {
+        p.error("expected a message: a name or a quoted string");
+    }
+    m.complete(p, LITERAL);
+    if commands {
+        p.relex(LexMode::Script);
     }
 }
 

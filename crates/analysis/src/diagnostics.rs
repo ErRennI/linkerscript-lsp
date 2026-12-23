@@ -1093,6 +1093,13 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
 /// warning; the others are a syntax error for ld. Digits in names and
 /// patterns, such as `2ndfile.o`, are no numbers.
 fn number(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    // The message of `ASSERT`, such as `a/2x`, is a name for ld.
+    if node
+        .first_token()
+        .is_none_or(|t| t.kind() != SyntaxKind::NUMBER)
+    {
+        return;
+    }
     let tokens = node
         .children_with_tokens()
         .filter_map(|e| e.into_token())

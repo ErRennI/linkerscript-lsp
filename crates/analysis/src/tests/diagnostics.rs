@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
 use crate::test_utils::{fixture, multi_fixture};
-use crate::{diagnostics, Analysis, Diagnostic, FileId, FragmentKind, Severity};
+use crate::{
+    diagnostics, Analysis, Diagnostic, FileId, FragmentKind, Severity, TextRange, TextSize,
+};
 
 fn diags(text: &str) -> Vec<Diagnostic> {
     let (an, file, _) = fixture(text);
@@ -303,6 +305,26 @@ fn unclosed_quote_is_skipped_as_ld_skips_it() {
     let (d, covered) = only(text, "invalid-character");
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "\"");
+}
+
+#[test]
+fn bare_assert_messages_name_no_symbol() {
+    // GNU ld 2.42 links these: the message is one name, not an expression
+    // (probe accept_bare_assert_messages).
+    for text in [
+        "a = 1;\nASSERT(1, a/2);",
+        "ASSERT(1, stack_overflow);",
+        "a = 1;\nx = ASSERT(1, a/2x);",
+    ] {
+        assert_codes(text, &[]);
+        let (an, file, _) = crate::test_utils::fixture(text);
+        let actions = crate::code_actions(
+            &an,
+            file,
+            TextRange::up_to(TextSize::of(an.file_text(file))),
+        );
+        assert!(actions.is_empty(), "{text:?}: {actions:#?}");
+    }
 }
 
 #[test]
