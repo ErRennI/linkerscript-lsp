@@ -178,13 +178,14 @@ fn no_change_to_a_quoted_name_after_a_lone_quote() {
 #[test]
 fn a_name_ld_reads_as_a_number_gets_quotes() {
     // In an expression ld reads `ABH` as 0xab, and `$AB` as 0xab anywhere.
+    // (`ABX` would be the number 0xab too, no symbol.)
     assert_fix(
-        "ABH = 4; x = ABX;",
+        "ABH = 4; x = ABG;",
         "Change to `ABH`",
         "ABH = 4; x = \"ABH\";",
     );
     assert_fix(
-        "\"$AB\" = 4; x = $AC;",
+        "\"$AB\" = 4; x = $AG;",
         "Change to `$AB`",
         "\"$AB\" = 4; x = \"$AB\";",
     );
@@ -1303,7 +1304,7 @@ SECTIONS { .text : { *(.text) } :txt .data : { *(.data) *(.a) *(.b) } :text }
         &[],
     ),
     (
-        "//- /main.ld\nABH = 4;\nx = ABX;\n",
+        "//- /main.ld\nABH = 4;\nx = ABG;\n",
         &["Change to `ABH`"],
         &[Symbol("x", 4)],
     ),

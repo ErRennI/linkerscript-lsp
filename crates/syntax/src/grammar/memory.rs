@@ -2,7 +2,7 @@
 
 use super::{
     at_command_start, expr, glued_name_error, include_cmd, keyword_as_name, ld_script_name_len,
-    script_name, script_name_len, skip_what_script_skips, SCRIPT_KEYWORDS,
+    number_as_name, script_name, script_name_len, skip_what_script_skips, SCRIPT_KEYWORDS,
 };
 use crate::lexer::LexMode;
 use crate::parser::Parser;
@@ -47,6 +47,10 @@ pub(super) fn items(p: &mut Parser) {
                 true
             }
             STRING => {
+                region(p);
+                true
+            }
+            NUMBER if number_as_name(p) => {
                 region(p);
                 true
             }

@@ -250,10 +250,55 @@ fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
             return comment(rest);
         }
     }
-    if c.is_ascii_digit() || is_ident_start(c) {
+    if is_ident_start(c) {
+        return number_word(rest, is_file_name_char, false).unwrap_or_else(|| word(rest));
+    }
+    if c.is_ascii_digit() {
         return word(rest);
     }
     operator(rest).unwrap_or_else(|| invalid(rest, starts_token))
+}
+
+/// Whether GNU ld's EXPRESSION state reads the word at the start of
+/// `rest`, which starts with a character of [`is_ident_start`], as a
+/// number, as `ABh` or `$1f` (see [`number_word`]).
+pub(crate) fn is_expression_number(rest: &str) -> bool {
+    number_word(rest, is_symbol_char, true).is_some()
+}
+
+/// The number at the start of `rest`, which starts with a character of
+/// [`is_ident_start`],
+/// where GNU ld reads it as one: `$` and hexadecimal digits, and `K` or `M`
+/// (in either case), where it reads commands and expressions; with
+/// `suffixed`, in expressions, also hexadecimal digits and a base letter
+/// (`h`, `x`, `o`, `b` or `d`, in either case), as `ABh` and `bad`. Its
+/// lexer (`ldlex.l`) takes the longest match, and a number over a name as
+/// long: a number is one only where the name of characters `name_char`
+/// at the start of `rest` is no longer, so that `$AB/2` and `ABh/2` are
+/// names in expressions.
+fn number_word(
+    rest: &str,
+    name_char: impl Fn(char) -> bool,
+    suffixed: bool,
+) -> Option<(SyntaxKind, usize)> {
+    let hex = |text: &str| ascii_run(text, |c| c.is_ascii_hexdigit());
+    let dollar = rest.strip_prefix('$').map(hex).filter(|&n| n > 0).map(|n| {
+        let scaled = rest[1 + n..].starts_with(['K', 'k', 'M', 'm']);
+        1 + n + usize::from(scaled)
+    });
+    let suffix = || {
+        let digits = hex(rest);
+        let bytes = rest.as_bytes();
+        if bytes.get(digits).is_some_and(|b| b"hHxXoO".contains(b)) && digits > 0 {
+            return Some(digits + 1);
+        }
+        // `b` and `d` are hexadecimal digits too.
+        (2..=digits)
+            .rev()
+            .find(|&n| b"bBdD".contains(&bytes[n - 1]))
+    };
+    let len = dollar.or_else(|| suffixed.then(suffix).flatten())?;
+    (len == ascii_run(rest, name_char)).then_some((NUMBER, len))
 }
 
 /// A token of [`LexMode::Version`], as GNU ld's version script states read
@@ -265,6 +310,9 @@ fn version_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
         comment(rest)
     } else if rest.starts_with('/') {
         (ERROR, 1)
+    } else if rest.starts_with(is_ident_start) {
+        // No `$` starts a number there.
+        word(rest)
     } else {
         script_token(rest, before)
     }
@@ -297,7 +345,10 @@ fn expression_token(rest: &str, before: Before) -> (SyntaxKind, usize, bool) {
         return (kind, len, false);
     }
     if c.is_ascii_digit() || is_ident_start(c) {
-        let (kind, len) = word(rest);
+        let number = is_ident_start(c)
+            .then(|| number_word(rest, is_symbol_char, true))
+            .flatten();
+        let (kind, len) = number.unwrap_or_else(|| word(rest));
         return (kind, len, kind == IDENT);
     }
     // ld's EXPRESSION state has no `[` or `]`, which it skips with a

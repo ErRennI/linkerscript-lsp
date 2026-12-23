@@ -1297,6 +1297,22 @@ fn arg_count_is_not_reported_on_syntax_errors() {
     assert_codes("x = MAX(1, );\n", &["syntax"]);
 }
 
+/// In expressions GNU ld reads `ABh` and `$1f` as numbers, no symbols,
+/// and `bad` as the number 0 (probe accept_hex_words).
+#[test]
+fn hexadecimal_words_are_numbers_in_expressions() {
+    assert_codes(
+        "x = ABh + ABX + $1f + $10M + Dh;\nSECTIONS { .t $1000 : { } }\n",
+        &[],
+    );
+    let (d, covered) = only("x = bad;\n", "invalid-number");
+    assert_eq!((d.severity, covered.as_str()), (Severity::Warning, "bad"));
+    assert_codes(
+        "x = $AB/2 + ABh/2;\n",
+        &["glued-operator", "glued-operator"],
+    );
+}
+
 // unknown-constant
 
 /// GNU ld knows two names in `CONSTANT(...)`, and stops with "unknown

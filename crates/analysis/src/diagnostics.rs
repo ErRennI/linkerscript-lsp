@@ -1490,15 +1490,25 @@ fn number(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// The value that GNU ld (2.42) gives the number token `text`, which starts
-/// with a digit, if it reads the whole token as one number. Its lexer takes
-/// `digits` or `0x hexdigits`, optionally followed by `K` or `M`, and reads
-/// them with `strtoul` in base 0 (so a leading `0` means octal); and it
+/// The value that GNU ld (2.42) gives the number token `text` if it reads
+/// the whole token as one number. Its lexer takes `digits` or `0x
+/// hexdigits`, optionally followed by `K` or `M`, and reads them with
+/// `strtoul` in base 0 (so a leading `0` means octal); it takes `$
+/// hexdigits`, optionally followed by `K` or `M`, read in base 16; and it
 /// takes `hexdigits` followed by one of `h x o b d` (in either case), read
 /// with `strtoul` in the base of that letter. `strtoul` stops at the first
 /// digit that is invalid in the base, so `08` is 0, and gives the largest
 /// value on overflow; the scaling by `K` or `M` wraps.
 fn ld_number_value(text: &str) -> Option<u64> {
+    if let Some(hex) = text.strip_prefix('$') {
+        let (digits, scale) = match hex.as_bytes().last()? {
+            b'K' | b'k' => (&hex[..hex.len() - 1], 1 << 10),
+            b'M' | b'm' => (&hex[..hex.len() - 1], 1 << 20),
+            _ => (hex, 1),
+        };
+        let hex_digits = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        return hex_digits.then(|| strtoul(digits, 16).wrapping_mul(scale));
+    }
     let (body, scale) = match text.as_bytes().last()? {
         b'K' | b'k' => (&text[..text.len() - 1], 1 << 10),
         b'M' | b'm' => (&text[..text.len() - 1], 1 << 20),

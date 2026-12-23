@@ -29,13 +29,31 @@ const MAX_ALIAS_HOPS: u32 = 8;
 ///   followed by `K`/`M`;
 /// - decimal digits (not starting with `0`), optionally followed by `K`/`M`;
 /// - digits and a base suffix: `h` or `x` hexadecimal (`1Fh`, `1Fx`), `o`
-///   octal, `b` binary, `d` decimal; no `K`/`M` after it.
+///   octal, `b` binary, `d` decimal; no `K`/`M` after it. In expressions
+///   the digits may start with a hexadecimal letter (`ABh`);
+/// - `$` and hexadecimal digits, optionally followed by `K`/`M` (`$1f`).
 ///
 /// Nothing else is accepted: no sign, `_`, `0b` prefix or fractions.
 pub fn parse_number(text: &str) -> Option<u64> {
+    if let Some(hex) = text.strip_prefix('$') {
+        let (digits, scale) = split_scale(hex);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(digits, 16).ok()?.checked_mul(scale);
+    }
     let bytes = text.as_bytes();
     if !bytes.first()?.is_ascii_digit() {
-        return None;
+        // Hexadecimal digits and a base suffix, as `ABh`.
+        let radix = suffix_radix(*bytes.last()?).filter(|_| bytes.len() > 1)?;
+        let body = &text[..text.len() - 1];
+        if !body
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && char::from(b).is_digit(radix))
+        {
+            return None;
+        }
+        return u64::from_str_radix(body, radix).ok();
     }
     let last = *bytes.last()?;
     let (body, radix, scale) =

@@ -845,6 +845,20 @@ fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
             p.bump(COMMA);
         } else if p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY]) || at_command_start(p) {
             break;
+        } else if state == LexMode::Expression
+            && p.at(IDENT)
+            && crate::lexer::is_expression_number(p.nth_rest(0))
+        {
+            // As `ABh` or `$1f`, which ld reads as numbers there.
+            check.failed = true;
+            let message = format!(
+                "GNU ld reads `{}` as a number here, not a name; quote it to use it as a name",
+                p.current_text()
+            );
+            p.err_and_bump(&message);
+        } else if number_as_name(p) {
+            check.failed = true;
+            p.bump(NUMBER);
         } else if at_state_name_start(p, state) {
             check.name(p);
             if state == LexMode::Expression {
@@ -960,6 +974,21 @@ fn file_list_goes_on(p: &Parser) -> bool {
     true
 }
 
+/// Reports a number of GNU ld's SCRIPT state where its grammar wants a
+/// name, as `$AB` (see the lexer's `number_word`), and returns whether
+/// there was one. The caller reads it as the name meant.
+pub(crate) fn number_as_name(p: &mut Parser) -> bool {
+    if !(p.at(NUMBER) && p.current_text().starts_with('$')) {
+        return false;
+    }
+    let message = format!(
+        "GNU ld reads `{}` as a number here, not a name; quote it to use it as a name",
+        p.current_text()
+    );
+    p.error_at_next(1, &message);
+    true
+}
+
 fn at_name_start(p: &Parser) -> bool {
     (p.at(STRING) || p.at_any(NAME_TOKENS)) && !at_command_start(p)
 }
@@ -1004,6 +1033,7 @@ fn insert_cmd(p: &mut Parser) {
         p.bump(IDENT);
         skip_what_script_skips(p);
         if at_name_start(p) {
+            number_as_name(p);
             keyword_as_name(p, ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
             name(p, NAME_TOKENS);
         } else {

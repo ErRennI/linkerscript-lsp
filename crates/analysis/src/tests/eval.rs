@@ -42,13 +42,21 @@ fn numbers() {
     assert_eq!(parse_number("0"), Some(0));
     assert_eq!(parse_number("00"), Some(0));
     assert_eq!(parse_number("123"), Some(123));
+    // Forms GNU ld 2.42 reads as numbers in expressions (checked with nm).
+    assert_eq!(parse_number("Fh"), Some(15));
+    assert_eq!(parse_number("ABh"), Some(0xab));
+    assert_eq!(parse_number("ABX"), Some(0xab));
+    assert_eq!(parse_number("Dh"), Some(13));
+    assert_eq!(parse_number("$1f"), Some(0x1f));
+    assert_eq!(parse_number("$1fK"), Some(0x7c00));
+    assert_eq!(parse_number("$AB"), Some(0xab));
 }
 
 #[test]
 fn invalid_numbers() {
     for text in [
-        "", "0x", "08", "09", "0b101", "1_000", "8o", "2b", "1Fhk", "Fh", "K", "0xGG", "10hK",
-        "-1", "1.5", "0x1h", "0x1x", "1FxK",
+        "", "0x", "08", "09", "0b101", "1_000", "8o", "2b", "1Fhk", "K", "0xGG", "10hK", "-1",
+        "1.5", "0x1h", "0x1x", "1FxK", "$", "$g", "$1fh", "bad", "Gh", "h",
     ] {
         assert_eq!(parse_number(text), None, "{text:?}");
     }

@@ -829,6 +829,62 @@ fn name_arguments_of_functions_are_names() {
     }
 }
 
+/// GNU ld reads `$` and hexadecimal digits (and `K` or `M`) as a number
+/// where it reads commands and expressions, and hexadecimal digits with a
+/// base suffix (`ABh`, `bad`) as one in expressions, unless more of a name
+/// follows: `$AB/2` and `ABh/2` are names (probes accept_hex_words,
+/// reject_hex_word_*).
+#[test]
+fn hexadecimal_words_are_numbers_where_ld_reads_them_so() {
+    let text = "x = ABh + $1f + $1fK + bad + Dh;";
+    assert_no_errors(text);
+    assert_eq!(
+        node_texts(text, SyntaxKind::LITERAL),
+        ["ABh", "$1f", "$1fK", "bad", "Dh"]
+    );
+    let text = "x = ABh/2 + $AB/2 + $ABx + fooh + $_1 + d + h;";
+    assert_no_errors(text);
+    assert_eq!(
+        node_texts(text, SyntaxKind::NAME_REF),
+        ["x", "ABh/2", "$AB/2", "$ABx", "fooh", "$_1", "d", "h"]
+    );
+    assert_eq!(
+        node_texts("SECTIONS { .t $1000 : { } }", SyntaxKind::LITERAL),
+        ["$1000"]
+    );
+    for text in [
+        "ABh = 1;",
+        "SECTIONS { .t : { $AB = 1; } }",
+        "ENTRY(ABh)",
+        "VERSION { v { $AB; }; }",
+        "INPUT($AB)",
+        "x = SIZEOF(bad);",
+    ] {
+        assert_no_errors(text);
+    }
+    for text in [
+        "$AB = 1;",
+        "ENTRY($AB)",
+        "PROVIDE($AB = 1);",
+        "MEMORY { $AB : ORIGIN = 0, LENGTH = 1 }",
+        "SECTIONS { $AB : { } }",
+        "EXTERN(ABh)",
+        "ASSERT(1, ABh)",
+        "x = DEFINED(bad);",
+        "INSERT AFTER $AB",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+    // The name meant is read on.
+    for text in [
+        "MEMORY { $AB : ORIGIN = 0, LENGTH = 1M }",
+        "ENTRY($AB)",
+        "EXTERN(ABh)",
+    ] {
+        assert_eq!(parse(text).errors().len(), 1, "{text:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
