@@ -1690,6 +1690,28 @@ fn statements_in_discard_stop_ld() {
     }
 }
 
+// provided-dot
+
+/// GNU ld stops with "can not PROVIDE assignment to location counter" at
+/// a `PROVIDE` or `PROVIDE_HIDDEN` of `.`, wherever it is; `HIDDEN` of `.`
+/// is an assignment to it (probes reject_provide_dot,
+/// accept_provide_symbols).
+#[test]
+fn provided_location_counter_stops_ld() {
+    for text in [
+        "PROVIDE(. = 4);\nSECTIONS { .text : { *(.text) } }\n",
+        "SECTIONS { PROVIDE_HIDDEN(. = 4); .text : { *(.text) } }\n",
+        "SECTIONS { .text : { *(.text) PROVIDE(. = 4); } }\n",
+    ] {
+        let (d, found) = only(text, "provided-dot");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+        assert_eq!(found, ".", "{text:?}");
+        assert!(d.message.contains("can not PROVIDE"), "{}", d.message);
+    }
+    let text = "SECTIONS { .text : { *(.text) PROVIDE(x = .); HIDDEN(. = 4); } }\n";
+    assert_eq!(diags(text), [], "{text:?}");
+}
+
 // unplaced-section
 
 /// GNU ld places output sections one after the other, and knows the

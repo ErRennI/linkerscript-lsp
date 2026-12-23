@@ -128,8 +128,11 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
                 walked.extend(discarded_statement(&node));
             }
             SyntaxKind::ALIGN_SPEC => walked.extend(nonconstant_alignment(&node)),
+            SyntaxKind::PROVIDE => {
+                walked.extend(provided_dot(&node));
+                walked.extend(discarded_statement(&node));
+            }
             SyntaxKind::ASSIGNMENT
-            | SyntaxKind::PROVIDE
             | SyntaxKind::DATA_CMD
             | SyntaxKind::ASSERT_CMD
             | SyntaxKind::CREATE_OBJECT_SYMBOLS => walked.extend(discarded_statement(&node)),
@@ -1897,6 +1900,38 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
             ),
         });
     }
+}
+
+/// The Error for `node`, a `PROVIDE` or `PROVIDE_HIDDEN` of the location
+/// counter: GNU ld stops with "can not PROVIDE assignment to location
+/// counter" there, wherever it is. (`HIDDEN(. = 4)` is an assignment to
+/// it; an operator other than `=` is a syntax error.)
+fn provided_dot(node: &SyntaxNode) -> Option<Diagnostic> {
+    let keyword = node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .find(|t| !t.kind().is_trivia())?;
+    if keyword.text() == "HIDDEN" {
+        return None;
+    }
+    let assignment = node.children().find_map(syntax::ast::Assignment::cast)?;
+    if !assignment.target_is_dot() || assignment.op()?.kind() != SyntaxKind::EQ {
+        return None;
+    }
+    let dot = assignment
+        .syntax()
+        .children()
+        .find(|c| c.kind() == SyntaxKind::DOT_EXPR)?;
+    Some(Diagnostic {
+        range: dot.text_range(),
+        severity: Severity::Error,
+        code: "provided-dot",
+        message: format!(
+            "GNU ld stops with \"can not PROVIDE assignment to location counter\": `{}` \
+             defines symbols only; an assignment to `.` goes without it",
+            keyword.text()
+        ),
+    })
 }
 
 /// The Error for `node`, a statement in the body of `/DISCARD/` that GNU
