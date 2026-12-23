@@ -420,6 +420,7 @@ fn command_arguments_are_read_as_ld_reads_them() {
         "EXTERN(a~b a/b a.b$c x/)",
         "EXTERN(/**/x)",
         "EXTERN(\"a-b\")",
+        "EXTERN(a[b] a] [c)",
         "INPUT(a.o, b.o)",
         "INPUT(a.o,)",
         "GROUP(AS_NEEDED(a.o b.o) c.o)",
@@ -488,6 +489,9 @@ fn command_arguments_are_read_as_ld_reads_them() {
         "EXTERN(/x)",
         "EXTERN(1)",
         "EXTERN(x/**/)",
+        // ld skips `[` there, and then reads the number `1`.
+        "EXTERN(a[1])",
+        "EXTERN(a[0x1])",
         "INPUT()",
         "GROUP()",
         "INPUT(,a.o)",

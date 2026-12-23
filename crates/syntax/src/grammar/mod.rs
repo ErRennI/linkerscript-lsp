@@ -800,9 +800,9 @@ impl<'k> ArgCheck<'k> {
 }
 
 /// The tokens of a name of GNU ld's EXPRESSION state, as in `EXTERN`:
-/// those of a name in an expression, and `[` and `]`, which ld skips
-/// there with a warning.
-const EXTERN_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE, L_BRACK, R_BRACK];
+/// those of a name in an expression. (ld skips `[` and `]` there with a
+/// warning, and a name ends before them.)
+const EXTERN_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE];
 
 /// Whether a name of the argument list of a command starts here, as GNU
 /// ld reads names in `state`: a quoted string, or a word whose first
@@ -819,7 +819,7 @@ pub(crate) fn at_state_name_start(p: &Parser, state: LexMode) -> bool {
     let first = p.current_text().chars().next().unwrap_or(' ');
     let letter = first.is_ascii_alphabetic() || matches!(first, '_' | '.' | '$' | '\\');
     match state {
-        LexMode::Expression => (p.at(IDENT) && letter) || p.at_any(&[L_BRACK, R_BRACK]),
+        LexMode::Expression => p.at(IDENT) && letter,
         _ => {
             (p.at(IDENT) && letter)
                 || p.at(SLASH)
@@ -856,6 +856,11 @@ fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
         let before = p.progress();
         if state == LexMode::Script && skip_what_script_skips(p) {
             p.ensure_progress(before);
+            continue;
+        }
+        if state == LexMode::Expression && p.at_any(&[L_BRACK, R_BRACK]) {
+            // ld skips them with a warning, as in expressions.
+            p.skip_as_invalid(1);
             continue;
         }
         if p.at(COMMA) {
