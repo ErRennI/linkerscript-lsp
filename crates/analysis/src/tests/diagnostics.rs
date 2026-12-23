@@ -358,6 +358,28 @@ fn quoted_phdr_is_defined() {
 }
 
 #[test]
+fn a_segment_type_name_is_no_symbol() {
+    // GNU ld 2.42 reads a name alone as the type of a segment, also quoted
+    // or in parentheses, and links each (probe accept_segment_type_names).
+    for ty in [
+        "\"PT_LOAD\"",
+        "(PT_LOAD)",
+        "((\"PT_LOAD\"))",
+        "\"PT_LOAD\" FLAGS(5)",
+    ] {
+        assert_codes(
+            &format!("PHDRS {{ \"p\" {ty} ; }} SECTIONS {{ .text : {{ *(.text) }} :p }}"),
+            &[],
+        );
+    }
+    // In an expression it is a symbol, as ld reads it.
+    assert_codes(
+        "PHDRS { p PT_LOAD + x ; } SECTIONS { .text : { *(.text) } :p }",
+        &["undefined-symbol", "undefined-symbol"],
+    );
+}
+
+#[test]
 fn defined_phdr_and_none() {
     assert_codes(
         "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text .u : {} :NONE }",

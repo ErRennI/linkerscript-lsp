@@ -61,7 +61,7 @@ fn segment_type(p: &mut Parser) {
     } else if p.at(IDENT) && p.nth(1) != L_PAREN && !expr::infix_at(p, 1) {
         p.bump(IDENT);
     } else {
-        expr::expr(p);
+        expr::segment_type(p);
     }
 }
 

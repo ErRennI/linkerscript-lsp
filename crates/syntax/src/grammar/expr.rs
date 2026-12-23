@@ -24,6 +24,84 @@ pub(crate) fn expr(p: &mut Parser) {
     });
 }
 
+/// The type of a segment in `PHDRS`, an expression of GNU ld's EXPRESSION
+/// state, as [`expr`] parses it, except that a name alone there, also
+/// quoted or in parentheses, as `"PT_LOAD"` or `(PT_LOAD)`, names a type
+/// and no symbol: it is a `LITERAL`, in a `PAREN_EXPR` for each pair of
+/// parentheses.
+pub(crate) fn segment_type(p: &mut Parser) {
+    p.expression(|p| {
+        p.relex(LexMode::Expression);
+        match parens_around_a_name(p) {
+            Some(parens) => name_in_parens(p, parens),
+            None => {
+                expr_bp(p, 0);
+            }
+        }
+        p.relex_after_trivia(LexMode::Script);
+    });
+}
+
+/// How many pairs of parentheses are around the name here, if the
+/// expression here is a name alone: one that no operator follows.
+fn parens_around_a_name(p: &Parser) -> Option<usize> {
+    let parens = (0..).take_while(|&n| p.nth(n) == L_PAREN).count();
+    let mut n = parens;
+    match p.nth(n) {
+        STRING => n += 1,
+        IDENT if p.nth(n + 1) != L_PAREN && p.nth_text(n) != "." => {
+            n += 1;
+            while EXPRESSION_NAME_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
+                n += 1;
+            }
+        }
+        _ => return None,
+    }
+    for _ in 0..parens {
+        if p.nth(n) != R_PAREN {
+            return None;
+        }
+        n += 1;
+    }
+    (!infix_at(p, n) && p.nth(n) != QUESTION).then_some(parens)
+}
+
+/// A name in `parens` pairs of parentheses, which [`parens_around_a_name`]
+/// found, as a `LITERAL` in `PAREN_EXPR`s. Each pair is a level of nesting,
+/// as in [`expr`]; past the deepest, the rest is skipped.
+fn name_in_parens(p: &mut Parser, parens: usize) {
+    if !p.enter() {
+        skip_too_deep(p);
+        return;
+    }
+    let mut open = Vec::new();
+    let mut too_deep = false;
+    while open.len() < parens {
+        if !p.enter() {
+            too_deep = true;
+            break;
+        }
+        open.push(p.start());
+        p.bump(L_PAREN);
+    }
+    if too_deep {
+        skip_too_deep(p);
+    } else {
+        let m = p.start();
+        p.bump_any();
+        while p.at_any(EXPRESSION_NAME_TOKENS) && p.at_joined() {
+            p.bump_any();
+        }
+        m.complete(p, LITERAL);
+    }
+    while let Some(m) = open.pop() {
+        p.expect(R_PAREN);
+        m.complete(p, PAREN_EXPR);
+        p.leave();
+    }
+    p.leave();
+}
+
 /// Tokens that go on with a name in an expression when written right after
 /// it, as [`LexMode::Expression`] lexes it: `y/2`, `a~b` and `./2` are
 /// symbols for GNU ld, and `y/` is the symbol of `y/*2`.
