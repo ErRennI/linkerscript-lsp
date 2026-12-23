@@ -1369,6 +1369,33 @@ fn assignment_read_as_file_name() {
 }
 
 #[test]
+fn assignment_read_as_file_name_without_a_semicolon() {
+    // ld 2.42 reads the file names `x=.`, `x=1,` and `x` and `=1` here,
+    // whatever follows: "cannot find x=.". Where no `;` ends them, the
+    // Warning covers what reads as the assignment, up to its value.
+    for (text, covered) in [
+        ("SECTIONS { .t : { x=. *(.data) *(.text) } }", "x=."),
+        ("SECTIONS { .t : { *(.text) x=.\n } }", "x=."),
+        ("SECTIONS { .t : { *(.text) x=1, y = 2; } }", "x=1,"),
+        ("SECTIONS { .t : { x =1 *(.data) } }", "x =1"),
+        ("SECTIONS { .t : { x= 1 *(.data) } }", "x= 1"),
+    ] {
+        let (d, got) = only(text, "assignment-as-file");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(got, covered, "{text:?}");
+        // An assignment there needs a `;` after it too, but where ld reads
+        // the comma as a separator.
+        let needs_semicolon = !covered.ends_with(',');
+        assert_eq!(
+            d.message.contains("and a `;` after it"),
+            needs_semicolon,
+            "{}",
+            d.message
+        );
+    }
+}
+
+#[test]
 fn assignment_read_as_file_name_spaced_is_silent() {
     assert_codes("SECTIONS { .t : { _etext = .; } } x = _etext;", &[]);
     assert_codes("x = 0; SECTIONS { .t : { . = ALIGN(4); x += 1; } }", &[]);

@@ -1154,6 +1154,28 @@ fn add_spaces_around_an_assignment_read_as_files() {
         ("x+=1;", "Add spaces around `+=`", "x += 1;"),
         ("x*=1;", "Add spaces around `*=`", "x *= 1;"),
         ("*(.t) x-=1;", "Add spaces around `-=`", "*(.t) x -= 1;"),
+        // Ended by the comma, which ld then reads as the separator.
+        (
+            "*(.t) x=1, y = 2;",
+            "Add spaces around `=`",
+            "*(.t) x = 1, y = 2;",
+        ),
+        // Ended by nothing: ld wants a `;`.
+        (
+            "x=. *(.t)",
+            "Add spaces around `=` and a `;`",
+            "x = .; *(.t)",
+        ),
+        (
+            "x =1 *(.t)",
+            "Add spaces around `=` and a `;`",
+            "x = 1; *(.t)",
+        ),
+        (
+            "*(.t) x=.\n",
+            "Add spaces around `=` and a `;`",
+            "*(.t) x = .;\n",
+        ),
     ] {
         let wrap = |body: &str| format!("x = 0; SECTIONS {{ .t : {{ {body} }} }}");
         let text = wrap(body);
@@ -1380,6 +1402,16 @@ SECTIONS { .text : { *(.text) } .data : { *(EXCLUDE_FILE(a.o, b.o) .data) } }
         &[],
     ),
     (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data) ,*(.a) *(.b) } }\n",
+        &["Remove the comma"],
+        &[Size(".data", 12)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) } .data : { *(.data) , *(.a) *(.b) } }\n",
+        &["Remove the comma"],
+        &[Size(".data", 12)],
+    ),
+    (
         "//- /main.ld\ny = 8;\nx = y/2;\n",
         &["Add spaces around `/`"],
         &[Symbol("x", 4)],
@@ -1442,6 +1474,21 @@ SECTIONS { .text : { *(.text) } >RAM .data : { *(.data) *(.a) *(.b) } >RAM }
         "//- /main.ld\nSECTIONS { .text : { *(.text) x =1; } }\n",
         &["Add spaces around `=`"],
         &[Symbol("x", 1)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) _etext=.\n} }\n",
+        &["Add spaces around `=` and a `;`"],
+        &[Symbol("_etext", 1)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { x=. *(.text) } .data : { *(.data) } }\n",
+        &["Add spaces around `=` and a `;`"],
+        &[Symbol("x", 0)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text : { *(.text) x=1, y = 2; } }\n",
+        &["Add spaces around `=`"],
+        &[Symbol("x", 1), Symbol("y", 2)],
     ),
     (
         "//- /main.ld\nSECTIONS { .text : { *(.text) x= 1; } }\n",

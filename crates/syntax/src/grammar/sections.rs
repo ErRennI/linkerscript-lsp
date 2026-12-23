@@ -893,8 +893,11 @@ fn target_reads_the_same_in_wild(p: &Parser, target: usize) -> bool {
 /// What reads as an assignment in commands but not in GNU ld's WILD state,
 /// as `_etext=.;`, `x =1;` or `x*=1;` in a section body: ld reads input file
 /// names (`_etext=.`; `x` and `=1`; the pattern `x*=1`). They are read as
-/// such, and the place is noted when a `;` ends them. The text must be
-/// lexed in [`LexMode::Wild`]; it is lexed in [`LexMode::Script`] after.
+/// such, and the place is noted: up to the `;` that ends them, or else up
+/// to the end of the name that holds the value after the operator, as in
+/// `x=. *(.data)`, where `*(.data)` is an input section description as
+/// written. The text must be lexed in [`LexMode::Wild`]; it is lexed in
+/// [`LexMode::Script`] after.
 /// Returns `false`, consuming nothing, where the line reads as the next
 /// output section in the WILD state, as `x/* .a : { */ = 5;` does, which
 /// ends the body (see [`body_item`]).
@@ -907,18 +910,37 @@ fn assignment_read_as_files(p: &mut Parser) -> bool {
     // or a name it assigns, as `*/` in `x/* c */ = 1;`. The next section on
     // a line of its own ends them too, as where `;` is left out after
     // `_etext=.` (ld stops with a syntax error there).
+    // Where the names that read as the assignment end: with the first one
+    // that holds text after the `=` of its operator, or after one alone.
+    let mut assignment_end = None;
+    let mut operator_seen = false;
     while at_wild_name(p) && !at_section_line(p) {
         let before = p.progress();
+        let item = p.position();
         input_section(p);
         p.ensure_progress(before);
+        if assignment_end.is_none() {
+            if let Some(range) = p.range_since(item) {
+                let text = p.text_at(range);
+                let after = text.find('=').map(|at| &text[at + 1..]);
+                if operator_seen || after.is_some_and(|rest| !rest.is_empty()) {
+                    assignment_end = Some(range.end());
+                }
+                operator_seen |= after.is_some();
+            }
+        }
         if at_command_start(p) || at_wild_assignment(p) {
             break;
         }
     }
     let names = p.range_since(start);
     p.relex(LexMode::Script);
-    if let Some(range) = names.filter(|_| p.at(SEMICOLON)) {
-        p.note_assignment_read_as_files(range);
+    if let Some(range) = names {
+        if p.at(SEMICOLON) {
+            p.note_assignment_read_as_files(range);
+        } else if let Some(end) = assignment_end {
+            p.note_assignment_read_as_files(rowan::TextRange::new(range.start(), end));
+        }
     }
     names.is_some()
 }

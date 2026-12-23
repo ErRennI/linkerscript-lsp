@@ -667,6 +667,11 @@ impl<'t> Parser<'t> {
 
     /// The text of the next `n` tokens (at least one) and what lies
     /// between them (empty past the end).
+    /// The text at `range`, which must be in the text parsed.
+    pub(crate) fn text_at(&self, range: TextRange) -> &'t str {
+        &self.text[range]
+    }
+
     pub(crate) fn next_text(&self, n: usize) -> &'t str {
         let last = self.pos + n.max(1) - 1;
         match (self.token(self.pos), self.token(last)) {

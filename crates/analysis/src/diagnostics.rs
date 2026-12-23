@@ -64,7 +64,9 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         ));
     }
     for &range in parse.assignments_read_as_files() {
-        out.push(assignment_as_file(&root, &text[range], range));
+        let ended =
+            text[range].ends_with(',') || text[range.end().into()..].trim_start().starts_with(';');
+        out.push(assignment_as_file(&root, &text[range], range, ended));
     }
     out.extend(include_cycles(an, file));
     out.extend(include_depth(an, file));
@@ -357,8 +359,14 @@ fn unknown_section_flags(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 /// in its WILD state, reads as input file names: `_etext=.;` names the
 /// file `_etext=.`, and `x =1;` the files `x` and `=1`. The symbol is not
 /// assigned, and the link fails unless the names match no file or only
-/// patterns that match none, as `x*=1` does.
-fn assignment_as_file(root: &SyntaxNode, written: &str, range: TextRange) -> Diagnostic {
+/// patterns that match none, as `x*=1` does. Unless `ended` by a `;` (or
+/// a comma that ld reads into the name), an assignment also needs one.
+fn assignment_as_file(
+    root: &SyntaxNode,
+    written: &str,
+    range: TextRange,
+    ended: bool,
+) -> Diagnostic {
     let op = assignment_operator(written).map_or("=", |at| &written[at]);
     let names = node_covering(root, range).map_or(0, |node| {
         node.descendants()
@@ -377,7 +385,8 @@ fn assignment_as_file(root: &SyntaxNode, written: &str, range: TextRange) -> Dia
         code: "assignment-as-file",
         message: format!(
             "ld reads `{written}` in a section body as {what}, not as an assignment; with \
-             spaces around `{op}`, ld reads an assignment"
+             spaces around `{op}`{}, ld reads an assignment",
+            if ended { "" } else { " and a `;` after it" }
         ),
     }
 }

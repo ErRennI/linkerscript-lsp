@@ -632,9 +632,16 @@ fn builtin(name: &str) -> Option<&'static docs::KeywordDoc> {
 /// "Add spaces around `=`", or around the operator written, for an
 /// assignment in an output section body that GNU ld (2.42) reads as file
 /// names, as it does `_etext=.;` or `x =1;`: with spaces around the
-/// operator, ld reads the assignment.
+/// operator, ld reads the assignment. Where no `;` ends it, as in
+/// `x=. *(.data)`, nor a comma that ld would read as its separator then,
+/// the fix adds one ("Add spaces around `=` and a `;`").
 fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
-    let written = &an.file_text(file)[d.range];
+    let text = an.file_text(file);
+    let written = &text[d.range];
+    let ended = written.ends_with(',')
+        || text[usize::from(d.range.end())..]
+            .trim_start()
+            .starts_with(';');
     let op = assignment_operator(written)?;
     if !reads_as_expression(&written[op.end..]) {
         return None;
@@ -650,6 +657,14 @@ fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(Stri
         " "
     };
     let op_text = &written[op.clone()];
+    if !ended {
+        let edit = FileEdit {
+            file,
+            range: TextRange::new(d.range.start() + offset(op.start), d.range.end()),
+            new_text: format!("{before}{op_text}{after}{};", &written[op.end..]),
+        };
+        return Some((format!("Add spaces around `{op_text}` and a `;`"), edit));
+    }
     let edit = FileEdit {
         file,
         range: TextRange::new(
