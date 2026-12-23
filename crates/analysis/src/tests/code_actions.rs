@@ -1063,6 +1063,9 @@ fn remove_all_the_commas_glued_to_a_pattern() {
         ("*(.a,, .b)", "*(.a .b)"),
         ("*(.a,,,)", "*(.a)"),
         ("*,,(.t)", "*(.t)"),
+        // Those before and after a file name pattern (a fuzz find).
+        ("*(.text) ,*.a,(.data)", "*(.text) *.a(.data)"),
+        ("*(.text) ,,x.o,(.data)", "*(.text) x.o(.data)"),
     ] {
         let wrap = |body: &str| format!("SECTIONS {{ .o : {{ {body} }} }}");
         let text = wrap(text);

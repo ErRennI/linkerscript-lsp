@@ -533,18 +533,37 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
         .iter()
         .take_while(|part| part.kind() == SyntaxKind::COMMA)
         .count();
-    let (glued, commas) = if glued == 0 {
-        (leading, &parts[..leading])
+    let edit = if leading > 0 && glued > 0 && leading + glued < parts.len() {
+        // Both, as in `,*.a,(.data)`: the pattern keeps what is between.
+        let kept = &parts[leading..parts.len() - glued];
+        let kept = TextRange::new(
+            kept.first()?.text_range().start(),
+            kept.last()?.text_range().end(),
+        );
+        FileEdit {
+            file,
+            range: pattern.text_range(),
+            new_text: an.file_text(file)[kept].to_string(),
+        }
     } else {
-        (glued, &parts[parts.len() - glued..])
+        let commas = if glued == 0 {
+            &parts[..leading]
+        } else {
+            &parts[parts.len() - glued..]
+        };
+        FileEdit {
+            file,
+            range: TextRange::new(
+                commas.first()?.text_range().start(),
+                commas.last()?.text_range().end(),
+            ),
+            new_text: String::new(),
+        }
     };
-    let edit = FileEdit {
-        file,
-        range: TextRange::new(
-            commas.first()?.text_range().start(),
-            commas.last()?.text_range().end(),
-        ),
-        new_text: String::new(),
+    let glued = if leading + glued < parts.len() {
+        leading + glued
+    } else {
+        glued.max(leading)
     };
     let title = if glued == 1 {
         "Remove the comma"
