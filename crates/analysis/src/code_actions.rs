@@ -129,8 +129,12 @@ impl Fixes<'_> {
 }
 
 /// The fix for `d` that `fix` titles and makes, unless the text its edit
-/// makes has more syntax errors than its file has: GNU ld would then most
-/// likely not read it either.
+/// makes has more syntax errors than its file has (GNU ld would then most
+/// likely not read it either), or still has as many of the Warnings that
+/// the parse tells, assignment-as-file, as `x=a, y=.;` in a section body
+/// would with spaces around the first `=`: ld then reads `y=.` as a file
+/// name. The other fixes resolve their diagnostic by what they write: a
+/// name that is defined, or spaces that end a name.
 fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Option<CodeAction> {
     let (title, edit) = fix?;
     let mut text = an.file_text(edit.file).to_string();
@@ -140,7 +144,9 @@ fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Op
     let errors = fixed.errors().len() + expression_errors(&fixed, made);
     let before = an.parse(edit.file);
     let had = before.errors().len() + expression_errors(before, edit.range);
-    (errors <= had).then(|| CodeAction {
+    let resolved = d.code != "assignment-as-file"
+        || fixed.assignments_read_as_files().len() < before.assignments_read_as_files().len();
+    (errors <= had && resolved).then(|| CodeAction {
         title,
         diagnostic_code: d.code,
         diagnostic_range: d.range,

@@ -1153,6 +1153,19 @@ fn no_spaces_around_an_assignment_whose_value_ld_would_reject() {
     }
 }
 
+#[test]
+fn no_spaces_around_an_assignment_that_leaves_files_after_it() {
+    // With spaces around the first `=`, ld reads `x = a` and then the file
+    // name `y=.` after the `,`: the assignment-as-file Warning would stay,
+    // on what follows, and no fix that does not resolve it is offered.
+    for text in [
+        "SECTIONS { .t : { *(.text) x=a, y=.; } }",
+        "SECTIONS { .t : { *(.text) _Rtext=ame, whic=.` as a.; } }",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+}
+
 /// The object that [`every_quick_fix_resolves_its_diagnostic`] links the
 /// fixed scripts with: code with an entry point, and data in `.data`, `.a`
 /// and `.b`.
