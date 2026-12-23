@@ -992,11 +992,17 @@ fn keep(p: &mut Parser) {
     m.complete(p, KEEP);
 }
 
-/// Whether a parenthesized list ends here, closed or not.
+/// Whether a parenthesized list ends here, closed or not. In GNU ld's
+/// WILD state, in which lists of patterns are read, `:` is a character of
+/// names, so that in `*(.a : .b)` the `:` is a pattern: a name and a `:`
+/// end the list before an output section only where the rest of its
+/// header follows on the line, up to its `{` (see [`section_header_at`]),
+/// as where a list is left unclosed in `*(.text .data : {` (ld stops at the
+/// `{`). So does the next section on a line of its own.
 fn at_list_end(p: &Parser) -> bool {
     p.at_any(&[R_PAREN, EOF, SEMICOLON, L_CURLY, R_CURLY])
         || at_command_start(p)
-        || at_output_section_start(p)
+        || (at_output_section_start(p) && section_header_at(p, 0))
         || at_section_line(p)
 }
 

@@ -2034,6 +2034,36 @@ fn pattern_lists_follow_the_wild_state_of_ld() {
             "{text}"
         );
     }
+    // So does a `:` after a space, also where a name and the `:` look like
+    // the start of an output section, which only a `{` after them (and any
+    // attributes) makes it (probe accept_pattern_list_colon).
+    for (text, patterns) in [
+        ("SECTIONS { .t : { *(.a : .b) } }", &[".a", ":", ".b"][..]),
+        ("SECTIONS { .t : { *(.a :foo) } }", &[".a", ":foo"]),
+        ("SECTIONS { .t : { KEEP(*(.x : .y)) } }", &[".x", ":", ".y"]),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(
+            node_texts(text, SyntaxKind::SECTION_PATTERN),
+            patterns,
+            "{text}"
+        );
+    }
+    let text = "SECTIONS { .t : { *(EXCLUDE_FILE(: x.o) .c) } }";
+    assert_no_errors(text);
+    assert_eq!(
+        node_texts(text, SyntaxKind::FILE_PATTERN),
+        ["*", ":", "x.o"]
+    );
+    // A list left unclosed still ends before a section on its line (probe
+    // reject_unclosed_list_before_section).
+    let text = "SECTIONS { .t : { *(.text .d : { *(.data) } }";
+    assert_eq!(
+        count_nodes(text, SyntaxKind::OUTPUT_SECTION),
+        2,
+        "{}",
+        debug_tree(text)
+    );
     // A comma written right before a pattern starts it in `KEEP(...)`.
     let text = "SECTIONS { .t : { KEEP(,foo*(.k)) } }";
     assert_no_errors(text);
