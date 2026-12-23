@@ -560,6 +560,10 @@ fn address_glued_to_colon(p: &mut Parser) {
 /// word with a `:` in it is an error, and stays as it is (see
 /// [`address_glued_to_colon`]).
 fn first_word_of_address(p: &mut Parser) {
+    if p.at(NUMBER) && p.current_text().starts_with(|c: char| c.is_ascii_digit()) {
+        number_as_first_word(p);
+        return;
+    }
     let starts_name = match p.current() {
         IDENT => !p.current_text().starts_with(|c: char| c.is_ascii_digit()),
         NUMBER => p.current_text().starts_with('$'),
@@ -589,6 +593,24 @@ fn first_word_of_address(p: &mut Parser) {
         return;
     }
     p.script_name_at(ld);
+}
+
+/// A first word of an address that starts with a digit: in GNU ld's
+/// SCRIPT state, where it reads that word, a number is decimal digits, or
+/// hexadecimal ones after `0x`, and a `K` or `M`, so that in `1fx` or
+/// `7o` a name follows the number, a syntax error.
+fn number_as_first_word(p: &mut Parser) {
+    let word = p.current_text();
+    let number = crate::lexer::script_number_len(word);
+    if number < word.len() {
+        let message = format!(
+            "ld reads the first word of an address as in commands, where `{word}` is the \
+             number `{}` and then `{}`, a syntax error; in parentheses, ld reads an expression",
+            &word[..number],
+            &word[number..]
+        );
+        p.error_at_current(&message);
+    }
 }
 
 /// A first word of an address that is one token, as `NOLOAD` or `ENTRY`:

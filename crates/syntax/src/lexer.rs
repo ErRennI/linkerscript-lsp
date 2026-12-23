@@ -264,6 +264,22 @@ fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     operator(rest).unwrap_or_else(|| invalid(rest, starts_token))
 }
 
+/// The length of the number at the start of `rest` as GNU ld's SCRIPT
+/// state reads one (`ldlex.l`): decimal digits, or hexadecimal ones after
+/// `0x` or `$`, and then a `K` or `M` in either case; 0 if none starts it.
+pub(crate) fn script_number_len(rest: &str) -> usize {
+    let hex = |start: usize| ascii_run(&rest[start..], |c| c.is_ascii_hexdigit());
+    let len = if rest.starts_with('$') && hex(1) > 0 {
+        1 + hex(1)
+    } else if (rest.starts_with("0x") || rest.starts_with("0X")) && hex(2) > 0 {
+        2 + hex(2)
+    } else {
+        ascii_run(rest, |c| c.is_ascii_digit())
+    };
+    let scaled = len > 0 && rest[len..].starts_with(['K', 'k', 'M', 'm']);
+    len + usize::from(scaled)
+}
+
 /// Whether GNU ld's EXPRESSION state reads the word at the start of
 /// `rest`, which starts with a character of [`is_ident_start`], as a
 /// number, as `ABh` or `$1f` (see [`number_word`]).

@@ -682,6 +682,32 @@ fn a_one_word_address_is_read_in_the_script_state() {
     );
 }
 
+/// In its SCRIPT state, where GNU ld reads the first word of an output
+/// section's address, a number is decimal digits, or hexadecimal ones
+/// after `0x` or `$`, and a `K` or `M`: in `1fx`, `7o` or `1K2` a name or
+/// a number follows it there, a syntax error (probes
+/// reject_address_word_digits, accept_address_word_numbers). In
+/// parentheses ld reads an expression, where `1fx` is 0x1f.
+#[test]
+fn a_number_as_the_first_word_of_an_address_is_read_in_the_script_state() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for address in [
+        "1fx", "7o", "1h", "0b", "1x", "0ABh", "1K2", "0x10g", "1_000", "1fK",
+    ] {
+        assert!(!parse(&section(address)).errors().is_empty(), "{address:?}");
+    }
+    for address in [
+        "(1fx)", "(7o)", "1+2", "10K", "0x10K", "$10K", "1 + 0ABh", "0x1f",
+    ] {
+        let text = section(address);
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+}
+
 /// GNU ld's grammar for input section descriptions (probes
 /// accept_input_section_grammar and reject_input_section_*): `KEEP` takes
 /// one description; a sorting keyword wraps one pattern, nested only as
