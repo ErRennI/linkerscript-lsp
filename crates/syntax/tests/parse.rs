@@ -315,6 +315,41 @@ fn body_lines_lexed_apart_before_a_section_line_are_reported() {
 }
 
 #[test]
+fn comment_glued_to_files_before_a_section_line() {
+    // In a section body, GNU ld reads `x/*` as a file name pattern, and so
+    // does the server: lexed as ld lexes section bodies, the line reads as
+    // an output section, `x/*` and `.a`, with its `:` and `{`. Lexed as
+    // commands, it reads as an assignment, `x = 5;`, behind a comment. The
+    // body ends there, as at any section line, and the line is parsed
+    // again where the body ended. ld 2.42 stops with a syntax error on
+    // each of these (checked).
+    let mut texts = vec!["SECTIONS { .t : {\nx/* .a : { */ = 5;\n} }\n".to_string()];
+    for name in ["x", "lib", "t.o", "x.o"] {
+        for comment in [
+            " .a : { ",
+            " .a 0 : { ",
+            " a : { ",
+            " .a : { *(.b ",
+            " .a :{ ",
+            " x : {} ",
+        ] {
+            for end in [";", ""] {
+                texts.push(format!(
+                    "SECTIONS {{ .text : {{ *(.text) }}\n .t : {{\n{name}/*{comment}*/ = 5{end}\n}} }}\n"
+                ));
+            }
+        }
+    }
+    for text in texts {
+        for kind in [FragmentKind::Script, FragmentKind::OutputSectionBody] {
+            let p = parse_fragment(&text, kind);
+            assert_eq!(p.syntax_node().text().to_string(), text, "{kind:?}");
+            assert!(!p.errors().is_empty(), "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn characters_ld_skips_at_the_start_of_body_items() {
     // GNU ld 2.42 links each of these, warning "ignoring invalid character"
     // for the `|`, `%`, `<` and `>`, which start no token in a section body
@@ -454,6 +489,41 @@ fn punctuation_at_line_starts_never_stops_the_parser() {
         for &at in &starts {
             for insert in &inserts {
                 let text = format!("{}{insert}{}", &shape[..at], &shape[at..]);
+                for &kind in kinds {
+                    let parse = parse_fragment(&text, kind);
+                    assert_eq!(parse.syntax_node().text().to_string(), text, "{kind:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn comments_after_the_first_word_never_stop_the_parser() {
+    // A comment written right after the first word of each line, which
+    // GNU ld's WILD state reads on into in a section body: what it holds,
+    // such as the start of an output section, is part of a name there, and
+    // a comment elsewhere. The parser must end (in debug builds, a loop
+    // that goes on without consuming anything panics) and keep the text.
+    let comments = [
+        "/**/",
+        "/* c */",
+        "/* .a : { */",
+        "/*:{*/",
+        "/* x : {} */",
+        "/* .a : { *(.b */",
+        "/*\n.a : {\n*/",
+    ];
+    let word_char = |c: char| c.is_ascii_alphanumeric() || "._$\\".contains(c);
+    for &(shape, kinds) in LINE_SHAPES {
+        for line in shape.split_inclusive('\n') {
+            let start = line.as_ptr() as usize - shape.as_ptr() as usize;
+            let word = line.trim_start_matches([' ', '\t']);
+            let at = start
+                + (line.len() - word.len())
+                + (word.len() - word.trim_start_matches(word_char).len());
+            for comment in comments {
+                let text = format!("{}{comment}{}", &shape[..at], &shape[at..]);
                 for &kind in kinds {
                     let parse = parse_fragment(&text, kind);
                     assert_eq!(parse.syntax_node().text().to_string(), text, "{kind:?}");
@@ -2920,5 +2990,185 @@ fn random_fragment_input_never_panics() {
         let p = parse_fragment(&text, kind);
         assert_eq!(p.syntax_node().kind(), SyntaxKind::SCRIPT);
         assert_eq!(p.syntax_node().text().to_string(), text, "{kind:?}");
+    }
+}
+
+/// The scripts that [`mutated_scripts_never_stop_the_parser`] mutates: the
+/// corpus and the ld probes of the analysis crate.
+fn real_scripts() -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = Vec::new();
+    for dir in [
+        root.join("tests/corpus"),
+        root.join("../analysis/tests/ld_probes"),
+        root.join("../analysis/tests/ld_probes/included"),
+    ] {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_file() && path.extension().is_some_and(|e| e != "txt") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+/// Words that [`mutate`] inserts: punctuation, comment and string ends,
+/// keywords, and names glued to what ld reads on with them.
+const MUTATION_WORDS: &[&str] = &[
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    ";",
+    ":",
+    ",",
+    "=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "~",
+    "!",
+    "|",
+    "&",
+    "<",
+    ">",
+    "?",
+    "%",
+    "^",
+    "\"",
+    "#",
+    "\n",
+    "\r\n",
+    " ",
+    "\t",
+    "/*",
+    "*/",
+    " : {",
+    "0x10",
+    "1",
+    "K",
+    "SECTIONS",
+    "MEMORY",
+    "PHDRS",
+    "VERSION",
+    "KEEP",
+    "AT",
+    "AT>",
+    ">",
+    ":text",
+    "INCLUDE",
+    "INPUT",
+    "GROUP",
+    "AS_NEEDED",
+    "PROVIDE",
+    "ASSERT",
+    "OVERLAY",
+    "SORT",
+    "EXCLUDE_FILE",
+    "INPUT_SECTION_FLAGS",
+    "NOCROSSREFS",
+    "ALIGN",
+    "DEFINED",
+    "SIZEOF",
+    "ORIGIN",
+    "LENGTH",
+    ".text",
+    "*(",
+    "RAM",
+    "x=1;",
+    "_etext=.;",
+    "y/2",
+    "a~b",
+    ".a,",
+    "x/*",
+    "\u{e9}",
+    "@",
+    "\u{feff}",
+    "/DISCARD/",
+    "NOLOAD",
+    " ? 1 : ",
+    "((",
+    "))",
+    "$",
+    "\\",
+    "extern \"C++\"",
+    "global:",
+    "local:",
+    "CONSTRUCTORS",
+    "=0x90",
+    "FILL",
+    "BYTE",
+];
+
+/// `seed` with one to six random changes: a word of [`MUTATION_WORDS`]
+/// inserted, a run deleted, a run copied elsewhere, a character replaced,
+/// the text cut short, a space removed (gluing what it separated), or a
+/// piece of one of `others` inserted.
+fn mutate(seed: &str, others: &[String], next: &mut impl FnMut(usize) -> usize) -> String {
+    let mut text: Vec<char> = seed.chars().collect();
+    for _ in 0..=next(6) {
+        let len = text.len();
+        let at = next(len + 1);
+        let end = |n: usize, next: &mut dyn FnMut(usize) -> usize| (at + 1 + next(n)).min(len);
+        match next(8) {
+            0 | 1 => {
+                let word = MUTATION_WORDS[next(MUTATION_WORDS.len())];
+                text.splice(at..at, word.chars());
+            }
+            2 if at < len => {
+                let end = end(16, next);
+                text.drain(at..end);
+            }
+            3 if at < len => {
+                let piece = text[at..end(40, next)].to_vec();
+                let to = next(len + 1);
+                text.splice(to..to, piece);
+            }
+            4 if at < len => {
+                let word = MUTATION_WORDS[next(MUTATION_WORDS.len())];
+                text[at] = word.chars().next().unwrap_or(' ');
+            }
+            5 => text.truncate(at),
+            6 if at < len && text[at].is_whitespace() => {
+                text.remove(at);
+            }
+            _ => {
+                let other: Vec<char> = others[next(others.len())].chars().collect();
+                if !other.is_empty() {
+                    let from = next(other.len());
+                    let to = (from + 1 + next(80)).min(other.len());
+                    text.splice(at..at, other[from..to].iter().copied());
+                }
+            }
+        }
+    }
+    text.into_iter().collect()
+}
+
+/// Real scripts, mutated: as a whole script and as an included section
+/// body, the parser ends and keeps the text. The tests run in a debug
+/// build, where a parsing loop that does not get on fails an assertion
+/// (see `Parser::ensure_progress`), as a lookahead that runs on without
+/// end does: so this catches both, as fuzzing with these assertions on
+/// first found a body item that consumed nothing.
+#[test]
+fn mutated_scripts_never_stop_the_parser() {
+    let scripts = real_scripts();
+    assert!(scripts.len() > 50, "{} scripts", scripts.len());
+    let mut next = xorshift();
+    for i in 0..3_000 {
+        let text = mutate(&scripts[i % scripts.len()], &scripts, &mut next);
+        for kind in [FragmentKind::Script, FragmentKind::OutputSectionBody] {
+            let p = parse_fragment(&text, kind);
+            assert_eq!(p.syntax_node().text().to_string(), text, "{kind:?}");
+        }
     }
 }

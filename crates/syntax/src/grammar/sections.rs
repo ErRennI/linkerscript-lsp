@@ -709,10 +709,9 @@ fn body_item(p: &mut Parser) -> bool {
             p.relex(LexMode::Wild);
             if at_wild_assignment(p) {
                 assignment_stmt(p, LexMode::Wild);
-            } else {
-                assignment_read_as_files(p);
+                return true;
             }
-            return true;
+            return assignment_read_as_files(p);
         }
         if let Some(item) = statement_item(p) {
             return item;
@@ -807,7 +806,10 @@ fn target_reads_the_same_in_wild(p: &Parser, target: usize) -> bool {
 /// names (`_etext=.`; `x` and `=1`; the pattern `x*=1`). They are read as
 /// such, and the place is noted when a `;` ends them. The text must be
 /// lexed in [`LexMode::Wild`]; it is lexed in [`LexMode::Script`] after.
-fn assignment_read_as_files(p: &mut Parser) {
+/// Returns `false`, consuming nothing, where the line reads as the next
+/// output section in the WILD state, as `x/* .a : { */ = 5;` does, which
+/// ends the body (see [`body_item`]).
+fn assignment_read_as_files(p: &mut Parser) -> bool {
     let start = p.position();
     // The first name is the target of the assignment as it reads, also
     // where it reads as a keyword, as `INCLUDE~=` does; a name or a quoted
@@ -829,6 +831,7 @@ fn assignment_read_as_files(p: &mut Parser) {
     if let Some(range) = names.filter(|_| p.at(SEMICOLON)) {
         p.note_assignment_read_as_files(range);
     }
+    names.is_some()
 }
 
 /// Whether an assignment starts here, as GNU ld reads it in a section body
