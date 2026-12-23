@@ -123,8 +123,16 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             }
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             SyntaxKind::PHDR => walked.extend(segment_type(&node)),
-            SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => walked.extend(nonconstant_fill(&node)),
+            SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => {
+                walked.extend(nonconstant_fill(&node));
+                walked.extend(discarded_statement(&node));
+            }
             SyntaxKind::ALIGN_SPEC => walked.extend(nonconstant_alignment(&node)),
+            SyntaxKind::ASSIGNMENT
+            | SyntaxKind::PROVIDE
+            | SyntaxKind::DATA_CMD
+            | SyntaxKind::ASSERT_CMD
+            | SyntaxKind::CREATE_OBJECT_SYMBOLS => walked.extend(discarded_statement(&node)),
             _ => {}
         }
     }
@@ -1889,6 +1897,42 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
             ),
         });
     }
+}
+
+/// The Error for `node`, a statement in the body of `/DISCARD/` that GNU
+/// ld would need an output section for: an assignment (`PROVIDE` and
+/// `ASSERT` too), data, a fill or `CREATE_OBJECT_SYMBOLS`. ld makes no
+/// section of `/DISCARD/`, and stops with "illegal use of `/DISCARD/'
+/// section" there, whatever the input files hold (checked with GNU ld
+/// 2.42).
+fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
+    let body = node
+        .parent()
+        .filter(|p| p.kind() == SyntaxKind::SECTION_BODY)?;
+    let statement = body.parent()?;
+    let name = statement
+        .children()
+        .find(|c| c.kind() == SyntaxKind::NAME)?;
+    if name.text() != "/DISCARD/" {
+        return None;
+    }
+    let what = match node.kind() {
+        SyntaxKind::ASSIGNMENT | SyntaxKind::PROVIDE => "an assignment",
+        SyntaxKind::ASSERT_CMD => "an `ASSERT`",
+        SyntaxKind::FILL_CMD => "a fill",
+        SyntaxKind::DATA_CMD => "data",
+        _ => "`CREATE_OBJECT_SYMBOLS`",
+    };
+    Some(Diagnostic {
+        range: node.text_range(),
+        severity: Severity::Error,
+        code: "discarded-statement",
+        message: format!(
+            "GNU ld makes no output section of `/DISCARD/`, and stops with \"illegal use \
+             of `/DISCARD/' section\" at {what} in it; only input section descriptions go \
+             there"
+        ),
+    })
 }
 
 /// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no

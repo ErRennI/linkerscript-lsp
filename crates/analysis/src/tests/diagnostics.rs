@@ -1649,6 +1649,47 @@ fn nonconstant_alignments_stop_ld() {
     assert_eq!(diags(&text), [], "{text:?}");
 }
 
+// discarded-statement
+
+/// GNU ld makes no output section of `/DISCARD/`, and stops with "illegal
+/// use of `/DISCARD/' section" where something in it would need one: an
+/// assignment, data, a fill, an `ASSERT` or `CREATE_OBJECT_SYMBOLS`, even
+/// with no input section to discard (probes reject_discard_assignment,
+/// accept_discard_input_sections).
+#[test]
+fn statements_in_discard_stop_ld() {
+    for (body, covered) in [
+        ("x = 1;", "x = 1;"),
+        (". = 4;", ". = 4;"),
+        (". = ALIGN(4);", ". = ALIGN(4);"),
+        ("LONG(0)", "LONG(0)"),
+        ("FILL(0)", "FILL(0)"),
+        ("ASSERT(1, \"m\");", "ASSERT(1, \"m\")"),
+        ("PROVIDE(y = 1);", "PROVIDE(y = 1);"),
+        ("PROVIDE_HIDDEN(y = 1);", "PROVIDE_HIDDEN(y = 1);"),
+        ("CREATE_OBJECT_SYMBOLS", "CREATE_OBJECT_SYMBOLS"),
+        ("*(.comment) x = 1;", "x = 1;"),
+    ] {
+        let text = format!("SECTIONS {{ /DISCARD/ : {{ {body} }} .text : {{ *(.text) }} }}\n");
+        let (d, found) = only(&text, "discarded-statement");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+        assert!(d.message.contains("illegal use"), "{}", d.message);
+    }
+    let text = "SECTIONS { OVERLAY : { /DISCARD/ { x = 1; } } .text : { *(.text) } }\n";
+    assert_eq!(codes(&diags(text)), ["discarded-statement"]);
+    for text in [
+        "SECTIONS { /DISCARD/ : { *(.comment) KEEP(*(.note)) CONSTRUCTORS } }\n",
+        "SECTIONS { /DISCARD/ 0x100 : AT(0x100) { *(.comment) } =0 }\n",
+        "SECTIONS { .text : { x = 1; LONG(0) } }\n",
+    ] {
+        assert_eq!(diags(text), [], "{text:?}");
+    }
+}
+
 // unplaced-section
 
 /// GNU ld places output sections one after the other, and knows the
