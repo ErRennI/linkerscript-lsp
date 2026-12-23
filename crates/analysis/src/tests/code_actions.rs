@@ -163,6 +163,18 @@ fn a_name_that_needs_quotes_gets_them() {
     );
 }
 
+/// After a `"` that no `"` follows, which ld skips with a warning, a
+/// quoted name would pair with it: GNU ld 2.42 links the script as it is
+/// and stops with a syntax error at `>"RAM:dataI"`. No such change is
+/// offered.
+#[test]
+fn no_change_to_a_quoted_name_after_a_lone_quote() {
+    let text = "MEMORY { RAM : ORIGIN = 0x400000, LENGTH = 0x100000\n  \
+                \"RAM:dataI : ORIGIN = 0x600000, LENGTH = 0x100000 }\n\
+                SECTIONS { .text : { *(.text) } >RAM  .data : { *(.data) } >RAM:data }\n";
+    assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
+}
+
 #[test]
 fn a_name_ld_reads_as_a_number_gets_quotes() {
     // In an expression ld reads `ABH` as 0xab, and `$AB` as 0xab anywhere.

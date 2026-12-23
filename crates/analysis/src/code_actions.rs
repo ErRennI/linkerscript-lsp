@@ -708,15 +708,15 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
         .collect();
     close.sort_unstable();
     close.dedup();
+    // A quoted name may pair with a `"` that no `"` followed before, which
+    // ld skips: `checked` leaves out such a change.
     close
         .into_iter()
-        .take(MAX_SUGGESTIONS)
-        .map(|(_, name)| CodeAction {
-            title: format!("Change to `{name}`"),
-            diagnostic_code: d.code,
-            diagnostic_range: d.range,
-            edits: vec![replacement(an, r, name)],
+        .filter_map(|(_, name)| {
+            let fix = (format!("Change to `{name}`"), replacement(an, r, name));
+            checked(an, d, Some(fix))
         })
+        .take(MAX_SUGGESTIONS)
         .collect()
 }
 
