@@ -725,6 +725,51 @@ fn a_comment_glued_to_the_first_word_of_an_address_is_a_product() {
     assert!(!parse(text).errors().is_empty(), "{text:?}");
 }
 
+/// GNU ld's functions are keywords that a `(` follows, which starts their
+/// arguments: in an output section's address, `SIZEOF (NOLOAD)` is the
+/// size of a section named `NOLOAD`, not `SIZEOF` and a section type
+/// (probe accept_address_call_of_type_names, each shape checked with ld
+/// 2.42). `NOLOAD` is a keyword where ld reads the argument of `ALIGN`
+/// or `DEFINED`, a syntax error there.
+#[test]
+fn a_parenthesis_after_a_function_in_an_address_starts_its_arguments() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for address in [
+        "ORIGIN (NOLOAD)",
+        "LENGTH (NOLOAD)",
+        "SIZEOF (NOLOAD)",
+        "ALIGNOF (NOLOAD)",
+        "ADDR (NOLOAD)",
+        "LOADADDR (NOLOAD)",
+        "SIZEOF (COPY)",
+        "1 + SIZEOF (NOLOAD)",
+        "SIZEOF (NOLOAD) (NOLOAD)",
+    ] {
+        let text = section(address);
+        let parse = parse(&text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let node = parse.syntax_node();
+        let call = node
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::CALL_EXPR)
+            .unwrap();
+        assert!(call.to_string().ends_with("(NOLOAD)") || call.to_string().ends_with("(COPY)"));
+        let types = node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::SECTION_TYPE)
+            .count();
+        assert_eq!(
+            types,
+            usize::from(address.ends_with(") (NOLOAD)")),
+            "{text:?}"
+        );
+    }
+    for address in ["ALIGN (NOLOAD)", "DEFINED (NOLOAD)", "ABSOLUTE (NOLOAD)"] {
+        let text = section(address);
+        assert!(!parse(&text).errors().is_empty(), "{text:?}");
+    }
+}
+
 /// In its SCRIPT state, where GNU ld reads the first word of an output
 /// section's address, a number is decimal digits, or hexadecimal ones
 /// after `0x` or `$`, and a `K` or `M`: in `1fx`, `7o` or `1K2` a name or

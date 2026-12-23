@@ -685,9 +685,11 @@ fn at_section_type(p: &Parser, n: usize) -> bool {
 /// Whether the `(` after the current name starts the section type of an
 /// output section whose address expression ends in this name, as in
 /// `.data base + off (NOLOAD) :`, rather than the arguments of a call. A
-/// type of a single keyword, or `()`, must be followed by the `:`.
+/// type of a single keyword, or `()`, must be followed by the `:`. After
+/// a function, a `(` starts its arguments for GNU ld: `SIZEOF (NOLOAD)`
+/// is the size of the section `NOLOAD`.
 pub(super) fn section_type_follows(p: &Parser) -> bool {
-    if !at_section_type(p, 1) {
+    if !at_section_type(p, 1) || super::is_function_keyword(p.current_text()) {
         return false;
     }
     match p.nth(2) {

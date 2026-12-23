@@ -191,6 +191,37 @@ pub(crate) const EXPRESSION_KEYWORDS: &[&str] = &[
     "TYPE",
 ];
 
+/// The functions of GNU ld's expressions, keywords of its lexer that a `(`
+/// follows in its grammar, which starts their arguments. Sorted, for
+/// [`is_function_keyword`].
+const FUNCTION_KEYWORDS: &[&str] = &[
+    "ABSOLUTE",
+    "ADDR",
+    "ALIGN",
+    "ALIGNOF",
+    "ASSERT",
+    "BLOCK",
+    "CONSTANT",
+    "DATA_SEGMENT_ALIGN",
+    "DATA_SEGMENT_END",
+    "DATA_SEGMENT_RELRO_END",
+    "DEFINED",
+    "LENGTH",
+    "LOADADDR",
+    "LOG2CEIL",
+    "MAX",
+    "MIN",
+    "NEXT",
+    "ORIGIN",
+    "SEGMENT_START",
+    "SIZEOF",
+];
+
+/// Whether `word` is one of GNU ld's functions (see [`FUNCTION_KEYWORDS`]).
+pub(crate) fn is_function_keyword(word: &str) -> bool {
+    FUNCTION_KEYWORDS.binary_search(&word).is_ok()
+}
+
 /// The words that ld's lexer returns as keywords in its WILD state, where
 /// it reads section bodies: `KEEP = 1;` there is a syntax error for ld.
 /// (Each was probed as `WORD = 1;` in a body.)
@@ -1238,11 +1269,13 @@ fn block_command(p: &mut Parser, kind: SyntaxKind) {
 mod tests {
     #[test]
     fn keyword_lists_are_sorted() {
-        // `keyword_as_name` looks words up in them with a binary search.
+        // `keyword_as_name` and `is_function_keyword` look words up in them
+        // with a binary search.
         for list in [
             super::SCRIPT_KEYWORDS,
             super::EXPRESSION_KEYWORDS,
             super::WILD_KEYWORDS,
+            super::FUNCTION_KEYWORDS,
         ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
         }
