@@ -676,6 +676,11 @@ fn included_twice_alias_is_error() {
     let d = diagnostics(&an, main);
     assert_eq!(codes(&d), ["included-twice"], "{d:#?}");
     assert_eq!(d[0].severity, Severity::Error);
+    assert_eq!(
+        d[0].message,
+        "`m.ld` is already included, and reading it again defines memory region `R` and \
+         region alias `A` again (ld stops with an error at the `REGION_ALIAS`)"
+    );
     let m = file(&an, "/fixture/m.ld");
     assert!(diagnostics(&an, m).is_empty());
 }

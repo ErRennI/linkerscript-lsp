@@ -852,17 +852,27 @@ fn included_twice(an: &Analysis, defs: &[&Def], repeat: &Repeat) -> Option<Diagn
             "ld will warn and use the later ORIGIN and LENGTH",
         )
     };
-    let names: Vec<String> = regions.iter().map(|d| format!("`{}`", d.name)).collect();
-    let more = if regions.len() > 1 { "s" } else { "" };
+    // Memory regions, then region aliases, each named as what it is.
+    let what = [(false, "memory region", "s"), (true, "region alias", "es")]
+        .iter()
+        .filter_map(|&(alias, kind, plural)| {
+            let names: Vec<String> = regions
+                .iter()
+                .filter(|d| is_alias(d) == alias)
+                .map(|d| format!("`{}`", d.name))
+                .collect();
+            let more = if names.len() > 1 { plural } else { "" };
+            (!names.is_empty()).then(|| format!("{kind}{more} {}", names.join(", ")))
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
     Some(Diagnostic {
         range: repeat.range,
         severity,
         code: "included-twice",
         message: format!(
-            "`{}` is already included, and reading it again defines memory region{more} \
-             {} again ({outcome})",
+            "`{}` is already included, and reading it again defines {what} again ({outcome})",
             file_name(an, repeat.target),
-            names.join(", ")
         ),
     })
 }
