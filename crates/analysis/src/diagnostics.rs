@@ -192,25 +192,26 @@ fn is_file_list(node: &SyntaxNode) -> bool {
 /// files); a plain name there, and in `INPUT` or `GROUP`, makes ld stop
 /// with "cannot find", which it says itself.
 fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
-    let first = node.first_token()?;
-    if first.kind() == SyntaxKind::STRING {
-        return None;
-    }
+    // Most patterns have no comma: they are told apart by their tokens,
+    // before their text is made.
     let before = node
         .prev_sibling_or_token()
-        .and_then(|e| e.into_token())
-        .filter(|t| t.kind() == SyntaxKind::COMMA);
-    let after = node
-        .last_token()
-        .filter(|t| t.kind() == SyntaxKind::COMMA && *t != first);
+        .filter(|e| e.kind() == SyntaxKind::COMMA);
+    let last = node.last_token()?;
+    if before.is_none() && last.kind() != SyntaxKind::COMMA {
+        return None;
+    }
+    let first = node.first_token()?;
+    if first.kind() == SyntaxKind::STRING || (before.is_none() && first == last) {
+        return None;
+    }
     let pattern = node.text().to_string();
     let (range, text) = match before {
         Some(comma) => (
             TextRange::new(comma.text_range().start(), node.text_range().end()),
             format!(",{pattern}"),
         ),
-        None if after.is_some() => (node.text_range(), pattern.clone()),
-        None => return None,
+        None => (node.text_range(), pattern.clone()),
     };
     let name = pattern.trim_end_matches(',');
     if name.is_empty() {
