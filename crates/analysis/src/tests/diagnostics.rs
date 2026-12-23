@@ -260,6 +260,26 @@ fn names_glued_after_section_bodies_are_read_as_ld_reads_them() {
     assert_eq!(covered, "text=0x90");
 }
 
+/// The GNU ld manual writes a space before the `(` of
+/// `INPUT_SECTION_FLAGS`; ld 2.42 links these and places the sections by
+/// their flags (probe accept_section_flags_spaced).
+#[test]
+fn section_flags_after_a_space_are_read_as_flags() {
+    for text in [
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS (SHF_ALLOC) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS\n(SHF_ALLOC) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS /* c */ (SHF_ALLOC) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS (SHF_MERGE & SHF_STRINGS) *(.text) } \
+         .u : { INPUT_SECTION_FLAGS (!SHF_WRITE) *(.text) } }",
+    ] {
+        assert_codes(text, &[]);
+    }
+    let text = "SECTIONS { .t : { INPUT_SECTION_FLAGS ( SHF_NOPE) *(.text) } }";
+    let (d, covered) = only(text, "unknown-section-flag");
+    assert_eq!(covered, "SHF_NOPE");
+    assert!(d.message.contains("`SHF_NOPE`"), "{}", d.message);
+}
+
 #[test]
 fn unknown_section_flags_get_a_warning() {
     // GNU ld 2.42 warns "unrecognized INPUT_SECTION_FLAG SHF_ALLOC/*c*/"

@@ -284,8 +284,13 @@ fn unknown_section_flags(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             });
         }
     };
-    // The keyword and `(` come first.
-    for element in node.children_with_tokens().skip(2) {
+    // The keyword and `(` come first, with whitespace or comments between
+    // them, as in the GNU ld manual's `INPUT_SECTION_FLAGS (SHF_ALLOC)`.
+    let flags = node
+        .children_with_tokens()
+        .skip_while(|element| element.kind() != SyntaxKind::L_PAREN)
+        .skip(1);
+    for element in flags {
         match element {
             NodeOrToken::Token(token)
                 if !token.kind().is_trivia()
