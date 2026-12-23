@@ -341,23 +341,9 @@ pub(crate) fn assignment_operator(written: &str) -> Option<Range<usize>> {
             *start += usize::from(token.len);
             Some((token.kind, at..*start))
         })
-        .find(|(kind, _)| ASSIGN_OPS.contains(kind))
+        .find(|(kind, _)| syntax::ASSIGN_OPS.contains(kind))
         .map(|(_, at)| at)
 }
-
-/// The assignment operators.
-const ASSIGN_OPS: &[SyntaxKind] = &[
-    SyntaxKind::EQ,
-    SyntaxKind::PLUS_EQ,
-    SyntaxKind::MINUS_EQ,
-    SyntaxKind::STAR_EQ,
-    SyntaxKind::SLASH_EQ,
-    SyntaxKind::SHL_EQ,
-    SyntaxKind::SHR_EQ,
-    SyntaxKind::AMP_EQ,
-    SyntaxKind::PIPE_EQ,
-    SyntaxKind::CARET_EQ,
-];
 
 /// Sorts `diags` by start and drops repeats of a code on a range.
 fn finish(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {

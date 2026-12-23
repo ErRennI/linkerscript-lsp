@@ -7,6 +7,7 @@ mod kind;
 mod lexer;
 mod parser;
 
+pub use grammar::ASSIGN_OPS;
 pub use kind::{LinkerScriptLang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 pub use lexer::{lex, Token};
 pub use rowan::{NodeOrToken, TextRange, TextSize, WalkEvent};

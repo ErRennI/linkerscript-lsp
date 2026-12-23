@@ -66,7 +66,8 @@ const TOP_LEVEL: &[(&str, Cmd)] = &[
     ("HIDDEN", Cmd::Provide),
 ];
 
-const ASSIGN_OPS: &[SyntaxKind] = &[
+/// The tokens of the assignment operators.
+pub const ASSIGN_OPS: &[SyntaxKind] = &[
     EQ, PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, SHL_EQ, SHR_EQ, AMP_EQ, PIPE_EQ, CARET_EQ,
 ];
 
