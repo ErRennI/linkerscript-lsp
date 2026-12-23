@@ -234,6 +234,47 @@ fn large_script_diagnostics_budget() {
     assert_grows_linearly("large script diagnostics", half, median);
 }
 
+/// A script of `n` output sections, each loaded after the one before
+/// (`AT(ADDR(...))`) and followed by an assignment to `.` that takes its
+/// address: uses of sections that GNU ld must have placed.
+fn section_uses(n: usize) -> String {
+    let mut text = String::from("SECTIONS {\n  .s0 : { *(.s0) }\n");
+    for k in 1..n {
+        text.push_str(&format!(
+            "  .s{k} : AT(ADDR(.s{})) {{ *(.s{k}) }}\n  . = ADDR(.s{k}) + 1;\n",
+            k - 1
+        ));
+    }
+    text.push_str("}\n");
+    text
+}
+
+/// The diagnostics of a script with 20 000 sections, each used where ld
+/// must have placed it, take less than 3 times those of one with 10 000:
+/// the sections are looked up by name once for all uses.
+#[test]
+fn section_uses_diagnostics_grow_linearly() {
+    let times = median_times_half_and_full(
+        5,
+        20_000,
+        |n| {
+            let mut an = Analysis::default();
+            let file = an.set_file("/bench/uses.ld".into(), section_uses(n));
+            (an, file)
+        },
+        |(an, file)| {
+            let found = diagnostics(&an, file);
+            assert!(found.is_empty(), "{:?}", &found[..found.len().min(3)]);
+            (an, found)
+        },
+    );
+    let Some((half, full)) = times else {
+        eprintln!("section_uses_diagnostics_grow_linearly: skipped in a debug build");
+        return;
+    };
+    assert_grows_linearly("section uses diagnostics", half, full);
+}
+
 /// Completions in the 50 000-line script, whose model is cached (as after
 /// an edit of another file), take less than 100 µs: finding the
 /// token at the cursor costs as much as the depth of the tree, not as the

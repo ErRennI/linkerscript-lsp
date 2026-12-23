@@ -1995,27 +1995,22 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
     if uses.is_empty() {
         return;
     }
-    let scripts: Vec<Vec<(FileId, TextSize, String)>> = roots(an, file)
+    let scripts: Vec<PlacedSections> = roots(an, file)
         .into_iter()
         .map(|root| {
             let model = an.model(root);
-            read_order(an, root, &model)
+            let sections = read_order(an, root, &model)
                 .defs
                 .into_iter()
-                .filter(|d| d.kind == DefKind::Section)
-                .map(|d| (d.file, d.name_range.start(), d.name.clone()))
-                .collect()
+                .filter(|d| d.kind == DefKind::Section);
+            PlacedSections::new(
+                file,
+                sections.map(|d| (d.file, d.name_range.start(), &d.name)),
+            )
         })
         .collect();
     for u in uses {
-        let unplaced = |sections: &Vec<(FileId, TextSize, String)>| {
-            let mut placed = sections
-                .iter()
-                .take_while(|&&(f, at, _)| f != file || at < u.at)
-                .map(|(_, _, name)| name);
-            !placed.any(|n| *n == u.name) && sections.iter().any(|(_, _, n)| *n == u.name)
-        };
-        if scripts.is_empty() || !scripts.iter().all(unplaced) {
+        if scripts.is_empty() || !scripts.iter().all(|s| s.unplaced(&u.name, u.at)) {
             continue;
         }
         out.push(Diagnostic {
@@ -2031,6 +2026,47 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
                 stops = u.stops,
             ),
         });
+    }
+}
+
+/// The output sections of a script in the order GNU ld reads them, looked
+/// up by name, for the uses of sections in one of its files, `file` (see
+/// [`unplaced_sections`]).
+struct PlacedSections {
+    /// Where in the order the first definition of each name is.
+    first: HashMap<String, usize>,
+    /// The definitions in `file`, in the order: where each is in it, and
+    /// the latest start in `file` of one up to it, which never decreases.
+    in_file: Vec<(usize, TextSize)>,
+}
+
+impl PlacedSections {
+    fn new<'a>(
+        file: FileId,
+        sections: impl Iterator<Item = (FileId, TextSize, &'a String)>,
+    ) -> Self {
+        let mut first = HashMap::new();
+        let mut in_file: Vec<(usize, TextSize)> = Vec::new();
+        for (i, (f, at, name)) in sections.enumerate() {
+            first.entry(name.clone()).or_insert(i);
+            if f == file {
+                let latest = in_file.last().map_or(at, |&(_, l)| l.max(at));
+                in_file.push((i, latest));
+            }
+        }
+        PlacedSections { first, in_file }
+    }
+
+    /// Whether the script defines a section `name` and ld has placed none
+    /// of that name where it reads `at` in `file`: none comes before the
+    /// first definition in `file` that starts at `at` or after it.
+    fn unplaced(&self, name: &str, at: TextSize) -> bool {
+        let Some(&first) = self.first.get(name) else {
+            return false;
+        };
+        let k = self.in_file.partition_point(|&(_, latest)| latest < at);
+        let cut = self.in_file.get(k).map_or(usize::MAX, |&(i, _)| i);
+        first >= cut
     }
 }
 
