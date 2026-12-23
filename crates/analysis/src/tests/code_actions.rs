@@ -659,6 +659,23 @@ fn add_region_quotes_the_names_that_need_it() {
             "Add `ROM2` to MEMORY",
             "ROM2",
         ),
+        // ld reads these names on through `:`, `,` and `=`, and declares
+        // them quoted (probe accept_glued_tail_names).
+        (
+            "SECTIONS { .t : {} >RAM:text }",
+            "Add `RAM:text` to MEMORY",
+            "\"RAM:text\"",
+        ),
+        (
+            "SECTIONS { .t : {} >RAM AT>ROM, }",
+            "Add `ROM,` to MEMORY",
+            "\"ROM,\"",
+        ),
+        (
+            "SECTIONS { .t : {} >RAM=0x90 }",
+            "Add `RAM=0x90` to MEMORY",
+            "\"RAM=0x90\"",
+        ),
     ] {
         assert_edit(
             &format!("{memory}{uses}"),

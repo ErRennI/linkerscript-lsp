@@ -1881,6 +1881,31 @@ fn sections_forms_parse_without_errors() {
     }
 }
 
+/// After `>`, `AT>` and `:` at the end of an output section, GNU ld reads
+/// a name on through `:`, `,` and `=` (probe accept_glued_tail_names):
+/// `RAM:text` is one region, `text=0x90` one segment.
+#[test]
+fn names_after_section_bodies_go_on_as_ld_reads_them() {
+    let s = "SECTIONS { .a : { } >RAM:text .b : { } >RAM AT>ROM:text :data \
+             .c : { } :text=0x90 .d : { } >RAM, .e : { } :text, :data= }";
+    assert_no_errors(s);
+    assert_eq!(
+        node_texts(s, SyntaxKind::REGION_REF),
+        [">RAM:text", ">RAM", ">RAM,"]
+    );
+    assert_eq!(node_texts(s, SyntaxKind::LMA_REGION_REF), ["AT>ROM:text"]);
+    assert_eq!(
+        node_texts(s, SyntaxKind::PHDR_REF),
+        [":data", ":text=0x90", ":text,", ":data="]
+    );
+    assert_eq!(node_texts(s, SyntaxKind::FILL_EXPR), Vec::<String>::new());
+    // With spaces, they are read apart.
+    let s = "SECTIONS { .a : { } >RAM :text , .b : { } :text =0x90 }";
+    assert_eq!(node_texts(s, SyntaxKind::REGION_REF), [">RAM"]);
+    assert_eq!(node_texts(s, SyntaxKind::PHDR_REF), [":text", ":text"]);
+    assert_eq!(node_texts(s, SyntaxKind::FILL_EXPR), ["=0x90"]);
+}
+
 #[test]
 fn output_section_parts() {
     let s = "SECTIONS { .data 0x100 (NOLOAD) : AT(_sidata) ALIGN(4) SUBALIGN(2) { } \

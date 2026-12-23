@@ -3,9 +3,8 @@
 
 use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
-    include_cmd, ld_script_name_len, paren_command, script_assignment_at, script_name,
-    script_name_len, skip_what_script_skips, token_after_script_skipped, top_level_cmd, Assignment,
-    Cmd, ASSIGN_OPS,
+    include_cmd, ld_script_name_len, paren_command, script_assignment_at, skip_what_script_skips,
+    token_after_script_skipped, top_level_cmd, Assignment, Cmd, ASSIGN_OPS, LD_SCRIPT_NAME_TOKENS,
 };
 use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -659,8 +658,11 @@ fn section_tail(p: &mut Parser) {
 }
 
 /// `prefix` tokens and a name as a `NAME_REF`, together as a node of `kind`.
-/// A name is missing where the next output section starts on a line of its
-/// own (see [`at_section_line`]), unless that section starts after it.
+/// GNU ld reads the name in its SCRIPT state, on through `:`, `,` and `=`
+/// (see [`LD_SCRIPT_NAME_TOKENS`]): `RAM:text` in `>RAM:text` is one
+/// region. A name is missing where the next output section starts on a
+/// line of its own (see [`at_section_line`]), unless that section starts
+/// after it.
 fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str) {
     let m = p.start();
     for _ in 0..prefix {
@@ -670,12 +672,15 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
     let len = if p.at(STRING) {
         1
     } else {
-        script_name_len(p, 0)
+        ld_script_name_len(p, 0)
     };
     if at_name && (!at_section_line(p) || section_header_after(p, len, false)) {
         let name = p.start();
         if !p.eat(STRING) {
-            script_name(p);
+            p.bump_any();
+            while p.at_any(LD_SCRIPT_NAME_TOKENS) && p.at_joined() {
+                p.bump_any();
+            }
         }
         name.complete(p, NAME_REF);
     } else {

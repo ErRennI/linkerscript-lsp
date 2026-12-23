@@ -236,6 +236,29 @@ fn undefined_phdr() {
 }
 
 #[test]
+fn names_glued_after_section_bodies_are_read_as_ld_reads_them() {
+    // GNU ld 2.42 reads `RAM:text` as one region, warns "memory region
+    // `RAM:text' not declared" and links (probe accept_glued_tail_names).
+    let memory = "MEMORY { RAM : ORIGIN = 0x1000, LENGTH = 0x1000 }\n";
+    for text in [
+        format!("{memory}SECTIONS {{ .t : {{ *(.text) }} >RAM:text }}"),
+        format!("{memory}PHDRS {{ text PT_LOAD; }}\nSECTIONS {{ .t : {{}} >RAM:text :text }}"),
+        format!("{memory}SECTIONS {{ .t : {{}} >RAM AT>RAM:text }}"),
+    ] {
+        assert_codes(&text, &["undefined-region"]);
+        let (d, covered) = only(&text, "undefined-region");
+        assert_eq!(d.severity, Severity::Warning, "{text}");
+        assert_eq!(covered, "RAM:text");
+    }
+    // A segment `text=0x90` does not exist: "section `.t' assigned to
+    // non-existent phdr `text=0x90'" (probe linkfail_glued_tail_phdr).
+    let text = "PHDRS { text PT_LOAD; } SECTIONS { .t : { *(.text) } :text=0x90 }";
+    let (d, covered) = only(text, "undefined-phdr");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(covered, "text=0x90");
+}
+
+#[test]
 fn quoted_phdr_is_defined() {
     // GNU ld 2.42 links this: `"p"` defines the segment `p`.
     assert_codes(
