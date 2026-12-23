@@ -37,6 +37,9 @@ pub(crate) enum LexMode {
     /// The files of `INPUT(...)` and `GROUP(...)`, and of `AS_NEEDED(...)`
     /// in them (ld's INPUTLIST state).
     FileList,
+    /// The inside of `VERSION { ... }` (ld's VERS_SCRIPT and VERS_NODE
+    /// states), where no name goes on through `/`.
+    Version,
 }
 
 /// The byte order mark, which some editors write at the start of a file.
@@ -193,7 +196,7 @@ impl Before {
         let in_name = match mode {
             LexMode::Wild | LexMode::FileList => matches!(kind, IDENT | NUMBER),
             LexMode::Expression => kind == IDENT,
-            LexMode::Script => false,
+            LexMode::Script | LexMode::Version => false,
         };
         Before {
             last: Some(kind),
@@ -224,6 +227,10 @@ pub(crate) fn next_token(rest: &str, before: &mut Before, mode: LexMode) -> (Syn
         LexMode::Expression => expression_token(rest, *before),
         LexMode::Wild => wild_token(rest, *before),
         LexMode::FileList => file_list_token(rest, *before),
+        LexMode::Version => {
+            let (kind, len) = version_token(rest, *before);
+            (kind, len, false)
+        }
     };
     *before = Before {
         last: Some(kind),
@@ -247,6 +254,20 @@ fn script_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
         return word(rest);
     }
     operator(rest).unwrap_or_else(|| invalid(rest, starts_token))
+}
+
+/// A token of [`LexMode::Version`], as GNU ld's version script states read
+/// it: as in [`LexMode::Script`], but the names there have no `/`, so that
+/// `/*` opens a comment right after a name too (`foo/*c*/` is `foo`), and
+/// `/` alone starts no token (ld skips it with a warning).
+fn version_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
+    if rest.starts_with("/*") {
+        comment(rest)
+    } else if rest.starts_with('/') {
+        (ERROR, 1)
+    } else {
+        script_token(rest, before)
+    }
 }
 
 /// A token of [`LexMode::Expression`], as GNU ld's EXPRESSION state reads
@@ -683,6 +704,13 @@ mod tests {
         assert_eq!(kinds("a/b"), [IDENT, SLASH, IDENT]);
         assert_eq!(kinds("/**/x"), [COMMENT, IDENT]);
         assert_eq!(kinds("/=1"), [SLASH_EQ, NUMBER]);
+    }
+    #[test]
+    fn version_names_have_no_slash() {
+        let version = |s| kinds_in(LexMode::Version, s);
+        assert_eq!(version("foo/*c*/;"), [IDENT, COMMENT, SEMICOLON]);
+        assert_eq!(version("a/b"), [IDENT, ERROR, IDENT]);
+        assert_eq!(version("ns::f*"), [IDENT, COLON, COLON, IDENT, STAR]);
     }
     #[test]
     fn lex_slash_star_glued_to_a_name_is_a_glob() {

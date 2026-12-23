@@ -1,6 +1,7 @@
 //! `VERSION { [name] { global: patterns; local: ...; extern "C++" { ... }; } [dep]; ... }`.
 
 use super::at_command_start;
+use crate::lexer::LexMode;
 use crate::parser::{Marker, Parser};
 use crate::SyntaxKind::{self, *};
 
@@ -9,9 +10,12 @@ const PATTERN_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, STRING, STAR, QUESTION, L_BRACK, R_BRACK, COLON, MINUS, PLUS, TILDE, BANG,
 ];
 
-/// The current token must be `{`.
+/// The current token must be `{`. GNU ld reads what follows it in the
+/// states of version scripts ([`LexMode::Version`]), up to its `}`, and
+/// commands after that.
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
+    p.relex(LexMode::Version);
     loop {
         let before = p.progress();
         match p.current() {
@@ -23,6 +27,7 @@ pub(super) fn block(p: &mut Parser) {
         p.ensure_progress(before);
     }
     p.expect(R_CURLY);
+    p.relex(LexMode::Script);
 }
 
 fn version_node(p: &mut Parser) {

@@ -1748,6 +1748,52 @@ fn version_forms() {
     assert!(!parse("VERSION { V { a } ; }").errors().is_empty());
 }
 
+/// GNU ld's version script names have no `/`: `/*` opens a comment right
+/// after one, and `/` alone is skipped with "ignoring invalid character"
+/// (probe accept_version_comments).
+#[test]
+fn version_names_end_before_slashes() {
+    for (text, names, patterns) in [
+        (
+            "VERSION { V1 { global: foo/*c*/; local: *; }; }",
+            &["V1"][..],
+            &["foo", "*"][..],
+        ),
+        ("VERSION { V1/*c*/ { global: foo; }; }", &["V1"], &["foo"]),
+        (
+            "VERSION { V0 { }; V1 { global: foo; } V0/*c*/; }",
+            &["V0", "V1"],
+            &["foo"],
+        ),
+        (
+            "VERSION { V1 { global: extern \"C++\" { ns::f/*c*/; }; }; }",
+            &["V1"],
+            &["ns::f"],
+        ),
+        ("VERSION { V1 { global: foo/; }; }", &["V1"], &["foo"]),
+    ] {
+        let p = parse(text);
+        assert_eq!(p.errors(), [], "{text:?}\n{}", debug_tree(text));
+        let version_names: Vec<String> = p
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::VERSION_NODE)
+            .filter_map(|n| n.children().find(|c| c.kind() == SyntaxKind::NAME))
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(version_names, names, "{text:?}");
+        assert_eq!(node_texts(text, SyntaxKind::VERSION_PATTERN), patterns);
+        // What follows the block is lexed as commands again.
+        let after = format!("{text}\nSECTIONS {{ .t : {{ o1/*.o(.text) }} }}");
+        assert_no_errors(&after);
+        assert_eq!(node_texts(&after, SyntaxKind::FILE_PATTERN), ["o1/*.o"]);
+    }
+    // Between two names, `/` separates them: ld stops with a syntax error.
+    assert!(!parse("VERSION { V1 { global: a/b; }; }")
+        .errors()
+        .is_empty());
+}
+
 #[test]
 fn deep_version_extern_does_not_overflow() {
     parse_on_analysis_stack(format!(
