@@ -615,6 +615,73 @@ fn keywords_of_lds_lexer_are_no_names() {
     }
 }
 
+/// The first word of an output section's address is the lookahead of
+/// GNU ld's parser after the name, read in its SCRIPT state: the keywords
+/// of that state (`ENTRY`, `MEMORY`, `o`, `ALIGN` with no `(`, ...) are
+/// syntax errors there, and the words that are keywords only in
+/// expressions, `NOLOAD`, `COPY`, `DSECT`, `INFO`, `READONLY` and `TYPE`,
+/// are names (probes accept_address_word_type_names,
+/// reject_address_word_keyword; each word checked with ld 2.42).
+#[test]
+fn a_one_word_address_is_read_in_the_script_state() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for address in [
+        "ENTRY",
+        "AFTER",
+        "BEFORE",
+        "EXTERN",
+        "INPUT",
+        "MEMORY",
+        "SECTIONS",
+        "VERSION",
+        "o",
+        "org",
+        "l",
+        "len",
+        "ALIGN",
+        "NEXT",
+        "AT",
+        "SUBALIGN",
+        "ONLY_IF_RW",
+        "INCLUDE x",
+        "ENTRY + 1",
+        "FLOAT",
+        "NOFLOAT",
+        "INSERT",
+        "FORCE_COMMON_ALLOCATION",
+    ] {
+        assert!(!parse(&section(address)).errors().is_empty(), "{address:?}");
+    }
+    for address in [
+        "NOLOAD",
+        "COPY",
+        "DSECT",
+        "INFO",
+        "READONLY",
+        "TYPE",
+        "NOLOAD + 1",
+        "COPY (NOLOAD)",
+        "SIZEOF_HEADERS",
+        "ALIGN(4)",
+        "ALIGN (4)",
+        "noload",
+        "x",
+    ] {
+        let text = section(address);
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+    let text = "SECTIONS { .text NOLOAD : AT(4) { *(.text) } }";
+    assert!(
+        parse(text).errors().is_empty(),
+        "{:?}",
+        parse(text).errors()
+    );
+}
+
 /// GNU ld's grammar for input section descriptions (probes
 /// accept_input_section_grammar and reject_input_section_*): `KEEP` takes
 /// one description; a sorting keyword wraps one pattern, nested only as

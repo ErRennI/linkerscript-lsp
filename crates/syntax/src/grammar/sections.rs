@@ -570,7 +570,11 @@ fn first_word_of_address(p: &mut Parser) {
         return;
     }
     let ld = ld_script_name_len(p, 0);
-    if ld == 1 || (1..ld).any(|n| p.nth(n) == COLON) {
+    if ld == 1 {
+        one_word_address(p);
+        return;
+    }
+    if (1..ld).any(|n| p.nth(n) == COLON) {
         return;
     }
     if p.nth(ld) == L_PAREN && !at_section_type(p, ld) {
@@ -585,6 +589,24 @@ fn first_word_of_address(p: &mut Parser) {
         return;
     }
     p.script_name_at(ld);
+}
+
+/// A first word of an address that is one token, as `NOLOAD` or `ENTRY`:
+/// GNU ld reads it in its SCRIPT state, where `NOLOAD`, `COPY`, `TYPE` and
+/// the other words that are keywords only in expressions are names, and
+/// the keywords of that state are syntax errors, but for `SIZEOF_HEADERS`,
+/// which is an expression there too, and the functions, which a `(`
+/// follows.
+fn one_word_address(p: &mut Parser) {
+    let call = p.nth(1) == L_PAREN && !section_type_follows(p);
+    // A command with its opener, as `INCLUDE f.ld`, is left to the
+    // expression, which ends before it.
+    let command = super::at_command_start_in_expression(p);
+    if !p.at(IDENT) || call || command || p.at_kw("SIZEOF_HEADERS") {
+        return;
+    }
+    keyword_as_name(p, |_| 1, SCRIPT_KEYWORDS);
+    p.script_name_at(1);
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr
