@@ -1097,6 +1097,22 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
     }
     let count = call.args().count();
     let (min, max) = (usize::from(doc.min_args), usize::from(doc.max_args));
+    let args = call
+        .syntax()
+        .children()
+        .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+        .map_or(range, |list| list.text_range());
+    // `SIZEOF_HEADERS` is a value of its own for ld, which stops at a `(`
+    // after it.
+    if max == 0 {
+        out.push(Diagnostic {
+            range: args,
+            severity: Severity::Error,
+            code: "arg-count",
+            message: format!("`{name}` is written without parentheses for GNU ld"),
+        });
+        return;
+    }
     if (min..=max).contains(&count) {
         return;
     }
@@ -1109,11 +1125,6 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         1 => "1 was given".to_string(),
         n => format!("{n} were given"),
     };
-    let args = call
-        .syntax()
-        .children()
-        .find(|n| n.kind() == SyntaxKind::ARG_LIST)
-        .map_or(range, |list| list.text_range());
     out.push(Diagnostic {
         range: args,
         severity: Severity::Error,

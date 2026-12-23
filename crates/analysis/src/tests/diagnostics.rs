@@ -1276,6 +1276,22 @@ fn arg_count() {
     assert_codes("x = ALIGN(4) + ALIGN(., 4);\n", &[]);
 }
 
+/// `SIZEOF_HEADERS` is no function for GNU ld but a value of its own,
+/// written without parentheses: `SIZEOF_HEADERS()` is a syntax error
+/// (probe reject_sizeof_headers_call).
+#[test]
+fn sizeof_headers_takes_no_parentheses() {
+    for text in ["x = SIZEOF_HEADERS();\n", "x = SIZEOF_HEADERS (1);\n"] {
+        let (d, _) = only(text, "arg-count");
+        assert_eq!(d.severity, Severity::Error);
+        assert_eq!(
+            d.message,
+            "`SIZEOF_HEADERS` is written without parentheses for GNU ld"
+        );
+    }
+    assert_codes("x = SIZEOF_HEADERS;\n", &[]);
+}
+
 #[test]
 fn arg_count_is_not_reported_on_syntax_errors() {
     assert_codes("x = MAX(1, );\n", &["syntax"]);
