@@ -686,6 +686,45 @@ fn a_one_word_address_is_read_in_the_script_state() {
     );
 }
 
+/// Right after a name, `/*` opens no comment in GNU ld's SCRIPT state,
+/// where it reads the first word of an output section's address: it reads
+/// the `/` on with the name, and the `*` after it in its EXPRESSION state,
+/// as a product. So `.text x/* 2 : {` is the address `x/ * 2` (`ld
+/// --defsym 'x/=0x2000'` places `.text` at 0x4000; probe
+/// accept_address_word_glued_comment, each shape checked with ld 2.42).
+#[test]
+fn a_comment_glued_to_the_first_word_of_an_address_is_a_product() {
+    for (address, name, rest) in [
+        ("x/* 2", "x/", "2"),
+        ("x/* y", "x/", "y"),
+        ("x/* (y)", "x/", "(y)"),
+        ("x/*(y)", "x/", "(y)"),
+        ("./* 2", "./", "2"),
+        ("NOLOAD/* 2", "NOLOAD/", "2"),
+        ("BLOCK/* (4)", "BLOCK/", "(4)"),
+        ("LOADADDR/* (.a)", "LOADADDR/", "(.a)"),
+        ("a-b/* 2", "a-b/", "2"),
+        ("~x/* 2", "~x/", "2"),
+    ] {
+        let text = format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+        let parse = parse(&text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let address = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::SECTION_ADDR)
+            .and_then(|n| n.first_child())
+            .unwrap();
+        assert_eq!(address.kind(), SyntaxKind::BIN_EXPR, "{text:?}");
+        let operands: Vec<_> = address.children().map(|n| n.to_string()).collect();
+        assert_eq!(operands, [name, rest], "{text:?}");
+    }
+    // A comment that `*/` closes leaves an operator with nothing after it,
+    // a syntax error for ld too.
+    let text = "SECTIONS { .text x/* c */ : { *(.text) } }";
+    assert!(!parse(text).errors().is_empty(), "{text:?}");
+}
+
 /// In its SCRIPT state, where GNU ld reads the first word of an output
 /// section's address, a number is decimal digits, or hexadecimal ones
 /// after `0x` or `$`, and a `K` or `M`: in `1fx`, `7o` or `1K2` a name or

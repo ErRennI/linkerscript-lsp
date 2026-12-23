@@ -1106,7 +1106,9 @@ fn glued_operator_names_the_operator_ld_read_on_through() {
     for (text, name, op) in [
         ("a = 1; b = 2; x = a~b;", "a~b", "`~`"),
         ("x = ./2;", "./2", "`/`"),
-        ("y = 8; x = y/*2;", "y/", "`/`"),
+        // ld reads the `*` as a product, so that spaces around `/` would
+        // make no division.
+        ("y = 8; x = y/*2;", "y/", "`/*`"),
         (
             "MEMORY { R : ORIGIN = base/2, LENGTH = 1K }",
             "base/2",
@@ -1137,6 +1139,23 @@ fn a_comment_glued_to_a_name_is_no_comment_for_ld() {
          `/*`, it does"
     );
     assert_codes("_end = 1; x = _end /* c */;", &[]);
+    // With no `*/` after it, ld reads the `*` as a product: `x/ * 2`
+    // (probe accept_address_word_glued_comment).
+    for text in [
+        "x = _end/* 2;",
+        "SECTIONS { .text x/* 2 : { *(.text) } }",
+        "SECTIONS { .text x/*(y) : { *(.text) } }",
+    ] {
+        let (d, _) = only(text, "glued-operator");
+        assert!(
+            d.message.ends_with(
+                "and the `*` after it as a product: right after a name, `/*` starts no \
+                 comment for ld"
+            ),
+            "{text}: {}",
+            d.message
+        );
+    }
 }
 
 #[test]

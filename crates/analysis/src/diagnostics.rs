@@ -579,9 +579,7 @@ fn undefined_names(
                         ),
                     )
                 } else {
-                    let after = &text[r.range.end().into()..];
-                    let comment_after = after.starts_with('*') && after[1..].contains("*/");
-                    undefined_symbol(written, &r.name, comment_after)
+                    undefined_symbol(written, &r.name, &text[r.range.end().into()..])
                 };
                 (Severity::Warning, code, message)
             }
@@ -750,24 +748,33 @@ fn lays_out_all_sections(an: &Analysis, file: FileId) -> bool {
 }
 
 /// The code and message of a use, written `written`, of the symbol `name`,
-/// which is not defined, and which what reads as a comment follows if
-/// `comment_after`. GNU ld reads a name in an expression on through `/`
-/// and `~`, so that `y/2` is a symbol for it, not a division, and
-/// `_end/* c */` the symbol `_end/` and then `* c */`; such a name, unless
+/// which is not defined, and which the text `after` follows. GNU ld reads
+/// a name in an expression on through `/` and `~`, so that `y/2` is a
+/// symbol for it, not a division, `_end/* c */` the symbol `_end/` and then
+/// `* c */`, and `x/* 2` the symbol `x/` times 2; such a name, unless
 /// quoted, gets the code `glued-operator`, which says so.
-fn undefined_symbol(written: &str, name: &str, comment_after: bool) -> (&'static str, String) {
+fn undefined_symbol(written: &str, name: &str, after: &str) -> (&'static str, String) {
     let glued = if written.starts_with('"') {
         None
     } else {
         written.chars().find(|&c| matches!(c, '/' | '~'))
     };
+    let star_after = written.ends_with('/') && after.starts_with('*');
     match glued {
-        Some('/') if comment_after && written.ends_with('/') => (
+        Some('/') if star_after && after[1..].contains("*/") => (
             "glued-operator",
             format!(
                 "ld reads `{name}` as one symbol name, which is not defined in the script: \
                  right after a name, `/*` starts no comment for ld; with a space before \
                  `/*`, it does"
+            ),
+        ),
+        Some('/') if star_after => (
+            "glued-operator",
+            format!(
+                "ld reads `{name}` as one symbol name, which is not defined in the script, \
+                 and the `*` after it as a product: right after a name, `/*` starts no \
+                 comment for ld"
             ),
         ),
         Some('/') => (

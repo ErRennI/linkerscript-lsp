@@ -582,6 +582,15 @@ fn first_word_of_address(p: &mut Parser) {
         return;
     }
     let ld = ld_script_name_len(p, 0);
+    let last = ld - 1;
+    if p.nth_rest(last)[p.nth_text(last).len()..].starts_with("/*") {
+        // Right after a name, `/*` opens no comment for ld: it reads the
+        // `/` on with the word, and the `*` after it in its EXPRESSION
+        // state, so that `x/* 2` is `x/` times 2. Lexed as an expression,
+        // the `/` is a token of its own.
+        p.script_name_at(ld + 1);
+        return;
+    }
     if ld == 1 {
         one_word_address(p);
         return;
