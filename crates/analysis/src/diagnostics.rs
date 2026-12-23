@@ -1289,7 +1289,15 @@ fn region_alias_order(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<D
             .iter()
             .filter(|r| r.file == file && r.kind == DefKind::Region)
     };
-    if refs().next().is_none() {
+    // Without a `REGION_ALIAS`, which ld reads as it comes to it, no use
+    // comes too early.
+    let aliases = || {
+        model.defs().iter().any(|d| {
+            d.kind == DefKind::Region
+                && an.file_text(d.file)[d.full_range].starts_with("REGION_ALIAS")
+        })
+    };
+    if refs().next().is_none() || !aliases() {
         return;
     }
     let positions = read_positions(an, root);
@@ -1924,7 +1932,7 @@ fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut
 fn failing_assert(node: &SyntaxNode) -> Option<Diagnostic> {
     let args = match node.kind() {
         SyntaxKind::CALL_EXPR => {
-            if CallExpr::cast(node.clone())?.func_name() != "ASSERT" {
+            if node.first_token()?.text() != "ASSERT" {
                 return None;
             }
             node.children().find(|c| c.kind() == SyntaxKind::ARG_LIST)?
@@ -1992,11 +2000,15 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     let body = node
         .parent()
         .filter(|p| p.kind() == SyntaxKind::SECTION_BODY)?;
+    // The name is looked at in the green tree, which makes no node
+    // handles, and is put together only if it is as long as `/DISCARD/`.
     let statement = body.parent()?;
-    let name = statement
-        .children()
-        .find(|c| c.kind() == SyntaxKind::NAME)?;
-    if name.text() != "/DISCARD/" {
+    let green = statement.green();
+    let name = green.children().find_map(|c| match c {
+        NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::NAME => Some(n),
+        _ => None,
+    })?;
+    if name.text_len() != TextSize::of("/DISCARD/") || name.to_string() != "/DISCARD/" {
         return None;
     }
     let what = match node.kind() {
@@ -2210,13 +2222,86 @@ fn is_whole_expression(node: &SyntaxNode) -> bool {
 /// The values are worked out bottom-up in one walk, so that this takes
 /// time in proportion to the size of `expr`, however deep it is.
 fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
-    fold(expr, out);
+    // Most expressions have no division that ld works out as it parses;
+    // looking at the green tree makes no node handles.
+    if green_constant_division(&expr.green()) {
+        fold(expr, out);
+    }
+}
+
+/// Whether the green expression `node` has a `/` or `%` whose operands
+/// may both be constants: in a `BIN_EXPR`, none of the operands up to its
+/// divisor is [`green_unknown`], as [`fold`] folds them from the left.
+fn green_constant_division(node: &rowan::GreenNodeData) -> bool {
+    let binary = syntax_kind(node.kind()) == SyntaxKind::BIN_EXPR;
+    let (mut known, mut division) = (true, false);
+    for child in node.children() {
+        match child {
+            NodeOrToken::Token(t) => {
+                if !syntax_kind(t.kind()).is_trivia() {
+                    division = matches!(
+                        syntax_kind(t.kind()),
+                        SyntaxKind::SLASH | SyntaxKind::PERCENT
+                    );
+                }
+            }
+            NodeOrToken::Node(n) => {
+                if green_constant_division(n) {
+                    return true;
+                }
+                if binary {
+                    known &= !green_unknown(n);
+                    if division && known {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The value of `expr`, an expression node, if GNU ld works it out as it
-/// parses it (see [`parse_time_value`]).
+/// parses it (see [`parse_time_value`]). A symbol, `.` or a call other
+/// than `MIN`, `MAX` and `LOG2CEIL` anywhere in it leaves it unknown, as
+/// [`fold`] has it; that is looked for in the green tree first, which
+/// makes no node handles.
 fn constant_value(expr: &SyntaxNode) -> Option<u64> {
+    if green_unknown(&expr.green()) {
+        return None;
+    }
     fold(expr, &mut Vec::new())
+}
+
+/// Whether the green expression `node` holds a name, `.` or a call other
+/// than `MIN`, `MAX` and `LOG2CEIL`, which GNU ld does not fold as it
+/// parses: then its value is not known there.
+fn green_unknown(node: &rowan::GreenNodeData) -> bool {
+    match syntax_kind(node.kind()) {
+        SyntaxKind::NAME_REF | SyntaxKind::DOT_EXPR => true,
+        SyntaxKind::CALL_EXPR => {
+            let folded = node.children().find_map(|c| match c {
+                NodeOrToken::Token(t) if syntax_kind(t.kind()) == SyntaxKind::IDENT => {
+                    Some(matches!(t.text(), "MIN" | "MAX" | "LOG2CEIL"))
+                }
+                _ => None,
+            });
+            folded != Some(true)
+                || node.children().any(|c| match c {
+                    NodeOrToken::Node(n) => green_unknown(n),
+                    NodeOrToken::Token(_) => false,
+                })
+        }
+        _ => node.children().any(|c| match c {
+            NodeOrToken::Node(n) => green_unknown(n),
+            NodeOrToken::Token(_) => false,
+        }),
+    }
+}
+
+/// The kind of a green node or token.
+fn syntax_kind(kind: rowan::SyntaxKind) -> SyntaxKind {
+    <syntax::LinkerScriptLang as rowan::Language>::kind_from_raw(kind)
 }
 
 /// The value of `expr`, an expression node, if GNU ld works it out as it
