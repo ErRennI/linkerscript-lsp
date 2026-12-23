@@ -131,6 +131,13 @@ fn is_verbatim(kind: SyntaxKind) -> bool {
     )
 }
 
+/// A `LITERAL` of more than one token, such as the message `/DISCARD/`
+/// or `a/2` of an `ASSERT`, which GNU ld reads as one name: it is written
+/// as it is.
+fn is_glued_literal(node: &SyntaxNode) -> bool {
+    node.kind() == LITERAL && node.first_token() != node.last_token()
+}
+
 /// Nodes whose `{ }` hold items, each on a line of its own.
 fn is_block(kind: SyntaxKind) -> bool {
     matches!(
@@ -405,7 +412,7 @@ impl<'a> Collector<'a> {
 
     /// [`Collector::node`], with the state of the node set.
     fn node_inside(&mut self, node: &SyntaxNode, depth: usize) {
-        if is_verbatim(node.kind()) {
+        if is_verbatim(node.kind()) || is_glued_literal(node) {
             self.code(node.clone().into(), depth + 1);
         } else if is_block(node.kind()) {
             self.block(node, depth);

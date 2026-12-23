@@ -1125,3 +1125,24 @@ fn format_semantics_preserved() {
         }
     }
 }
+
+#[test]
+fn format_keeps_assert_messages_as_written() {
+    // GNU ld reads `/DISCARD/` and `a/2` as one name where it wants the
+    // message of `ASSERT`; `/ DISCARD/` is a syntax error for it.
+    check_ld_reads_alike(
+        "format-assert-messages",
+        &[
+            (
+                "ASSERT(1, /DISCARD/);\nSECTIONS { .t : { s = .; ASSERT(1, /DISCARD/); } }",
+                "ASSERT(1, /DISCARD/);\nSECTIONS {\n    .t : {\n        s = .;\n        ASSERT(1, /DISCARD/);\n    }\n}\n",
+                &["s"],
+            ),
+            (
+                "ASSERT(1, a/2);\nSECTIONS { .t : { s = .; } }",
+                "ASSERT(1, a/2);\nSECTIONS {\n    .t : {\n        s = .;\n    }\n}\n",
+                &["s"],
+            ),
+        ],
+    );
+}
