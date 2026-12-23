@@ -280,6 +280,23 @@ impl VersionNode {
     }
 }
 
+/// Whether `kind` is an assignment operator, `=`, `+=`, ...
+fn is_assign_op(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        EQ | PLUS_EQ
+            | MINUS_EQ
+            | STAR_EQ
+            | SLASH_EQ
+            | SHL_EQ
+            | SHR_EQ
+            | AMP_EQ
+            | PIPE_EQ
+            | CARET_EQ
+    )
+}
+
 impl Assignment {
     /// The assigned symbol; `None` for `.` (see [`Assignment::target_is_dot`])
     /// or a missing target.
@@ -294,35 +311,26 @@ impl Assignment {
         matches!(self.lhs(), Some(Expr::Dot(_)))
     }
 
-    /// The expression before the operator.
+    /// The expression before the operator, in one pass over the children
+    /// up to the operator.
     fn lhs(&self) -> Option<Expr> {
-        let op = self.op()?;
-        self.0
-            .children()
-            .take_while(|n| n.text_range().end() <= op.text_range().start())
-            .find_map(Expr::cast)
+        let mut lhs = None;
+        for child in self.0.children_with_tokens() {
+            match child {
+                rowan::NodeOrToken::Token(t) if is_assign_op(t.kind()) => return lhs,
+                rowan::NodeOrToken::Node(n) if lhs.is_none() => lhs = Expr::cast(n),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The assignment operator, `=`, `+=`, ...
     pub fn op(&self) -> Option<SyntaxToken> {
-        use SyntaxKind::*;
         self.0
             .children_with_tokens()
             .filter_map(|e| e.into_token())
-            .find(|t| {
-                matches!(
-                    t.kind(),
-                    EQ | PLUS_EQ
-                        | MINUS_EQ
-                        | STAR_EQ
-                        | SLASH_EQ
-                        | SHL_EQ
-                        | SHR_EQ
-                        | AMP_EQ
-                        | PIPE_EQ
-                        | CARET_EQ
-                )
-            })
+            .find(|t| is_assign_op(t.kind()))
     }
 
     /// The assigned expression (the one after the target).
