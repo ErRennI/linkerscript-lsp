@@ -215,7 +215,13 @@ fn builtins_and_keywords_are_not_refs() {
              x = ALIGN(8) + ALIGN(., 4) + NEXT(0x10);\n\
          }\n",
     );
-    assert_eq!(refs(&an, file), named(&[(Symbol, "base")]));
+    // GNU ld 2.42 knows `SIZEOF_HEADERS` in capitals only: `sizeof_headers`
+    // is a symbol ("undefined symbol `sizeof_headers' referenced in
+    // expression").
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Symbol, "base"), (Symbol, "sizeof_headers")])
+    );
     assert_eq!(
         defs(&an, file),
         named(&[(Section, ".note"), (Section, ".ro"), (Symbol, "x")])

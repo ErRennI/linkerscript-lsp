@@ -378,7 +378,7 @@ fn name_ref_kind(name_ref: &SyntaxNode, in_section_type: bool) -> Option<DefKind
     }
     // `.` alone is a `DOT_EXPR`, no `NAME_REF`.
     let text = name_ref.text();
-    if text == "SIZEOF_HEADERS" || text == "sizeof_headers" || in_section_type {
+    if text == "SIZEOF_HEADERS" || in_section_type {
         return None;
     }
     Some(DefKind::Symbol)
