@@ -202,7 +202,14 @@ fn statement(p: &mut Parser, state: LexMode) -> bool {
     }
     match top_level_cmd(p) {
         Some(Cmd::Provide) => assignment_stmt(p, state),
-        Some(Cmd::Assert) => assert_cmd(p),
+        Some(Cmd::Assert) => {
+            assert_cmd(p);
+            // In a section body ld wants a separator after it, as after an
+            // assignment.
+            if state == LexMode::Wild && !p.at_any(&[SEMICOLON, COMMA]) {
+                p.error("expected `;`");
+            }
+        }
         Some(Cmd::Include) => include_cmd(p, state),
         _ => return false,
     }

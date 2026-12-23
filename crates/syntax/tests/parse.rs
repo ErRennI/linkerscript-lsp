@@ -751,6 +751,29 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// In a section body GNU ld wants `;` or `,` after `ASSERT(...)`, as after
+/// an assignment; elsewhere it does not (probes reject_assert_in_body_unended
+/// and accept_assert_separators).
+#[test]
+fn an_assert_in_a_section_body_ends_with_a_separator() {
+    for text in [
+        "SECTIONS { .text : { *(.text) ASSERT(1, \"m\"); } }",
+        "SECTIONS { .text : { *(.text) ASSERT(1, \"m\"), } }",
+        "SECTIONS { ASSERT(1, \"m\") .text : { *(.text) } }",
+        "SECTIONS { .text : { *(.text) } ASSERT(1, \"m\") }",
+        "ASSERT(1, \"m\") SECTIONS { }",
+    ] {
+        assert_no_errors(text);
+    }
+    for text in [
+        "SECTIONS { .text : { *(.text) ASSERT(1, \"m\") } }",
+        "SECTIONS { .text : { ASSERT(1, \"m\") *(.text) } }",
+        "SECTIONS { OVERLAY : { .o1 { *(.text) ASSERT(1, \"m\") } } }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
@@ -3025,7 +3048,7 @@ fn lists_stay_closed_when_lexed_again() {
 #[test]
 fn body_statements_reuse_top_level_nodes() {
     let s = "SECTIONS { .t : { . = ALIGN(4); _etext = .; PROVIDE(e = .); \
-             ASSERT(1, \"m\") INCLUDE x.ld } }";
+             ASSERT(1, \"m\"); INCLUDE x.ld } }";
     assert_no_errors(s);
     assert_eq!(
         node_texts(s, SyntaxKind::ASSIGNMENT),
@@ -3304,7 +3327,7 @@ fn unclosed_sections_ends_at_next_command() {
 #[test]
 fn keywords_valid_in_sections_do_not_end_it() {
     let s = "SECTIONS { .t : { KEEP(*(.a)) SORT(*)(.b) INPUT_SECTION_FLAGS(SHF_ALLOC) *(.c) \
-             EXCLUDE_FILE(x.o) *(.d) PROVIDE(p = .); ASSERT(1, \"m\") INCLUDE f.ld } \
+             EXCLUDE_FILE(x.o) *(.d) PROVIDE(p = .); ASSERT(1, \"m\"); INCLUDE f.ld } \
              ENTRY(main) PROVIDE(q = .); }";
     assert_no_errors(s);
     assert_eq!(parse(s).syntax_node().children().count(), 1);
