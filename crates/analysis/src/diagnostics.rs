@@ -91,6 +91,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
                 walked.extend(glued_comma(&node));
             }
+            SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             _ => {}
         }
     }
@@ -219,6 +220,68 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
              separate the patterns with spaces, as ld has no comma here"
         ),
     })
+}
+
+/// The section flags that GNU ld 2.42 knows in `INPUT_SECTION_FLAGS`
+/// (those of ELF, and `SHF_ARM_PURECODE` on ARM targets).
+const SECTION_FLAGS: &[&str] = &[
+    "SHF_WRITE",
+    "SHF_ALLOC",
+    "SHF_EXECINSTR",
+    "SHF_MERGE",
+    "SHF_STRINGS",
+    "SHF_INFO_LINK",
+    "SHF_LINK_ORDER",
+    "SHF_OS_NONCONFORMING",
+    "SHF_GROUP",
+    "SHF_TLS",
+    "SHF_MASKOS",
+    "SHF_EXCLUDE",
+    "SHF_ARM_PURECODE",
+];
+
+/// Warnings for the flags of `INPUT_SECTION_FLAGS(...)` (`node`) that GNU
+/// ld does not know. A flag is the name of the tokens written without
+/// spaces between them, as ld reads it in its WILD state (`SHF_ALLOC/*c*/`
+/// is one), without one `!` before it. ld warns "unrecognized
+/// INPUT_SECTION_FLAG", and the input section description then matches no
+/// section.
+fn unknown_section_flags(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut flag: Option<(TextRange, String)> = None;
+    let check = |flag: &mut Option<(TextRange, String)>, out: &mut Vec<Diagnostic>| {
+        let Some((range, written)) = flag.take() else {
+            return;
+        };
+        let name = written.strip_prefix('!').unwrap_or(&written);
+        if !SECTION_FLAGS.contains(&name) {
+            out.push(Diagnostic {
+                range,
+                severity: Severity::Warning,
+                code: "unknown-section-flag",
+                message: format!(
+                    "ld does not know the section flag `{name}`: it warns \"unrecognized \
+                     INPUT_SECTION_FLAG\" and this input section description matches no \
+                     section"
+                ),
+            });
+        }
+    };
+    // The keyword and `(` come first.
+    for element in node.children_with_tokens().skip(2) {
+        match element {
+            NodeOrToken::Token(token)
+                if !token.kind().is_trivia()
+                    && !matches!(token.kind(), SyntaxKind::AMP | SyntaxKind::R_PAREN) =>
+            {
+                let (range, written) =
+                    flag.get_or_insert_with(|| (token.text_range(), String::new()));
+                *range = range.cover(token.text_range());
+                written.push_str(token.text());
+            }
+            _ => check(&mut flag, out),
+        }
+    }
+    check(&mut flag, out);
 }
 
 /// The warning for `written`, at `range` in an output section body, which

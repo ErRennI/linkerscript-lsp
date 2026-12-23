@@ -259,6 +259,42 @@ fn names_glued_after_section_bodies_are_read_as_ld_reads_them() {
 }
 
 #[test]
+fn unknown_section_flags_get_a_warning() {
+    // GNU ld 2.42 warns "unrecognized INPUT_SECTION_FLAG SHF_ALLOC/*c*/"
+    // and the description matches no section (probe
+    // accept_glued_section_flag).
+    for (flags, unknown) in [
+        ("SHF_ALLOC/*c*/", "SHF_ALLOC/*c*/"),
+        ("SHF_ALLOC/*c*/ & SHF_WRITE", "SHF_ALLOC/*c*/"),
+        ("SHF_ALLOCX", "SHF_ALLOCX"),
+        ("SHF_WRITE & 0x2", "0x2"),
+        ("!!SHF_WRITE", "!!SHF_WRITE"),
+        ("SHF_ALLOC&shf_write", "shf_write"),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ INPUT_SECTION_FLAGS({flags}) *(.text) }} }}");
+        assert_codes(&text, &["unknown-section-flag"]);
+        let (d, covered) = only(&text, "unknown-section-flag");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(covered, unknown);
+        let name = unknown.strip_prefix('!').unwrap_or(unknown);
+        assert_eq!(
+            d.message,
+            format!(
+                "ld does not know the section flag `{name}`: it warns \"unrecognized \
+                 INPUT_SECTION_FLAG\" and this input section description matches no section"
+            )
+        );
+    }
+    // The flags ld 2.42 knows, `SHF_ARM_PURECODE` on ARM targets.
+    assert_codes(
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_WRITE & SHF_ALLOC & SHF_EXECINSTR & \
+         SHF_MERGE & SHF_STRINGS & SHF_INFO_LINK & SHF_LINK_ORDER & SHF_OS_NONCONFORMING & \
+         SHF_GROUP & SHF_TLS & SHF_MASKOS & SHF_EXCLUDE & !SHF_ARM_PURECODE) *(.text) } }",
+        &[],
+    );
+}
+
+#[test]
 fn quoted_phdr_is_defined() {
     // GNU ld 2.42 links this: `"p"` defines the segment `p`.
     assert_codes(
@@ -920,6 +956,7 @@ const NEW_WARNINGS: &[&str] = &[
     "glued-comma",
     "assignment-as-file",
     "undefined-section",
+    "unknown-section-flag",
 ];
 
 /// The diagnostics with a code of [`NEW_WARNINGS`] of the script `text`.
@@ -938,6 +975,8 @@ fn new_warnings_silent_on_real_scripts() {
     assert_eq!(new_warnings("glued.ld", "y = 8; x = y/2;").len(), 1);
     let as_file = "SECTIONS { .t : { _etext=.; } }";
     assert_eq!(new_warnings("as-file.ld", as_file).len(), 1);
+    let flag = "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOCX) *(.a) } }";
+    assert_eq!(new_warnings("flag.ld", flag).len(), 1);
     let mut scripts = crate::test_utils::corpus();
     match ld_default_script() {
         Some(script) => {

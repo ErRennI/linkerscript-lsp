@@ -1080,7 +1080,8 @@ fn input_section(p: &mut Parser) {
     m.complete(p, INPUT_SECTION);
 }
 
-/// `INPUT_SECTION_FLAGS(flag & !flag ...)`.
+/// `INPUT_SECTION_FLAGS(flag & !flag ...)`, where GNU ld reads each flag in
+/// its WILD state, as a name of patterns.
 fn section_flags(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
@@ -1091,8 +1092,14 @@ fn section_flags(p: &mut Parser) {
         if at_pattern || at_list_end(p) {
             break;
         }
-        if p.at_any(&[IDENT, NUMBER, AMP, BANG]) {
+        if p.at(AMP) {
+            p.bump(AMP);
+        } else if p.at_any(&[IDENT, NUMBER, BANG]) {
+            // A flag is a name of ld's WILD state, as `SHF_ALLOC/*c*/`.
             p.bump_any();
+            while p.at_any(PATTERN_TOKENS) && p.at_joined() {
+                p.bump_any();
+            }
         } else {
             p.err_and_bump("expected a section flag");
         }

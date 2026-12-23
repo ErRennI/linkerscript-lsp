@@ -2763,6 +2763,31 @@ fn unclosed_blocks_before_a_command_report_once() {
     assert_eq!(parse(s).errors().len(), 1, "{}", debug_tree(s));
 }
 
+/// GNU ld reads the flags of `INPUT_SECTION_FLAGS` in its WILD state, as
+/// names of patterns: `SHF_ALLOC/*c*/` is one flag, which ld does not know
+/// (probe accept_glued_section_flag).
+#[test]
+fn section_flags_are_names_of_patterns() {
+    for (s, flags) in [
+        (
+            "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC/*c*/) *(.text) } }",
+            "INPUT_SECTION_FLAGS(SHF_ALLOC/*c*/)",
+        ),
+        (
+            "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC/*c*/ & SHF_WRITE) *(.text) } }",
+            "INPUT_SECTION_FLAGS(SHF_ALLOC/*c*/ & SHF_WRITE)",
+        ),
+        (
+            "SECTIONS { .t : { KEEP(INPUT_SECTION_FLAGS(!SHF_WRITE/*c*/) *(.text)) } }",
+            "INPUT_SECTION_FLAGS(!SHF_WRITE/*c*/)",
+        ),
+    ] {
+        assert_no_errors(s);
+        assert_eq!(node_texts(s, SyntaxKind::INPUT_SECTION_FLAGS), [flags]);
+        assert_eq!(node_texts(s, SyntaxKind::SECTION_PATTERN), [".text"]);
+    }
+}
+
 #[test]
 fn unclosed_section_flags_keep_the_pattern() {
     let s = "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC *(.a) } }";
