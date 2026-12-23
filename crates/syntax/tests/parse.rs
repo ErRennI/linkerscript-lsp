@@ -709,6 +709,48 @@ fn input_sections_follow_lds_grammar() {
     }
 }
 
+/// A keyword of GNU ld's WILD state alone is no pattern for it, but a
+/// syntax error (probe reject_keyword_as_pattern); glued to more of a
+/// pattern, or quoted, it is a pattern.
+#[test]
+fn keywords_of_the_wild_state_are_no_patterns() {
+    let body = |items: &str| format!("SECTIONS {{ .t : {{ {items} *(.text) }} }}");
+    for items in [
+        "*(KEEP)",
+        "*(CONSTRUCTORS)",
+        "*(.a FILL)",
+        "*(LONG)",
+        "*(SORT)",
+        "*(INCLUDE)",
+        "KEEP *(.a)",
+        "EXCLUDE_FILE(KEEP) *(.a)",
+        "*(SORT(KEEP))",
+        "ASCIZ(\"a\")",
+    ] {
+        assert!(!parse(&body(items)).errors().is_empty(), "{items:?}");
+    }
+    for items in [
+        "*(KEEP*)",
+        "*(.KEEP)",
+        "*(\"KEEP\")",
+        "*(keep)",
+        "*(NOLOAD)",
+        "KEEP.o(.a)",
+        // `LINKER_VERSION` and `ASCIZ text` are statements of ld 2.42.
+        "LINKER_VERSION",
+        "LINKER_VERSION;",
+        "ASCIZ \"hello\"",
+        "ASCIZ hello ;",
+    ] {
+        let text = body(items);
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{items:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {

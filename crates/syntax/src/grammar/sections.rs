@@ -5,7 +5,7 @@ use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
     include_cmd, keyword_as_name, ld_script_name_len, paren_command, script_assignment_at,
     skip_what_script_skips, token_after_script_skipped, top_level_cmd, Assignment, Cmd, ASSIGN_OPS,
-    LD_SCRIPT_NAME_TOKENS, SCRIPT_KEYWORDS,
+    LD_SCRIPT_NAME_TOKENS, SCRIPT_KEYWORDS, WILD_KEYWORDS,
 };
 use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -991,10 +991,38 @@ fn statement_item(p: &mut Parser) -> Option<bool> {
         keyword(p, CONSTRUCTORS);
         return Some(true);
     }
+    if p.at_kw("LINKER_VERSION") {
+        keyword(p, LINKER_VERSION);
+        return Some(true);
+    }
+    if p.at_kw("ASCIZ") {
+        asciz(p);
+        return Some(true);
+    }
     if at_command_start(p) || at_output_section_start(p) || at_section_line(p) {
         return Some(false);
     }
     None
+}
+
+/// `ASCIZ text`, which places the text, quoted or a name of GNU ld's WILD
+/// state, as a string ended by a zero byte.
+fn asciz(p: &mut Parser) {
+    let m = p.start();
+    p.bump(IDENT);
+    let text = p.start();
+    if p.at(STRING) {
+        p.bump(STRING);
+    } else if at_wild_name(p) && !at_list_end(p) {
+        p.bump_any();
+        while p.at_any(PATTERN_TOKENS) && p.at_joined() {
+            p.bump_any();
+        }
+    } else {
+        p.error("expected the text of `ASCIZ`");
+    }
+    text.complete(p, LITERAL);
+    m.complete(p, ASCIZ_CMD);
 }
 
 /// Whether a pattern starts here that GNU ld reads on through a `/*`
@@ -1342,6 +1370,11 @@ fn pattern_len(p: &Parser) -> usize {
 /// A pattern as a node of `kind`: a quoted string, or pattern tokens written
 /// without spaces between them. Callers check [`at_wild_name`] first.
 fn pattern(p: &mut Parser, kind: SyntaxKind) {
+    // A keyword the text ends in, as `KEEP` being typed, has its error at
+    // the end.
+    if p.nth(1) != EOF {
+        keyword_as_name(p, pattern_len(p), WILD_KEYWORDS);
+    }
     let m = p.start();
     if !p.eat(STRING) {
         p.bump_any();

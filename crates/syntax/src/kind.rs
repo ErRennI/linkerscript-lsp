@@ -166,6 +166,11 @@ pub enum SyntaxKind {
     FILL_CMD,
     CREATE_OBJECT_SYMBOLS,
     CONSTRUCTORS,
+    /// `LINKER_VERSION` in a section body, which places the version of the
+    /// linker there as a string.
+    LINKER_VERSION,
+    /// `ASCIZ "text"` in a section body; the text is a `LITERAL`.
+    ASCIZ_CMD,
     /// `OVERLAY [start] : [NOCROSSREFS] [AT(lma)] { overlay sections } ...`.
     OVERLAY_CMD,
     /// `name { body } [:phdr...] [=fill]` inside `OVERLAY`; the name is a `NAME`.
