@@ -1160,7 +1160,7 @@ fn comma_glued_before_a_pattern() {
 fn glued_comma_in_every_pattern_context() {
     for (text, covered) in [
         ("SECTIONS { .o : { KEEP(*(.a, .b)) } }", ".a,"),
-        ("SECTIONS { .o : { *(SORT(.a, .b)) } }", ".a,"),
+        ("SECTIONS { .o : { *(SORT(.a,) .b) } }", ".a,"),
         ("SECTIONS { .o : { *(EXCLUDE_FILE(a.o, b.o) .t) } }", "a.o,"),
         ("SECTIONS { .o : { EXCLUDE_FILE(a.o, b.o) *(.t) } }", "a.o,"),
         ("SECTIONS { .o : { *, (.t) } }", "*,"),

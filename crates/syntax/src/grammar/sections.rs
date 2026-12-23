@@ -1030,6 +1030,8 @@ fn keep(p: &mut Parser) {
     skip_what_wild_skips(p);
     p.bump(L_PAREN);
     let list = p.relex_until_close(LexMode::Wild);
+    // GNU ld takes one input section description in `KEEP`.
+    let mut descriptions = 0;
     loop {
         if at_list_end(p) {
             break;
@@ -1039,11 +1041,19 @@ fn keep(p: &mut Parser) {
         // more of it, as in `,foo*`.
         let lone_comma = p.at(COMMA) && !(p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)));
         if at_wild_name(p) && !lone_comma {
+            if descriptions == 1 {
+                p.error_at_current("`KEEP` takes one input section description");
+            }
+            descriptions += 1;
             input_section(p);
         } else {
+            descriptions += 1;
             p.err_recover("expected an input section description", KEEP_RECOVERY);
         }
         p.ensure_progress(before);
+    }
+    if descriptions == 0 && p.at(R_PAREN) {
+        p.error_at_current("expected an input section description");
     }
     p.expect(R_PAREN);
     list.end(p);
@@ -1093,15 +1103,25 @@ fn input_section(p: &mut Parser) {
     if p.at_kw("INPUT_SECTION_FLAGS") && p.nth(1) == L_PAREN {
         section_flags(p);
     }
-    if p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN {
-        exclude_file(p);
-    }
-    if at_sort(p) {
-        sort_spec(p, FILE_PATTERN);
+    // A file pattern that GNU ld reads alone is the name of a file; one in
+    // `EXCLUDE_FILE(...)` or a sort, `SORT(CONSTRUCTORS)` aside, needs the
+    // list of its sections.
+    let wrapped = if p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN {
+        excluded_pattern(p, FILE_PATTERN);
+        true
+    } else if at_sort(p) {
+        let constructors = p.nth_text(2) == "CONSTRUCTORS";
+        sort_spec(p, FILE_PATTERN, &mut Vec::new());
+        !constructors
     } else if at_wild_name(p) && !at_section_line(p) {
         pattern(p, FILE_PATTERN);
+        false
     } else {
         p.error("expected a file name pattern");
+        false
+    };
+    if wrapped && !p.at(L_PAREN) {
+        p.error("expected `(` and the sections of the file pattern");
     }
     if p.at(L_PAREN) {
         let list = p.start();
@@ -1156,9 +1176,9 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
         if p.at(COMMA) {
             p.bump(COMMA);
         } else if at_sort(p) {
-            sort_spec(p, kind);
+            sort_spec(p, kind, &mut Vec::new());
         } else if p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN {
-            exclude_file(p);
+            excluded_pattern(p, kind);
         } else if at_wild_name(p) {
             pattern(p, kind);
         } else if kind == FILE_PATTERN {
@@ -1170,23 +1190,125 @@ fn patterns(p: &mut Parser, kind: SyntaxKind) {
     }
 }
 
-/// `SORT_BY_NAME(patterns)` or another sorting keyword around patterns of
-/// `kind`; these nest. `SORT(CONSTRUCTORS)` sorts the constructors.
-fn sort_spec(p: &mut Parser, kind: SyntaxKind) {
+/// `SORT_BY_NAME(pattern)` or another sorting keyword (or `REVERSE`)
+/// around one pattern of `kind`, in the sorts `outer` around it. These
+/// nest as GNU ld's grammar has them (see [`sorts_nest`]), and a pattern
+/// in them may follow `EXCLUDE_FILE(...)`. `SORT(CONSTRUCTORS)` sorts the
+/// constructors.
+fn sort_spec(p: &mut Parser, kind: SyntaxKind, outer: &mut Vec<&'static str>) {
     if !p.enter() {
         expr::skip_too_deep(p);
         return;
     }
     let m = p.start();
+    let word = SORT_KWS
+        .iter()
+        .copied()
+        .find(|&k| k == p.current_text())
+        .unwrap_or("SORT");
+    // An error is reported at the first sort that does not nest, where ld
+    // stops.
+    let nested = sorts_nest(kind, outer);
+    outer.push(word);
+    if nested && !sorts_nest(kind, outer) {
+        let message = match outer.as_slice() {
+            [_] => format!("GNU ld does not sort file names with `{word}`"),
+            [.., around, _] => format!("GNU ld does not take `{word}` in `{around}`"),
+            [] => unreachable!("the sort was pushed"),
+        };
+        p.error_at_current(&message);
+    }
     p.bump(IDENT);
     p.bump(L_PAREN);
-    if kind == FILE_PATTERN && p.at_kw("CONSTRUCTORS") {
+    let mut items = 0;
+    if p.at_kw("CONSTRUCTORS") {
+        // Only `SORT` and `SORT_BY_NAME` sort the constructors, around
+        // no other sort.
+        if kind != FILE_PATTERN || !matches!(outer.as_slice(), ["SORT" | "SORT_BY_NAME"]) {
+            p.error_at_current("GNU ld does not sort `CONSTRUCTORS` here");
+        }
         keyword(p, CONSTRUCTORS);
+        items += 1;
     }
-    patterns(p, kind);
+    loop {
+        if at_list_end(p) {
+            break;
+        }
+        let before = p.progress();
+        if items == 1 {
+            items += 1;
+            p.error_at_current(&format!("`{word}` takes one pattern"));
+        }
+        if p.at(COMMA) {
+            p.bump(COMMA);
+            items = items.max(1);
+        } else if at_sort(p) {
+            sort_spec(p, kind, outer);
+            items = items.max(1);
+        } else if p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN {
+            excluded_pattern(p, kind);
+            items = items.max(1);
+        } else if at_wild_name(p) {
+            pattern(p, kind);
+            items = items.max(1);
+        } else if kind == FILE_PATTERN {
+            p.err_recover("expected a file name pattern", PATTERN_LIST_RECOVERY);
+        } else {
+            p.err_recover("expected a section name pattern", PATTERN_LIST_RECOVERY);
+        }
+        p.ensure_progress(before);
+    }
+    if items == 0 && p.at(R_PAREN) {
+        p.error_at_current("expected a pattern");
+    }
     p.expect(R_PAREN);
     m.complete(p, SORT_SPEC);
+    outer.pop();
     p.leave();
+}
+
+/// Whether GNU ld's grammar takes the sorts `chain`, from the outermost,
+/// around a pattern of `kind` (or around more of them): `SORT_BY_NAME`,
+/// `SORT_BY_ALIGNMENT`, `SORT_NONE` and `SORT_BY_INIT_PRIORITY` around a
+/// section pattern, one of the first two in another of them, and
+/// `REVERSE` innermost or just around `SORT_BY_NAME` or
+/// `SORT_BY_INIT_PRIORITY`; around a file pattern `SORT_BY_NAME` and
+/// `SORT_NONE`, with `REVERSE` inside them or around `SORT_BY_NAME`.
+fn sorts_nest(kind: SyntaxKind, chain: &[&str]) -> bool {
+    let name = |k: &str| matches!(k, "SORT" | "SORT_BY_NAME");
+    let by = |k: &str| name(k) || k == "SORT_BY_ALIGNMENT";
+    let any = |k: &str| by(k) || matches!(k, "SORT_NONE" | "SORT_BY_INIT_PRIORITY");
+    let file = kind == FILE_PATTERN;
+    let outer = |k: &str| {
+        if file {
+            name(k) || k == "SORT_NONE"
+        } else {
+            any(k)
+        }
+    };
+    match chain {
+        [] | ["REVERSE"] => true,
+        ["REVERSE", inner] => name(inner) || (!file && *inner == "SORT_BY_INIT_PRIORITY"),
+        [a] => outer(a),
+        [a, "REVERSE"] => outer(a),
+        [a, b] => !file && by(a) && by(b),
+        [a, b, "REVERSE"] => !file && by(a) && by(b),
+        _ => false,
+    }
+}
+
+/// `EXCLUDE_FILE(file patterns)` and the pattern of `kind` that it applies
+/// to, which GNU ld wants right after it: no sort and no other
+/// `EXCLUDE_FILE`.
+fn excluded_pattern(p: &mut Parser, kind: SyntaxKind) {
+    exclude_file(p);
+    if at_sort(p) || (p.at_kw("EXCLUDE_FILE") && p.nth(1) == L_PAREN) {
+        p.error_at_current("GNU ld wants a pattern right after `EXCLUDE_FILE(...)`");
+    } else if at_wild_name(p) && !at_list_end(p) {
+        pattern(p, kind);
+    } else {
+        p.error("expected the pattern that `EXCLUDE_FILE(...)` applies to");
+    }
 }
 
 /// `EXCLUDE_FILE(file patterns)`, which applies to the pattern after it.
@@ -1198,6 +1320,9 @@ fn exclude_file(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
     p.bump(L_PAREN);
+    if p.at(R_PAREN) {
+        p.error_at_current("expected a file name pattern");
+    }
     patterns(p, FILE_PATTERN);
     p.expect(R_PAREN);
     m.complete(p, EXCLUDE_FILE);

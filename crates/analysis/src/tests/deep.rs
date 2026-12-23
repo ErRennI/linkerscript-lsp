@@ -15,7 +15,7 @@ use std::thread;
 use crate::{
     completions, diagnostics, document_symbols, eval, folding_ranges, format, goto_definition,
     hover, inlay_hints, prepare_rename, references, rename, semantic_tokens, signature_help,
-    workspace_symbols, Analysis, FileId, Severity, TextSize, ANALYSIS_STACK_SIZE,
+    workspace_symbols, Analysis, FileId, Severity, TextRange, TextSize, ANALYSIS_STACK_SIZE,
 };
 
 /// A stack smaller than the main thread of any platform has (1 MiB on
@@ -220,16 +220,22 @@ fn deepest_nesting_the_parser_takes() {
         format!("x = {}1{};", "ALIGN(".repeat(5_000), ", 4)".repeat(5_000)),
         format!("x = {}1;", "-".repeat(5_000)),
         format!("x = {}c{};", "b ? ".repeat(5_000), " : c".repeat(5_000)),
-        format!(
-            "SECTIONS {{ .t : {{ *({}.a{}) }} }}",
-            "SORT(".repeat(5_000),
-            ")".repeat(5_000)
-        ),
     ] {
         every_feature(text.clone(), 4, move |an, file| {
             assert_eq!(an.parse(file).errors(), [], "{}", &text[..40]);
         });
     }
+    // GNU ld nests two sorts at most: one error, at the third.
+    let text = format!(
+        "SECTIONS {{ .t : {{ *({}.a{}) }} }}",
+        "SORT(".repeat(5_000),
+        ")".repeat(5_000)
+    );
+    every_feature(text, 4, |an, file| {
+        let errors = an.parse(file).errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].range, TextRange::new(30.into(), 34.into()));
+    });
 }
 
 #[test]

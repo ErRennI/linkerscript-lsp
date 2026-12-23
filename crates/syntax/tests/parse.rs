@@ -615,6 +615,100 @@ fn keywords_of_lds_lexer_are_no_names() {
     }
 }
 
+/// GNU ld's grammar for input section descriptions (probes
+/// accept_input_section_grammar and reject_input_section_*): `KEEP` takes
+/// one description; a sorting keyword wraps one pattern, nested only as
+/// ld's grammar has it; `EXCLUDE_FILE` takes names and goes before a
+/// pattern, inside any sort; a wrapped file pattern needs its section
+/// list.
+#[test]
+fn input_sections_follow_lds_grammar() {
+    let body = |items: &str| format!("SECTIONS {{ .t : {{ {items} *(.text) }} }}");
+    for items in [
+        "KEEP(*(.a .b))",
+        "KEEP(SORT(*)(.a))",
+        "KEEP(SORT(*)(SORT(.a)))",
+        "*(SORT(SORT(.a)))",
+        "*(SORT_BY_ALIGNMENT(SORT_BY_NAME(.a)))",
+        "*(SORT_BY_ALIGNMENT(SORT_BY_ALIGNMENT(.a)))",
+        "*(SORT(EXCLUDE_FILE(a.o) .a))",
+        "*(SORT(SORT(EXCLUDE_FILE(a.o) .a)))",
+        "*(SORT(SORT(REVERSE(.a))))",
+        "*(REVERSE(.a))",
+        "*(SORT(REVERSE(.a)))",
+        "*(REVERSE(SORT(.a)))",
+        "*(REVERSE(SORT_BY_INIT_PRIORITY(.a)))",
+        "*(SORT_NONE(REVERSE(.a)))",
+        "*(SORT_BY_INIT_PRIORITY(REVERSE(.a)))",
+        "*(REVERSE(EXCLUDE_FILE(a.o) .a))",
+        "*(SORT(.a) SORT(.b))",
+        "*(SORT(SORT(.a)) .b)",
+        "*(EXCLUDE_FILE(a.o , b.o) .a)",
+        "*(EXCLUDE_FILE(a.o) .a .b)",
+        "*(.a , , .b)",
+        "*(, .a)",
+        "SORT(EXCLUDE_FILE(a.o) *)(.a)",
+        "SORT(*)(SORT(.a))",
+        "SORT(REVERSE(*))(.a)",
+        "SORT_NONE(REVERSE(*))(.a)",
+        "SORT_NONE(*)(.a)",
+        "REVERSE(*)(.a)",
+        "REVERSE(SORT(*))(.a)",
+        "SORT(*) (.a)",
+        "SORT(CONSTRUCTORS)",
+        "SORT_BY_NAME(CONSTRUCTORS)",
+        "foo.o",
+    ] {
+        let text = body(items);
+        assert!(
+            parse(&text).errors().is_empty(),
+            "{items:?}: {:?}",
+            parse(&text).errors()
+        );
+    }
+    for items in [
+        "KEEP()",
+        "KEEP(*(.a) *(.b))",
+        "KEEP(: *(foo))",
+        "SORT(.a, .b)",
+        "*(SORT(.a .b))",
+        "*(SORT(.a , .b))",
+        "*(SORT(.a ,))",
+        "*(SORT(, .a))",
+        "*(SORT())",
+        "*(SORT(SORT(SORT(.a))))",
+        "*(SORT_NONE(SORT(.a)))",
+        "*(SORT_BY_INIT_PRIORITY(SORT(.a)))",
+        "*(SORT_BY_NAME(SORT_NONE(.a)))",
+        "*(SORT(EXCLUDE_FILE(a.o) .a .b))",
+        "*(SORT(REVERSE(.a) .b))",
+        "*(REVERSE(REVERSE(.a)))",
+        "*(REVERSE(SORT(SORT(.a))))",
+        "*(SORT(REVERSE(SORT(.a))))",
+        "*(REVERSE(SORT_NONE(.a)))",
+        "*(REVERSE(SORT_BY_ALIGNMENT(.a)))",
+        "*(EXCLUDE_FILE(a.o) SORT(.a))",
+        "*(EXCLUDE_FILE(a.o) EXCLUDE_FILE(b.o) .a)",
+        "*(EXCLUDE_FILE() .a)",
+        "*(EXCLUDE_FILE(a.o))",
+        "*(SORT(CONSTRUCTORS))",
+        "SORT(a.o b.o)(.text)",
+        "SORT(SORT(*))(.a)",
+        "SORT_BY_ALIGNMENT(*)(.a)",
+        "SORT_BY_INIT_PRIORITY(*)(.a)",
+        "EXCLUDE_FILE(a.o) SORT(*)(.a)",
+        "EXCLUDE_FILE(a.o) EXCLUDE_FILE(b.o) *(.a)",
+        "EXCLUDE_FILE(a.o) *",
+        "SORT(*)",
+        "REVERSE(*)",
+        "SORT(CONSTRUCTORS *)",
+        "SORT_NONE(CONSTRUCTORS)",
+        "REVERSE(CONSTRUCTORS)",
+    ] {
+        assert!(!parse(&body(items)).errors().is_empty(), "{items:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
@@ -1982,7 +2076,9 @@ fn deepest_nesting_is_fine() {
 #[test]
 fn every_kind_of_nesting_has_the_same_limit() {
     // 5 000 levels of one kind parse, 5 001 give one error.
-    let kinds: [fn(usize) -> String; 6] = [
+    // (Sorts nest two levels at most for GNU ld; see
+    // `input_sections_follow_lds_grammar`.)
+    let kinds: [fn(usize) -> String; 5] = [
         |n| format!("a = {}1{};", "(".repeat(n), ")".repeat(n)),
         |n| format!("a = {}0;", "c ? 1 : ".repeat(n)),
         |n| format!("a = {}c{};", "b ? ".repeat(n), " : c".repeat(n)),
@@ -1991,13 +2087,6 @@ fn every_kind_of_nesting_has_the_same_limit() {
                 "VERSION {{ v {{ global: {}x;{} }}; }}",
                 "extern \"C++\" { ".repeat(n),
                 " };".repeat(n)
-            )
-        },
-        |n| {
-            format!(
-                "SECTIONS {{ .t : {{ *({}.a{}) }} }}",
-                "SORT(".repeat(n),
-                ")".repeat(n)
             )
         },
         |n| format!("GROUP({}a.o{})", "AS_NEEDED(".repeat(n), ")".repeat(n)),

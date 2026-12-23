@@ -549,7 +549,7 @@ fn format_keeps_quoted_names_glued_to_colons() {
     // body or a list was left unclosed, so the `:` stays glued to the name.
     check(
         "SECTIONS {\n\
-         \x20 .t : { *(.text) \"q\":KEEP \"q\": \"r\":*(.k) *(.a \"q\":x) KEEP(\"q\":k) }\n\
+         \x20 .t : { *(.text) \"q\":KEEP \"q\": \"r\":*(.k) *(.a \"q\":x) }\n\
          \x20 OVERLAY : { .o { \"q\":KEEP } }\n\
          \x20 \"s\": { *(.s) }\n\
          }\n",
@@ -561,7 +561,6 @@ fn format_keeps_quoted_names_glued_to_colons() {
                     "q":
                     "r":*(.k)
                     *(.a "q":x)
-                    KEEP("q":k)
                 }
                 OVERLAY : {
                     .o {
@@ -594,8 +593,8 @@ fn format_keeps_spacing_ld_reads_in_section_patterns() {
          \x20   *(EXCLUDE_FILE(bb.o , c.o) .text)\n\
          \x20   *(EXCLUDE_FILE(bb.o,c.o) .text)\n\
          \x20   EXCLUDE_FILE(bb.o , c.o) *(.data)\n\
-         \x20   *(SORT_BY_NAME(.a , .b) .c)\n\
-         \x20   SORT(*.o , b.o)(.text)\n\
+         \x20   *(SORT_BY_NAME(.a) , .c)\n\
+         \x20   SORT(*.o)(.text , .b)\n\
          \x20   *( .x , .y )\n\
          \x20 }\n\
          }\n",
@@ -608,8 +607,8 @@ fn format_keeps_spacing_ld_reads_in_section_patterns() {
                     *(EXCLUDE_FILE(bb.o , c.o) .text)
                     *(EXCLUDE_FILE(bb.o,c.o) .text)
                     EXCLUDE_FILE(bb.o , c.o) *(.data)
-                    *(SORT_BY_NAME(.a , .b) .c)
-                    SORT(*.o , b.o)(.text)
+                    *(SORT_BY_NAME(.a), .c)
+                    SORT(*.o)(.text , .b)
                     *(.x , .y)
                 }
             }
