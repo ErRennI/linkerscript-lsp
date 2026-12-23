@@ -1248,6 +1248,19 @@ fn no_spaces_around_an_assignment_that_leaves_files_after_it() {
 }
 
 #[test]
+fn no_change_to_an_alias_ld_reads_after_the_use() {
+    // A use before `REGION_ALIAS("A", ...)` makes ld make up a region `A`
+    // and stop at the alias: "Change to `A`" would lead there (a fuzz
+    // find).
+    let text = "MEMORY { RAM : ORIGIN = 0, LENGTH = 1M }\n\
+                SECTIONS { .text : { *(.text) } >DA }\nREGION_ALIAS(\"A\", RAM);\n";
+    assert_eq!(change_titles(&actions(text)), Vec::<&str>::new());
+    let text = "MEMORY { RAM : ORIGIN = 0, LENGTH = 1M }\nREGION_ALIAS(\"A\", RAM);\n\
+                SECTIONS { .text : { *(.text) } >DA }\n";
+    assert_eq!(change_titles(&actions(text)), ["Change to `A`"]);
+}
+
+#[test]
 fn no_fix_makes_a_statement_ld_rejects() {
     // An assignment in `/DISCARD/` stops ld ("illegal use of `/DISCARD/'
     // section"), as a file name `_a=.` there does not: no spaces are

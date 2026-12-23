@@ -12,10 +12,11 @@ use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange
 
 use crate::diagnostics::{
     assignment_operator, diagnostics, expression_errors, node_covering, placed_before, read_order,
-    roots, unseen_definitions, Diagnostic,
+    read_positions, roots, unseen_definitions, Diagnostic,
 };
 use crate::docs::{self, DocKind};
 use crate::format::INDENT;
+use crate::model::{defining_node, Def};
 use crate::navigation::{check_not_reserved, inner_range, validate_bare_name};
 use crate::{parse_number, Analysis, DefKind, FileId, Ref};
 
@@ -757,6 +758,22 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
     } else {
         None
     };
+    // A region alias that ld reads after the use stops it there (see
+    // `diagnostics::region_alias_order`).
+    let alias_read_after = |def: &Def| {
+        def.kind == DefKind::Region
+            && defining_node(an, def).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD)
+            && roots(an, file).into_iter().any(|root| {
+                let positions = read_positions(an, root);
+                match (
+                    positions.at(def.file, def.name_range.start()),
+                    positions.at(r.file, r.range.start()),
+                ) {
+                    (Some(def), Some(used)) => def > used,
+                    _ => true,
+                }
+            })
+    };
     let mut close: Vec<(usize, &str)> = model
         .defs()
         .iter()
@@ -764,6 +781,7 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
         // `. = ...` defines no name, and `/DISCARD/` is no section.
         .filter(|def| def.name != "." && def.name != "/DISCARD/")
         .filter(|def| usable.as_ref().is_none_or(|u| u.contains(&def.name)))
+        .filter(|def| !alias_read_after(def))
         // A symbol or alias cannot be used in its own definition. A
         // section's definition holds other things, so it is left in.
         .filter(|def| {

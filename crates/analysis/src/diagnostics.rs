@@ -1340,7 +1340,7 @@ fn region_alias_order(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<D
 /// Where GNU ld reads the text of the files of a script, as offsets into
 /// the text it reads, the text of each `INCLUDE`d file where its
 /// `INCLUDE` is (see [`read_order`]).
-struct ReadPositions {
+pub(crate) struct ReadPositions {
     /// For each file read, the pieces of its text read one after the other:
     /// where each starts and ends in the file, and where it starts in what
     /// ld reads.
@@ -1349,7 +1349,7 @@ struct ReadPositions {
 
 impl ReadPositions {
     /// The position at which ld reads `offset` of `file`, if it reads it.
-    fn at(&self, file: FileId, offset: TextSize) -> Option<u64> {
+    pub(crate) fn at(&self, file: FileId, offset: TextSize) -> Option<u64> {
         self.pieces
             .get(&file)?
             .iter()
@@ -1359,7 +1359,7 @@ impl ReadPositions {
 }
 
 /// The [`ReadPositions`] of the files the script `root` reads.
-fn read_positions(an: &Analysis, root: FileId) -> ReadPositions {
+pub(crate) fn read_positions(an: &Analysis, root: FileId) -> ReadPositions {
     let mut positions = ReadPositions {
         pieces: HashMap::new(),
     };
