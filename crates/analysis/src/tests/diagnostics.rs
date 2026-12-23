@@ -857,7 +857,7 @@ fn exempt_names_are_not_warned() {
              . = SIZEOF_HEADERS;\n\
              .n (TYPE = SHT_NOTE) : { *(.n) }\n\
          }\n\
-         y = CONSTANT(MAXPAGESIZE) + SEGMENT_START(text, 0);\n",
+         y = CONSTANT(MAXPAGESIZE) + SEGMENT_START(text , 0);\n",
         &[],
     );
 }

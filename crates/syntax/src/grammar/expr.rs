@@ -137,26 +137,77 @@ fn script_name_ref(p: &mut Parser) -> CompletedMarker {
     m.complete(p, NAME_REF)
 }
 
-/// The argument of a function of [`SCRIPT_NAME_FUNCTIONS`]: a name, which
-/// GNU ld reads in its SCRIPT state, where `[` starts none and is skipped
-/// before it, and `[` and `]` go on with it (`SIZEOF(.t[1])`), or else an
-/// expression. What follows is lexed as expressions are.
-fn script_name_arg_ref(p: &mut Parser) {
+/// The first argument of a function of [`SCRIPT_NAME_FUNCTIONS`]: a name,
+/// which GNU ld reads in its SCRIPT state, where `[` starts none and is
+/// skipped before it, and `[` and `]` go on with it (`SIZEOF(.t[1])`).
+/// Anything else is an error, and is read as an expression. What follows
+/// is lexed as expressions are.
+///
+/// The name of `SEGMENT_START` goes on through `:`, `=` and `,` for ld,
+/// which then wants a `,`: `a,` is the name in `SEGMENT_START(a, 0)`.
+fn script_name_arg_ref(p: &mut Parser, segment: bool) {
     p.relex(LexMode::Script);
     super::skip_what_script_skips(p);
-    if p.at(IDENT) {
-        super::keyword_as_name(p, super::script_name_len(p, 0), super::SCRIPT_KEYWORDS);
-        script_name_ref(p);
+    if p.at(STRING) {
+        name_ref(p);
+    } else if super::at_state_name_start(p, LexMode::Script)
+        || (p.at(IDENT) && super::at_command_start(p))
+    {
+        let short = super::script_name_len(p, 0);
+        let ld = if segment {
+            super::ld_script_name_len(p, 0)
+        } else {
+            short
+        };
+        super::keyword_as_name(p, short, super::SCRIPT_KEYWORDS);
+        if let Some(comma) = (short..ld).find(|&n| p.nth(n) == COMMA) {
+            super::glued_name_error(p, ld, comma, "a segment");
+            script_name_ref(p);
+        } else if ld > short {
+            let m = p.start();
+            for _ in 0..ld {
+                p.bump_any();
+            }
+            m.complete(p, NAME_REF);
+        } else {
+            script_name_ref(p);
+        }
     } else {
+        p.error("expected a name");
         expr(p);
     }
     p.relex(LexMode::Expression);
 }
 
-/// Functions whose argument GNU ld reads as a name with the characters of
-/// file names, so that `ORIGIN(RAM-2)` names the region `RAM-2`.
-const SCRIPT_NAME_FUNCTIONS: &[&str] =
-    &["ORIGIN", "LENGTH", "ADDR", "SIZEOF", "LOADADDR", "ALIGNOF"];
+/// Functions whose first argument GNU ld reads as a name with the
+/// characters of file names, so that `ORIGIN(RAM-2)` names the region
+/// `RAM-2`.
+const SCRIPT_NAME_FUNCTIONS: &[&str] = &[
+    "ORIGIN",
+    "LENGTH",
+    "ADDR",
+    "SIZEOF",
+    "LOADADDR",
+    "ALIGNOF",
+    "SEGMENT_START",
+];
+
+/// The argument of `DEFINED` or `CONSTANT`: a name, which GNU ld reads in
+/// its EXPRESSION state (see [`EXPRESSION_NAME_TOKENS`]). Anything else is
+/// an error, and is read as an expression.
+fn expression_name_arg_ref(p: &mut Parser) {
+    if p.at(STRING) {
+        name_ref(p);
+    } else if p.at(IDENT)
+        && (super::at_state_name_start(p, LexMode::Expression) || super::at_command_start(p))
+    {
+        expression_keyword_as_name(p);
+        name_ref(p);
+    } else {
+        p.error("expected a name");
+        expr(p);
+    }
+}
 
 /// Whether a binary operator is the `n`-th token ahead.
 pub(crate) fn infix_at(p: &Parser, n: usize) -> bool {
@@ -443,7 +494,8 @@ fn name_ref(p: &mut Parser) -> CompletedMarker {
 fn call_expr(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     let assert = p.current_text() == "ASSERT";
-    let defined = p.current_text() == "DEFINED";
+    let expression_name_arg = matches!(p.current_text(), "DEFINED" | "CONSTANT");
+    let segment = p.current_text() == "SEGMENT_START";
     let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text());
     p.bump(IDENT);
     let args = p.start();
@@ -455,11 +507,9 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
                 if assert && index == 1 {
                     assert_message(p);
                 } else if script_name_arg && index == 0 {
-                    script_name_arg_ref(p);
-                } else if defined && index == 0 && p.at_kw("SIZEOF_HEADERS") {
-                    // ld wants a name here, and `SIZEOF_HEADERS` is none.
-                    expression_keyword_as_name(p);
-                    expr(p);
+                    script_name_arg_ref(p, segment);
+                } else if expression_name_arg && index == 0 {
+                    expression_name_arg_ref(p);
                 } else {
                     expr(p);
                 }

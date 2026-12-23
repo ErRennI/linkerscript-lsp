@@ -208,7 +208,7 @@ fn builtins_and_keywords_are_not_refs() {
     let (an, file, _) = fixture(
         "SECTIONS {\n\
              . = SEGMENT_START(\"text-segment\", base) + SIZEOF_HEADERS;\n\
-             . = SEGMENT_START(ldata, .) + sizeof_headers;\n\
+             . = SEGMENT_START(ldata , .) + sizeof_headers;\n\
              . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));\n\
              .note (TYPE = SHT_NOTE) : { *(.note) }\n\
              .ro (READONLY (TYPE = SHT_PROGBITS)) : { *(.ro) }\n\

@@ -774,6 +774,61 @@ fn an_assert_in_a_section_body_ends_with_a_separator() {
     }
 }
 
+/// GNU ld's grammar wants a name, not an expression, as the argument of
+/// `DEFINED` and `CONSTANT`, read as it reads names in expressions, and of
+/// `ADDR`, `ALIGNOF`, `LENGTH`, `LOADADDR`, `ORIGIN`, `SIZEOF` and the
+/// first of `SEGMENT_START`, read as it reads names in commands, so that
+/// `a,` is one name there (probes reject_name_argument_* and
+/// accept_name_arguments).
+#[test]
+fn name_arguments_of_functions_are_names() {
+    for call in [
+        "DEFINED(a-b)",
+        "DEFINED((a))",
+        "DEFINED(1)",
+        "DEFINED(~a)",
+        "CONSTANT(a-b)",
+        "CONSTANT(1)",
+        "CONSTANT((MAXPAGESIZE))",
+        "SEGMENT_START(1 , 0)",
+        "SEGMENT_START((x), 0)",
+        "SEGMENT_START(a, 0)",
+        "SEGMENT_START( a, 0)",
+        "SEGMENT_START(a,0)",
+        "SEGMENT_START(.a=1,0)",
+        "SEGMENT_START(MEMORY , 0)",
+        "ADDR((.text))",
+        "ADDR(1)",
+        "ALIGNOF(1)",
+        "ORIGIN((a))",
+        "LENGTH(1)",
+    ] {
+        let text = format!("x = {call};");
+        assert!(!parse(&text).errors().is_empty(), "{text:?}");
+    }
+    for call in [
+        "DEFINED(\"a\")",
+        "DEFINED(a/b)",
+        "DEFINED( a )",
+        "DEFINED(.)",
+        "DEFINED(a~b)",
+        "CONSTANT(MAXPAGESIZE)",
+        "CONSTANT( \"MAXPAGESIZE\" )",
+        "SEGMENT_START(text-segment , 0)",
+        "SEGMENT_START(a/b , 0)",
+        "SEGMENT_START(NOLOAD , 0)",
+        "SEGMENT_START(\"a\", 0)",
+        "SEGMENT_START(.a=1 , 0)",
+        "SEGMENT_START(a:b , 0)",
+        "SEGMENT_START(a ,0)",
+        "SIZEOF(.text )",
+        "SIZEOF(~a)",
+        "ORIGIN(a-b)",
+    ] {
+        assert_no_errors(&format!("x = {call};"));
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {

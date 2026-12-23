@@ -791,7 +791,7 @@ const EXTERN_NAME_TOKENS: &[SyntaxKind] = &[IDENT, NUMBER, SLASH, TILDE, L_BRACK
 /// character is one that starts a name there (`FILENAMECHAR1` in its
 /// `ldlex.l` in the SCRIPT state, where a `~` alone is the complement
 /// operator; a letter, `_`, `.`, `$` or `\` in the EXPRESSION state).
-fn at_state_name_start(p: &Parser, state: LexMode) -> bool {
+pub(crate) fn at_state_name_start(p: &Parser, state: LexMode) -> bool {
     if at_command_start(p) {
         return false;
     }

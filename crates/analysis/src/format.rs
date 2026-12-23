@@ -32,6 +32,7 @@
 //! open a comment, and the name and `:` start an output section.
 
 use syntax::{
+    ast::{AstNode, CallExpr},
     NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
 };
 
@@ -633,7 +634,7 @@ impl<'a> Collector<'a> {
             (first.is_ascii_alphabetic() || "_.$\\/~".contains(first))
                 && self.starts_section_address(code)
         };
-        if in_expression && !address_name() {
+        if in_expression && !address_name() && !script_name_argument(code) {
             // A symbol starts with a letter, `_`, `.`, `\` or `$`.
             let starts_symbol = first.is_ascii_alphabetic() || "_.\\$".contains(first);
             return (starts_symbol && NameChars::Symbol.contains(last))
@@ -649,6 +650,28 @@ impl<'a> Collector<'a> {
         }
         NameChars::Name.contains(last).then_some(NameChars::Name)
     }
+}
+
+/// Whether `code` is in the first argument of `ADDR`, `SEGMENT_START` and
+/// the other functions whose name argument GNU ld reads as it reads names
+/// in commands, where `text,` is one name (see `syntax`'s grammar).
+fn script_name_argument(code: &Code<'_>) -> bool {
+    let name = match &code.element {
+        NodeOrToken::Token(token) => token.parent(),
+        NodeOrToken::Node(node) => Some(node.clone()),
+    };
+    let Some(name) = name else {
+        return false;
+    };
+    let Some(list) = name.parent().filter(|_| name.kind() == NAME_REF) else {
+        return false;
+    };
+    let Some(call) = list.parent().and_then(CallExpr::cast) else {
+        return false;
+    };
+    let func = call.func_name();
+    (func == "SEGMENT_START" || crate::model::name_arg_kind(&func).is_some())
+        && list.first_child().as_ref() == Some(&name)
 }
 
 /// Writes the pieces with the spaces and line breaks between them.

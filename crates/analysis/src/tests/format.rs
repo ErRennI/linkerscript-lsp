@@ -616,6 +616,20 @@ fn format_keeps_spacing_ld_reads_in_section_patterns() {
     );
 }
 
+/// GNU ld reads the segment name of `SEGMENT_START` as it reads names in
+/// commands, where `text,` is one name: the space before its `,` stays.
+#[test]
+fn format_keeps_the_space_after_a_segment_name() {
+    check(
+        "x = SEGMENT_START(text-segment , 0) + SEGMENT_START( \"a\" , 1);\n\
+         y = SEGMENT_START(b:c ,2) + SIZEOF( .text );\n",
+        expect![[r#"
+            x = SEGMENT_START(text-segment , 0) + SEGMENT_START("a", 1);
+            y = SEGMENT_START(b:c , 2) + SIZEOF(.text);
+        "#]],
+    );
+}
+
 #[test]
 fn format_keeps_spacing_ld_reads_in_command_arguments() {
     check(

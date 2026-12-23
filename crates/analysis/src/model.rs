@@ -361,7 +361,7 @@ fn name_ref_kind(name_ref: &SyntaxNode, in_section_type: bool) -> Option<DefKind
                 }
                 match func.as_str() {
                     "CONSTANT" => return None,
-                    // The segment name, as in `SEGMENT_START(text, 0x400000)`.
+                    // The segment name, as in `SEGMENT_START(text , 0x400000)`.
                     "SEGMENT_START"
                         if parent
                             .children()
