@@ -4,8 +4,11 @@
 //! - `accept_*.ld`: ld links it, and we report no Error.
 //! - `reject_*.ld`: ld rejects it, and we report at least one Error.
 //! - `linkfail_*.ld`: ld parses it but the link fails for a reason we may
-//!   only warn about (an undefined symbol, say); it needs an `expect:`
-//!   header, and we report that code at any severity.
+//!   only warn about (an undefined symbol, say), not a syntax error; it
+//!   needs an `expect:` header, and we report that code at any severity.
+//!
+//! Each kind has probes: a test of a kind with none fails, so that it
+//! cannot pass for want of probes.
 //!
 //! An optional first line `/* expect: <code> */` means we report at least
 //! one diagnostic with that code, of any severity. Each probe is linked
@@ -62,6 +65,16 @@ fn assemble(object: &Path) -> bool {
         .take()
         .is_some_and(|mut stdin| stdin.write_all(OBJECT_SOURCE.as_bytes()).is_ok());
     child.wait().is_ok_and(|status| status.success()) && written
+}
+
+/// The probes of `kind`, at least one.
+fn probes_of(kind: Kind) -> Vec<PathBuf> {
+    let found: Vec<PathBuf> = probes()
+        .into_iter()
+        .filter(|p| Kind::of(p) == kind)
+        .collect();
+    assert!(!found.is_empty(), "no {kind:?} probes");
+    found
 }
 
 fn probes() -> Vec<PathBuf> {
@@ -149,9 +162,12 @@ fn ld_agrees_with_recorded_outcomes() {
     }
     let output = work.0.join("a.out");
     let mut mismatches = Vec::new();
+    for kind in [Kind::Accept, Kind::Reject, Kind::LinkFail] {
+        probes_of(kind);
+    }
     for probe in probes() {
         let kind = Kind::of(&probe);
-        let status = Command::new("ld")
+        let run = Command::new("ld")
             .current_dir(probe.parent().unwrap())
             .arg("-T")
             .arg(&probe)
@@ -159,18 +175,22 @@ fn ld_agrees_with_recorded_outcomes() {
             .arg("-o")
             .arg(&output)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .expect("ld runs");
-        if status.success() != kind.ld_links() {
+        let linked = run.status.success();
+        if linked != kind.ld_links() {
             mismatches.push(format!(
                 "{}: {kind:?} probe, but ld {}",
                 name(&probe),
-                if status.success() {
-                    "links it"
-                } else {
-                    "fails"
-                }
+                if linked { "links it" } else { "fails" }
+            ));
+        } else if kind == Kind::LinkFail
+            && String::from_utf8_lossy(&run.stderr).contains("syntax error")
+        {
+            mismatches.push(format!(
+                "{}: LinkFail probe, but ld stops with a syntax error",
+                name(&probe)
             ));
         }
     }
@@ -183,9 +203,8 @@ fn ld_agrees_with_recorded_outcomes() {
 
 #[test]
 fn accepted_probes_have_no_errors() {
-    let failures: Vec<String> = probes()
+    let failures: Vec<String> = probes_of(Kind::Accept)
         .into_iter()
-        .filter(|p| Kind::of(p) == Kind::Accept)
         .filter_map(|p| {
             let errors = errors_of(&p);
             (!errors.is_empty()).then(|| format!("{}:\n  {}", name(&p), errors.join("\n  ")))
@@ -200,9 +219,8 @@ fn accepted_probes_have_no_errors() {
 
 #[test]
 fn rejected_probes_have_errors() {
-    let missing: Vec<String> = probes()
+    let missing: Vec<String> = probes_of(Kind::Reject)
         .into_iter()
-        .filter(|p| Kind::of(p) == Kind::Reject)
         .filter(|p| errors_of(p).is_empty())
         .map(|p| name(&p))
         .collect();
@@ -215,6 +233,7 @@ fn rejected_probes_have_errors() {
 #[test]
 fn probes_report_their_expected_code() {
     let mut failures = Vec::new();
+    probes_of(Kind::LinkFail);
     for probe in probes() {
         let (text, found) = analyze(&probe);
         match (expected_code(&text), Kind::of(&probe)) {
