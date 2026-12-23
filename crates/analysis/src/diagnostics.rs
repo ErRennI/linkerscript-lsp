@@ -392,6 +392,7 @@ fn undefined_names(
     out: &mut Vec<Diagnostic>,
 ) {
     let model = an.model(file);
+    unassigned_phdrs(&model, file, root, out);
     let (severity, maybe) = match unseen_definitions(an, file) {
         Some(reason) => (Severity::Warning, reason),
         None => (Severity::Error, String::new()),
@@ -472,6 +473,38 @@ fn undefined_names(
             message,
         });
     }
+}
+
+/// The warning for the `PHDRS` of `file` where it declares segments and
+/// no output section of the include closure is assigned to one: GNU ld
+/// 2.42 stops with "no sections assigned to phdrs", unless another script
+/// given with `-T` assigns one.
+fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(phdrs) = root.children().find(|n| n.kind() == SyntaxKind::PHDRS_CMD) else {
+        return;
+    };
+    let declared = || {
+        model
+            .defs()
+            .iter()
+            .any(|d| d.kind == DefKind::Phdr && d.file == file)
+    };
+    let assigned = || model.refs().iter().any(|r| r.kind == DefKind::Phdr);
+    if !declared() || assigned() {
+        return;
+    }
+    let Some(keyword) = phdrs.first_token() else {
+        return;
+    };
+    out.push(Diagnostic {
+        range: keyword.text_range(),
+        severity: Severity::Warning,
+        code: "unassigned-phdrs",
+        message: "no output section is assigned to a segment of `PHDRS` (as with `:name` after \
+                  it); GNU ld stops with \"no sections assigned to phdrs\" unless another \
+                  script assigns one"
+            .to_string(),
+    });
 }
 
 /// The message of a use in `ADDR`, `SIZEOF` and the like of the section

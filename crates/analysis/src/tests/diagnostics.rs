@@ -2085,6 +2085,28 @@ fn compound_assignments_read_their_symbol() {
 }
 
 #[test]
+fn segments_that_no_section_is_assigned_to() {
+    // ld 2.42: "no sections assigned to phdrs" where `PHDRS` declares
+    // segments and no output section names one, unless another script
+    // given with `-T` assigns one.
+    for text in [
+        "PHDRS { text PT_LOAD; }\nSECTIONS { .text : { *(.text) } }\n",
+        "PHDRS { headers PT_PHDR PHDRS; text PT_LOAD FILEHDR PHDRS; }\n",
+    ] {
+        let (d, covered) = only(text, "unassigned-phdrs");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(covered, "PHDRS", "{text:?}");
+    }
+    for text in [
+        "PHDRS { text PT_LOAD; }\nSECTIONS { .text : { *(.text) } :text }\n",
+        "PHDRS { text PT_LOAD; }\nSECTIONS { OVERLAY : { .a { *(.a) } } :text }\n",
+        "PHDRS { }\nSECTIONS { .text : { *(.text) } }\n",
+    ] {
+        assert_eq!(diags(text), [], "{text:?}");
+    }
+}
+
+#[test]
 fn unary_plus_and_operator_chains_are_fine() {
     // GNU ld 2.42 links all of these.
     let text = format!(
