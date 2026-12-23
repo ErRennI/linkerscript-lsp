@@ -112,18 +112,10 @@ impl File {
     /// that block by a script that is not open; a half-typed script such as
     /// `SECTIONS` or `SE` is not.
     fn standalone_kind(&mut self) -> FragmentKind {
-        use FragmentKind::*;
-        let script = self.parse_as(Script);
-        if script.errors().is_empty() || starts_with_command(&script.syntax_node()) {
-            return Script;
-        }
-        [MemoryBody, SectionsBody, OutputSectionBody]
+        STANDALONE_KINDS
             .into_iter()
-            .find(|&kind| {
-                let parse = self.parse_as(kind);
-                parse.errors().is_empty() && holds_block_content(parse, kind)
-            })
-            .unwrap_or(Script)
+            .find(|&kind| read_standalone_as(self.parse_as(kind), kind))
+            .unwrap_or(FragmentKind::Script)
     }
 
     /// The tree of the file parsed as `kind`; one other than `self.kind`
@@ -159,6 +151,42 @@ impl File {
             }
         }
     }
+}
+
+/// The kinds a file that no `INCLUDE` names may be parsed as, in the order
+/// they are tried (see `File::standalone_kind`).
+const STANDALONE_KINDS: [FragmentKind; 4] = [
+    FragmentKind::Script,
+    FragmentKind::MemoryBody,
+    FragmentKind::SectionsBody,
+    FragmentKind::OutputSectionBody,
+];
+
+/// Whether a file that no `INCLUDE` names, whose tree as `kind` is
+/// `parse`, is parsed as `kind`, the kinds before it in
+/// [`STANDALONE_KINDS`] aside: as a script, if it has no syntax errors as
+/// one or starts with a top-level command; as the inside of a block, if it
+/// has none so and holds something found only there.
+fn read_standalone_as(parse: &Parse, kind: FragmentKind) -> bool {
+    if kind == FragmentKind::Script {
+        parse.errors().is_empty() || starts_with_command(&parse.syntax_node())
+    } else {
+        parse.errors().is_empty() && holds_block_content(parse, kind)
+    }
+}
+
+/// The tree of `text` as a file that no `INCLUDE` names is parsed (see
+/// `File::standalone_kind`).
+pub(crate) fn standalone_parse(text: &str) -> Parse {
+    let script = syntax::parse_fragment(text, FragmentKind::Script);
+    if read_standalone_as(&script, FragmentKind::Script) {
+        return script;
+    }
+    STANDALONE_KINDS[1..]
+        .iter()
+        .map(|&kind| (kind, syntax::parse_fragment(text, kind)))
+        .find(|(kind, parse)| read_standalone_as(parse, *kind))
+        .map_or(script, |(_, parse)| parse)
 }
 
 /// The `INCLUDE` commands and the `SEARCH_DIR` commands (`COMMAND` nodes

@@ -1250,6 +1250,28 @@ fn no_spaces_around_an_assignment_that_leaves_files_after_it() {
     }
 }
 
+/// A fix is offered only where the file has no more Errors of any kind
+/// after it, wherever they are: spaces around the `=` of
+/// `x= CONSTANT(PAGESIZE);` in a section body make an assignment of an
+/// unknown constant, at which ld stops, though the edit is only at the
+/// `=`. A file that no `INCLUDE` names is parsed after the fix as what it
+/// would then be read as: `x = SIZEOF(.text)...` holds nothing that only a
+/// section body holds, and is a script with errors (fuzz finds of the
+/// re-review, where ld fails only as it cannot find the files).
+#[test]
+fn no_fix_that_adds_an_error_anywhere() {
+    for text in [
+        "SECTIONS { .text : { x= CONSTANT(PAGESIZE); *(.text) } }",
+        "SECTIONS { .text : { *(.text) } .x : { yI= CONSTANT(FOO); } }",
+        "SECTIONS { .text : { *(.text) } .x : { x SEARCH_DIR= 1 / 0; *(.a) } }",
+        "SECTIONS { .text : { ,LONG(1/0) *(.text) } }",
+        "x ,= SIZEOF(.text)+SIZEOF(.data);\nSECTIO",
+        "x ,= SERT(0);\nS",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+}
+
 #[test]
 fn no_change_to_an_alias_ld_reads_after_the_use() {
     // A use before `REGION_ALIAS("A", ...)` makes ld make up a region `A`

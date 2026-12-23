@@ -99,32 +99,14 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     let mut exempting = Exempting::default();
     let mut section_uses = Vec::new();
     for node in root.descendants() {
-        if may_divide(node.kind()) && is_whole_expression(&node) {
-            constant_divisions(&node, &mut walked);
-        }
+        node_checks(&node, parse, &mut walked, &mut numbers);
         match node.kind() {
             SyntaxKind::CALL_EXPR => {
-                call(&node, parse.errors(), &mut walked);
                 section_uses.extend(section_use(&node));
-                statement_errors(&node, &mut walked);
                 exempting.add(node);
             }
             SyntaxKind::COMMAND => exempting.add(node),
-            SyntaxKind::ARG_LIST => walked.extend(skipped_in_file_list(&node)),
-            SyntaxKind::LITERAL => number(&node, &mut numbers),
-            SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
-                // A file name of what reads as an assignment has the
-                // Warning of that.
-                walked.extend(glued_comma(&node).filter(|d| {
-                    !parse
-                        .assignments_read_as_files()
-                        .iter()
-                        .any(|r| r.contains_range(d.range))
-                }));
-            }
-            SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
-            SyntaxKind::PHDR => walked.extend(segment_type(&node)),
-            _ => statement_errors(&node, &mut walked),
+            _ => {}
         }
     }
     undefined_names(an, file, &root, &exempting, &mut out);
@@ -409,6 +391,68 @@ pub(crate) fn assignment_operator(written: &str) -> Option<Range<usize>> {
 }
 
 /// Sorts `diags` by start and drops repeats of a code on a range.
+/// The diagnostics that `node` of `parse` tells alone, in the walk of
+/// [`diagnostics`] and of [`tree_errors`]: those of numbers go to
+/// `numbers`, the others to `walked`.
+fn node_checks(
+    node: &SyntaxNode,
+    parse: &syntax::Parse,
+    walked: &mut Vec<Diagnostic>,
+    numbers: &mut Vec<Diagnostic>,
+) {
+    if may_divide(node.kind()) && is_whole_expression(node) {
+        constant_divisions(node, walked);
+    }
+    match node.kind() {
+        SyntaxKind::CALL_EXPR => {
+            call(node, parse.errors(), walked);
+            statement_errors(node, walked);
+        }
+        SyntaxKind::COMMAND => {}
+        SyntaxKind::ARG_LIST => walked.extend(skipped_in_file_list(node)),
+        SyntaxKind::LITERAL => number(node, numbers),
+        SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
+            // A file name of what reads as an assignment has the Warning
+            // of that.
+            walked.extend(glued_comma(node).filter(|d| {
+                !parse
+                    .assignments_read_as_files()
+                    .iter()
+                    .any(|r| r.contains_range(d.range))
+            }));
+        }
+        SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(node, walked),
+        SyntaxKind::PHDR => walked.extend(segment_type(node)),
+        _ => statement_errors(node, walked),
+    }
+}
+
+/// The codes of the Errors that the tree `parse` of a file tells alone,
+/// without the files it includes or that include it, sorted, once for each
+/// place: its syntax errors, GNU ld's parser stack, and those of the walk
+/// over its nodes (see [`node_checks`]), such as unknown functions,
+/// invalid numbers and constant divisions. A quick fix must not add any
+/// (see `code_actions::checked`).
+pub(crate) fn tree_errors(parse: &syntax::Parse) -> Vec<&'static str> {
+    let root = parse.syntax_node();
+    let mut found = Vec::new();
+    let mut numbers = Vec::new();
+    for node in root.descendants() {
+        node_checks(&node, parse, &mut found, &mut numbers);
+    }
+    found.append(&mut numbers);
+    let mut seen = HashSet::new();
+    let mut codes: Vec<&'static str> = found
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error && seen.insert((d.range, d.code)))
+        .map(|d| d.code)
+        .collect();
+    codes.extend(parse.errors().iter().map(|_| "syntax"));
+    codes.extend(ld_stack::overflow(&root).map(|_| "parser-stack"));
+    codes.sort_unstable();
+    codes
+}
+
 fn finish(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diags.sort_by_key(|d| (d.range.start(), d.range.end()));
     let mut seen = HashSet::new();
@@ -2206,36 +2250,6 @@ fn statement_errors(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         | SyntaxKind::CREATE_OBJECT_SYMBOLS => out.extend(discarded_statement(node)),
         _ => {}
     }
-}
-
-/// The Errors of the expressions and statements of `parse` that `range`
-/// touches, beyond its syntax errors: unknown functions, calls with a
-/// wrong number of arguments and invalid numbers, at which GNU ld stops
-/// with a syntax error, and those of [`statement_errors`]. A quick fix
-/// must not add any (see `code_actions::checked`). Only the nodes that
-/// `range` touches are walked.
-pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usize {
-    let mut found = Vec::new();
-    let mut nodes = vec![parse.syntax_node()];
-    while let Some(node) = nodes.pop() {
-        if node.text_range().intersect(range).is_none() {
-            continue;
-        }
-        if may_divide(node.kind()) && is_whole_expression(&node) {
-            constant_divisions(&node, &mut found);
-        }
-        match node.kind() {
-            SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut found),
-            SyntaxKind::LITERAL => number(&node, &mut found),
-            _ => {}
-        }
-        statement_errors(&node, &mut found);
-        nodes.extend(node.children());
-    }
-    found
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count()
 }
 
 /// Whether `kind` is that of an expression node.

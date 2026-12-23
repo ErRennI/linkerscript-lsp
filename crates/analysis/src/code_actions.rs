@@ -11,8 +11,8 @@ use syntax::ast::{AstNode, CallExpr};
 use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::diagnostics::{
-    assignment_operator, diagnostics, expression_errors, node_covering, placed_before, read_order,
-    read_positions, roots, unseen_definitions, Diagnostic,
+    assignment_operator, diagnostics, node_covering, placed_before, read_order, read_positions,
+    roots, tree_errors, unseen_definitions, Diagnostic,
 };
 use crate::docs::{self, DocKind};
 use crate::format::INDENT;
@@ -130,9 +130,19 @@ impl Fixes<'_> {
     }
 }
 
-/// The fix for `d` that `fix` titles and makes, unless the text its edit
-/// makes has more syntax errors than its file has (GNU ld would then most
-/// likely not read it either), or still has as many of the Warnings that
+/// Whether `after` has more Errors of some code than `before`; both are
+/// sorted codes (see [`tree_errors`]).
+fn adds_errors(before: &[&str], after: &[&str]) -> bool {
+    let count = |codes: &[&str], code: &str| codes.iter().filter(|&&c| c == code).count();
+    after
+        .chunk_by(|a, b| a == b)
+        .any(|run| run.len() > count(before, run[0]))
+}
+
+/// The fix for `d` that `fix` titles and makes, unless the file after its
+/// edit has more Errors of some kind that its tree tells than before,
+/// anywhere (GNU ld would then most likely not read it either; see
+/// [`tree_errors`]), or still has as many of the Warnings that
 /// the parse tells, assignment-as-file, as `x=a, y=.;` in a section body
 /// would with spaces around the first `=`: ld then reads `y=.` as a file
 /// name. The other fixes resolve their diagnostic by what they write: a
@@ -141,14 +151,17 @@ fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Op
     let (title, edit) = fix?;
     let mut text = an.file_text(edit.file).to_string();
     text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
-    let fixed = syntax::parse_fragment(&text, an.fragment_kind(edit.file));
-    let made = TextRange::at(edit.range.start(), TextSize::of(edit.new_text.as_str()));
-    let errors = fixed.errors().len() + expression_errors(&fixed, made);
+    // A file that no `INCLUDE` names is read as its text says.
+    let fixed = if an.includers(edit.file).is_empty() {
+        crate::workspace::standalone_parse(&text)
+    } else {
+        syntax::parse_fragment(&text, an.fragment_kind(edit.file))
+    };
     let before = an.parse(edit.file);
-    let had = before.errors().len() + expression_errors(before, edit.range);
+    let adds = adds_errors(&tree_errors(before), &tree_errors(&fixed));
     let resolved = d.code != "assignment-as-file"
         || fixed.assignments_read_as_files().len() < before.assignments_read_as_files().len();
-    (errors <= had && resolved).then(|| CodeAction {
+    (!adds && resolved).then(|| CodeAction {
         title,
         diagnostic_code: d.code,
         diagnostic_range: d.range,
