@@ -1234,20 +1234,23 @@ fn deep_ternary_chain_does_not_overflow() {
 
 #[test]
 fn long_ternary_chain() {
-    // A chain of `?:` costs no depth: it is parsed in a loop. Each link
-    // still nests one level deeper in the tree.
-    for links in [10_000, 100_000] {
+    // A chain of `?:` is parsed in a loop, which costs no stack, but each
+    // link nests one level deeper in the tree, and counts as a level of
+    // nesting: past the limit, the rest of the chain is skipped flat, with
+    // one error.
+    for (links, errors, ternaries) in [(5_000, 0, 5_000), (100_000, 1, 5_000)] {
         on_analysis_stack(move || {
             let text = format!("a = {}0;", "c ? 1 : ".repeat(links));
             let p = parse(&text);
-            assert_eq!(p.errors(), []);
+            let messages: Vec<&str> = p.errors().iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(messages, vec!["nesting is too deep"; errors]);
             let root = p.syntax_node();
             assert_eq!(root.text().to_string(), text);
-            let ternaries = root
+            let count = root
                 .descendants()
                 .filter(|n| n.kind() == SyntaxKind::TERNARY_EXPR)
                 .count();
-            assert_eq!(ternaries, links);
+            assert_eq!(count, ternaries);
         });
     }
 }
@@ -1359,8 +1362,10 @@ fn deepest_nesting_is_fine() {
 #[test]
 fn every_kind_of_nesting_has_the_same_limit() {
     // 5 000 levels of one kind parse, 5 001 give one error.
-    let kinds: [fn(usize) -> String; 4] = [
+    let kinds: [fn(usize) -> String; 6] = [
         |n| format!("a = {}1{};", "(".repeat(n), ")".repeat(n)),
+        |n| format!("a = {}0;", "c ? 1 : ".repeat(n)),
+        |n| format!("a = {}c{};", "b ? ".repeat(n), " : c".repeat(n)),
         |n| {
             format!(
                 "VERSION {{ v {{ global: {}x;{} }}; }}",

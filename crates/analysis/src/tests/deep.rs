@@ -2,11 +2,11 @@
 //! tests run in (also a debug one), on a thread with the stack the server
 //! runs the analysis on, [`ANALYSIS_STACK_SIZE`]. None of these overflows
 //! it: nesting up to the parser's limit of 5 000 levels, or past it (the
-//! parser stops there); chains of operators of one precedence of any
-//! length, which nest no deeper (some run on a small stack here); and `?:`
-//! chains of 10 000 links, four times as many as GNU ld 2.42 takes. Each
-//! `?:` link nests one level deeper, and in a debug build a chain of about
-//! 335 000 links overflows the stack (in `eval`).
+//! parser stops there); and chains of operators of one precedence of any
+//! length, which nest no deeper (some run on a small stack here). Each link
+//! of a `?:` chain nests one level deeper, and counts as one level: past
+//! 5 000 links, twice as many as GNU ld 2.42 takes, the parser skips the
+//! rest of the chain, so that no pass recurses deeper on a longer one.
 
 use std::panic;
 use std::path::PathBuf;
@@ -121,11 +121,11 @@ fn long_sum_of_names() {
 
 #[test]
 fn long_ternary_chain() {
-    // A chain costs no depth in the parser, but each link nests one level
-    // deeper in the tree. GNU ld 2.42 links chains of up to 2 497 links,
-    // with x = 0 (checked with nm), and stops with "memory exhausted" on
-    // longer ones, which get no error here.
-    let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(10_000)));
+    // The longest chain the parser takes: each link nests one level deeper
+    // in the tree. GNU ld 2.42 links chains of up to 2 497 links, with x = 0
+    // (checked with nm), and stops with "memory exhausted" on longer ones,
+    // which get no error here up to 5 000 links.
+    let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(5_000)));
     every_feature(text.clone(), 8, move |an, file| {
         assert_eq!(diagnostics(an, file), []);
         assert_eq!(format(an, file).as_deref(), Some(text.as_str()));
@@ -137,7 +137,7 @@ fn long_ternary_chain() {
 fn long_ternary_chains_of_undefined_names() {
     // Every use of `c` gets its warning, each found without a walk up the
     // chain, as no `DEFINED(c)` can guard it.
-    let links = 10_000;
+    let links = 5_000;
     let text = script(&format!("x = {}0;", "c ? 1 : ".repeat(links)));
     every_feature(text, 4, move |an, file| {
         let warnings = diagnostics(an, file);
@@ -149,6 +149,40 @@ fn long_ternary_chains_of_undefined_names() {
     every_feature(text, 4, |an, file| {
         assert_eq!(diagnostics(an, file), []);
     });
+}
+
+/// Runs every feature on a `?:` chain of `links` links, with a hover on
+/// the use of its value, then checks that the one Error is the nesting
+/// limit's.
+fn ternary_chain_past_the_cap(links: usize) {
+    let text = script(&format!("c = 0;\nx = {}0;", "c ? 1 : ".repeat(links)));
+    let use_of_x = TextSize::try_from(text.find("y = x").unwrap() + 4).unwrap();
+    every_feature(text, 4, move |an, file| {
+        let _ = hover(an, file, use_of_x);
+        let errors: Vec<_> = diagnostics(an, file)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].message, "nesting is too deep");
+    });
+}
+
+#[test]
+fn ternary_chain_past_the_cap_is_one_error() {
+    // GNU ld 2.42 stops with "memory exhausted" past 2 497 links.
+    for links in [5_001, 50_000] {
+        ternary_chain_past_the_cap(links);
+    }
+}
+
+/// A chain as long as the one that made the server overflow its stack in
+/// hover and formatting, before every link counted as a level of nesting.
+/// It takes long in a debug build, so it runs in release builds only.
+#[cfg(not(debug_assertions))]
+#[test]
+fn two_million_ternary_links_are_one_error() {
+    ternary_chain_past_the_cap(2_000_000);
 }
 
 #[test]

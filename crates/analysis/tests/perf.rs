@@ -204,18 +204,21 @@ fn large_script_completion_budget() {
     assert!(median < Duration::from_micros(100), "median {median:?}");
 }
 
-/// Formatting a `?:` chain of 20 000 links, which nests 20 000 levels deep,
-/// takes less than 400 ms: whether a piece is in an expression or starts
-/// the address of a section is known from the walk down the tree, not
-/// looked up the tree from each piece. Runs on a thread with the stack
-/// the server gives the analysis; checks nothing in a debug build.
+/// Formatting a `?:` chain of 5 000 links, which nests 5 000 levels deep
+/// (as deep as the parser takes), takes less than 100 ms: whether a piece
+/// is in an expression or starts the address of a section is known from
+/// the walk down the tree, not looked up the tree from each piece. Runs on
+/// a thread with the stack the server gives the analysis; checks nothing
+/// but the output in a debug build.
 #[test]
 fn deep_expression_format_budget() {
     let median = std::thread::Builder::new()
         .stack_size(ANALYSIS_STACK_SIZE)
         .spawn(|| {
             let mut an = Analysis::default();
-            let file = an.set_file("/bench/long.ld".into(), ternary_chain(20_000));
+            let text = ternary_chain(5_000);
+            let file = an.set_file("/bench/long.ld".into(), text.clone());
+            assert_eq!(format(&an, file), Some(text));
             let median = median_time(
                 3,
                 || (),
@@ -235,21 +238,21 @@ fn deep_expression_format_budget() {
         eprintln!("deep_expression_format_budget: skipped in a debug build");
         return;
     };
-    assert!(median < Duration::from_millis(400), "median {median:?}");
+    assert!(median < Duration::from_millis(100), "median {median:?}");
 }
 
-/// The diagnostics of `DEFINED(c) ? c : ...` chains of 10 000 links, which
-/// nest 10 000 levels deep, take less than 200 ms: the node of each use is
-/// found from that of the use before, not from the root, and what exempts
-/// it from a definition is kept along the nodes around it, not looked up
-/// in them, so that the uses walk the tree about once in all. So do those
-/// of a `?:` chain with an invalid character in each link, whose nodes are
-/// found and told in or out of a file list the same way. Runs on a thread
-/// with the stack the server gives the analysis; checks nothing in a debug
-/// build.
+/// The diagnostics of `DEFINED(c) ? c : ...` chains of 5 000 links, which
+/// nest 5 000 levels deep (as deep as the parser takes), take less than
+/// 100 ms: the node of each use is found from that of the use before, not
+/// from the root, and what exempts it from a definition is kept along the
+/// nodes around it, not looked up in them, so that the uses walk the tree
+/// about once in all. So do those of a `?:` chain with an invalid
+/// character in each link, whose nodes are found and told in or out of a
+/// file list the same way. Runs on a thread with the stack the server
+/// gives the analysis; checks nothing in a debug build.
 #[test]
 fn deep_expression_diagnostics_budget() {
-    let links = 10_000;
+    let links = 5_000;
     // The input, and how many warnings it has: one for each use in the
     // crossed chain, none in the other, and one for each use and each
     // invalid character in the chain of those.
@@ -288,7 +291,7 @@ fn deep_expression_diagnostics_budget() {
             eprintln!("deep_expression_diagnostics_budget: skipped in a debug build");
             return;
         };
-        assert!(median < Duration::from_millis(200), "median {median:?}");
+        assert!(median < Duration::from_millis(100), "median {median:?}");
     }
 }
 

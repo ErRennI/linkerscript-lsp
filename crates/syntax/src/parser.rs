@@ -40,11 +40,11 @@ const STEP_LIMIT: u32 = 10_000;
 
 /// The deepest nesting of parentheses, calls and similar recursive
 /// constructs: so many levels of one of them parse (such as parentheses in
-/// an expression, or `SORT(` or `extern "C++" {`), and one more is an
-/// error. GNU ld 2.42 takes up to 9 990 levels of parentheses, but past
-/// this limit one error is reported, so that the stack the parser and the
-/// features need stays bounded (about 4 MiB here in a debug build, well
-/// within `analysis::ANALYSIS_STACK_SIZE`).
+/// an expression, links of a `?:` chain, or `SORT(` or `extern "C++" {`),
+/// and one more is an error. GNU ld 2.42 takes up to 9 990 levels of
+/// parentheses, but past this limit one error is reported, so that the
+/// stack the parser and the features need stays bounded (about 4 MiB here
+/// in a debug build, well within `analysis::ANALYSIS_STACK_SIZE`).
 const MAX_DEPTH: u32 = 5_000;
 
 /// A non-trivia token, with the modes the lexer goes on in after it.
@@ -309,9 +309,9 @@ impl<'t> Parser<'t> {
     /// Enters one level of a recursive construct. Returns `false` (after
     /// reporting it once) when nesting is too deep to recurse further, so
     /// that the nesting the parser recurses through, and that of the tree,
-    /// stays bounded. `?:` chains enter no level: the parser takes them in
-    /// a loop, but each link still nests one level deeper in the tree.
-    /// Every `true` must be paired with [`Parser::leave`].
+    /// stays bounded. Each link of a `?:` chain enters a level too: the
+    /// parser takes a chain in a loop, but each link nests one level deeper
+    /// in the tree. Every `true` must be paired with [`Parser::leave`].
     pub(crate) fn enter(&mut self) -> bool {
         // The outermost level of an expression is the expression itself,
         // not nesting; see `Parser::expression`.

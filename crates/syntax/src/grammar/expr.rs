@@ -104,10 +104,13 @@ fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
 
 /// Past the nesting limit: skips the rest of the expression (or of the
 /// nested section patterns), keeping brackets balanced, in one `ERROR_NODE`
-/// (the error is already reported).
+/// (the error is already reported). The `:` of a `?:` link skipped is
+/// skipped with it, so that the rest of a long chain is skipped flat.
 pub(super) fn skip_too_deep(p: &mut Parser) {
     let m = p.start();
     let mut depth = 0u32;
+    // The `?` skipped out of parentheses whose `:` has not been.
+    let mut open_links = 0u32;
     loop {
         match p.current() {
             EOF | SEMICOLON | R_CURLY => break,
@@ -115,6 +118,8 @@ pub(super) fn skip_too_deep(p: &mut Parser) {
             L_PAREN => depth += 1,
             R_PAREN if depth == 0 => break,
             R_PAREN => depth -= 1,
+            QUESTION if depth == 0 => open_links += 1,
+            COLON if depth == 0 && open_links > 0 => open_links -= 1,
             COMMA | COLON if depth == 0 => break,
             _ => {}
         }
@@ -127,14 +132,20 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
     let mut lhs = binary(p, min_bp.max(1))?;
     if min_bp == 0 {
         // A right-associative `?:` chain is parsed in a loop, with the
-        // enclosing ternaries completed last, so that its length costs
-        // neither stack nor depth: a chain of any length parses. Each link
-        // still nests one level deeper in the tree.
+        // enclosing ternaries completed last, so that its length costs no
+        // stack in the parser. Each link nests one level deeper in the
+        // tree, where every pass over it recurses: it is one level of
+        // nesting (see `Parser::enter`), its then branch included, and past
+        // the limit the rest of the chain is skipped.
         let mut open = Vec::new();
         while p.at(QUESTION) {
+            if !p.enter() {
+                skip_too_deep(p);
+                break;
+            }
             let m = lhs.precede(p);
             p.bump(QUESTION);
-            expr_bp(p, 0);
+            expr_bp_inner(p, 0);
             let has_else = p.expect(COLON);
             open.push(m);
             if !has_else {
@@ -147,6 +158,7 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
         }
         while let Some(m) = open.pop() {
             lhs = m.complete(p, TERNARY_EXPR);
+            p.leave();
         }
     }
     Some(lhs)
