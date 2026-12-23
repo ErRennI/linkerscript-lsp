@@ -813,6 +813,46 @@ fn brackets_and_a_lone_slash_are_names_in_the_first_word_of_an_address() {
     assert!(!parse(&section("~")).errors().is_empty());
 }
 
+/// Where GNU ld reads commands, in its SCRIPT state, a name starts with
+/// `/`, alone too, or with `~` and more of the name: `/ = 1;`, `/a/b = 1;`
+/// and `~x = 1;` assign those symbols, at the top level, in `SECTIONS`
+/// and in `PROVIDE` (probe accept_slash_and_tilde_names, each shape
+/// checked with ld 2.42). `~` alone is an operator there.
+#[test]
+fn names_that_start_with_a_slash_or_a_tilde_are_assigned() {
+    for (text, target) in [
+        ("/ = 0x5000;", "/"),
+        ("/x = 1;", "/x"),
+        ("/a/b = 1;", "/a/b"),
+        ("/: = 1;", "/:"),
+        ("/ | = 1;", "/"),
+        ("~x = 1;", "~x"),
+        ("SECTIONS { / = 1; }", "/"),
+        ("SECTIONS { /x+1 = 2; }", "/x+1"),
+        ("SECTIONS { ~x = 1; }", "~x"),
+        ("SECTIONS { .text : { *(.text) } }\n/ = ADDR(.text);", "/"),
+        ("PROVIDE(/x = 1);", "/x"),
+        ("HIDDEN(/ = 1);", "/"),
+        ("PROVIDE(~x = 1);", "~x"),
+    ] {
+        let parse = parse(text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let assignment = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::ASSIGNMENT)
+            .unwrap();
+        assert_eq!(
+            assignment.first_child().unwrap().to_string(),
+            target,
+            "{text:?}"
+        );
+    }
+    for text in ["~ = 1;", "/x=1;", "~x=1;", "x = /;"] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+}
+
 /// GNU ld 2.42 still reads the address of an output section in the
 /// syntax of SunOS's linker, `BIND(addr)`, with `BLOCK(align)` after it,
 /// whose expression it does not use, and a section type (probe

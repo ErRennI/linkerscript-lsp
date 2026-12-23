@@ -614,14 +614,24 @@ pub(crate) enum Assignment {
     Glued { target: usize, name: usize },
 }
 
+/// The tokens of the name of GNU ld's SCRIPT state that starts here, if
+/// one does: a quoted name, or a name that starts with a letter, `_`, `.`,
+/// `$` or `\` (an identifier), with `/` (alone too), or with `~` with more
+/// of the name after it (`~` alone is an operator there). So `/ = 1;` and
+/// `~x = 1;` are assignments for ld.
+fn script_name_start(p: &Parser) -> Option<usize> {
+    match p.current() {
+        STRING => Some(1),
+        IDENT | SLASH => Some(ld_script_name_len(p, 0)),
+        TILDE => Some(ld_script_name_len(p, 0)).filter(|&len| len > 1),
+        _ => None,
+    }
+}
+
 /// The assignment that starts here, if any, as GNU ld reads it in
 /// commands.
 pub(crate) fn assignment_at(p: &Parser) -> Option<Assignment> {
-    let name = match p.current() {
-        STRING => 1,
-        IDENT => ld_script_name_len(p, 0),
-        _ => return None,
-    };
+    let name = script_name_start(p)?;
     if ASSIGN_OPS.contains(&p.nth(name)) {
         return Some(Assignment::Read(name));
     }
@@ -635,11 +645,7 @@ pub(crate) fn assignment_at(p: &Parser) -> Option<Assignment> {
 /// `x <= 1;` assign 1 to `x`.
 pub(crate) fn script_assignment_at(p: &Parser) -> Option<Assignment> {
     assignment_at(p).or_else(|| {
-        let name = match p.current() {
-            STRING => 1,
-            IDENT => ld_script_name_len(p, 0),
-            _ => return None,
-        };
+        let name = script_name_start(p)?;
         token_after_script_skipped(p.nth_rest(name))
             .filter(|(kind, _)| ASSIGN_OPS.contains(kind))
             .map(|_| Assignment::Read(name))
@@ -1241,15 +1247,10 @@ fn script_target(p: &mut Parser) -> bool {
             );
             expr::target(p, target);
         }
-        None if p.at_any(&[IDENT, STRING]) => {
-            let len = if p.at(STRING) {
-                1
-            } else {
-                ld_script_name_len(p, 0)
-            };
-            expr::target(p, len);
-        }
-        None => return false,
+        None => match script_name_start(p) {
+            Some(len) => expr::target(p, len),
+            None => return false,
+        },
     }
     true
 }
