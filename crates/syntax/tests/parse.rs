@@ -2816,6 +2816,44 @@ fn version_forms() {
     assert!(!parse("VERSION { V { a } ; }").errors().is_empty());
 }
 
+/// GNU ld reads no command in a `VERSION` block: there the words of
+/// commands are names of version nodes and symbols (probe
+/// accept_version_command_words). A command that is no node, as a block
+/// with no scope in it, ends a block left unclosed.
+#[test]
+fn command_words_in_a_version_block_are_names() {
+    for word in [
+        "FLOAT",
+        "NOFLOAT",
+        "FORCE_COMMON_ALLOCATION",
+        "INHIBIT_COMMON_ALLOCATION",
+        "FORCE_GROUP_ALLOCATION",
+        "INCLUDE",
+        "INSERT",
+        "MEMORY",
+        "SECTIONS",
+        "PHDRS",
+        "VERSION",
+    ] {
+        for text in [
+            format!("VERSION {{ {word} {{ global: x; }}; }}"),
+            format!("VERSION {{ {word} {{ local: *; }}; }}"),
+            format!("VERSION {{ V1 {{ global: {word}; }}; }}"),
+            format!("VERSION {{ V1 {{ global: x; {word}; }}; V2 {{ }} V1; }}"),
+        ] {
+            assert_no_errors(&text);
+        }
+    }
+    let text = "VERSION { V1 { global: x; }; \nMEMORY { R : o = 0, l = 1K }";
+    assert_eq!(parse(text).errors().len(), 1, "{}", debug_tree(text));
+    let kinds: Vec<_> = parse(text)
+        .syntax_node()
+        .children()
+        .map(|n| n.kind())
+        .collect();
+    assert_eq!(kinds, [SyntaxKind::VERSION_CMD, SyntaxKind::MEMORY_CMD]);
+}
+
 /// GNU ld's version script names have no `/`: `/*` opens a comment right
 /// after one, and `/` alone is skipped with "ignoring invalid character"
 /// (probe accept_version_comments).
