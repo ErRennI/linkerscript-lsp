@@ -504,11 +504,35 @@ impl ParenExpr {
 }
 
 impl CallExpr {
+    /// The function called, as GNU ld reads its name: `ORIGIN` for `o` and
+    /// `org`, and `LENGTH` for `l` and `len`, where they are the first word
+    /// of an output section's address, as in `.text o(RAM) :` (GNU ld 2.42
+    /// reads that word in its SCRIPT state, where these are keywords).
     pub fn func_name(&self) -> String {
+        let Some(token) = self.0.first_token() else {
+            return String::new();
+        };
+        let name = token.text();
+        match name {
+            "o" | "org" if self.starts_section_address() => "ORIGIN".to_string(),
+            "l" | "len" if self.starts_section_address() => "LENGTH".to_string(),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Whether the call is the first word of an output section's address.
+    fn starts_section_address(&self) -> bool {
+        let start = self.0.text_range().start();
         self.0
-            .first_token()
-            .map(|t| t.text().to_string())
-            .unwrap_or_default()
+            .ancestors()
+            .skip(1)
+            .take_while(|n| n.text_range().start() == start)
+            .find(|n| !matches!(n.kind(), SyntaxKind::BIN_EXPR | SyntaxKind::TERNARY_EXPR))
+            .is_some_and(|n| {
+                n.kind() == SyntaxKind::SECTION_ADDR
+                    && n.parent()
+                        .is_some_and(|s| s.kind() == SyntaxKind::OUTPUT_SECTION)
+            })
     }
 
     pub fn args(&self) -> impl Iterator<Item = Expr> {

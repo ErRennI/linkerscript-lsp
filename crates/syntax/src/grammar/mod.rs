@@ -222,6 +222,13 @@ pub(crate) fn is_function_keyword(word: &str) -> bool {
     FUNCTION_KEYWORDS.binary_search(&word).is_ok()
 }
 
+/// Whether `word` is one of the words that GNU ld's lexer reads as
+/// `ORIGIN` (`o` and `org`) or `LENGTH` (`l` and `len`) in its SCRIPT
+/// state, where they are no names; see [`crate::ast::CallExpr::func_name`].
+pub(crate) fn is_script_function_alias(word: &str) -> bool {
+    matches!(word, "o" | "org" | "l" | "len")
+}
+
 /// The words that ld's lexer returns as keywords in its WILD state, where
 /// it reads section bodies: `KEEP = 1;` there is a syntax error for ld.
 /// (Each was probed as `WORD = 1;` in a body.)

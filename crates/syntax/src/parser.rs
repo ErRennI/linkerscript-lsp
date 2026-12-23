@@ -219,6 +219,9 @@ pub(crate) struct Parser<'t> {
     /// parser reads as one name, and its tokens; see
     /// [`Parser::script_name_at`].
     script_name: Option<(usize, usize)>,
+    /// Where a call starts that GNU ld reads in its SCRIPT state; see
+    /// [`Parser::script_call_at`].
+    script_call: Option<usize>,
     /// Whether the parser is in a section body; see
     /// [`Parser::section_body`].
     in_section_body: bool,
@@ -258,6 +261,7 @@ impl<'t> Parser<'t> {
             section_line_error: None,
             in_section_address: false,
             script_name: None,
+            script_call: None,
             in_section_body: false,
             last_error: None,
             assignments_read_as_files: Vec::new(),
@@ -430,6 +434,20 @@ impl<'t> Parser<'t> {
     /// address, such as `base+0x10`.
     pub(crate) fn script_name_at(&mut self, len: usize) {
         self.script_name = Some((self.pos, len));
+    }
+
+    /// Makes the expression parser read the name here and the `(` after it
+    /// as the start of a call, whatever follows: GNU ld reads `o`, `org`,
+    /// `l` and `len` as `ORIGIN` and `LENGTH` in its SCRIPT state, as it
+    /// does the first word of an output section's address, so that in
+    /// `.text o (NOLOAD) :`, `(NOLOAD)` names a region.
+    pub(crate) fn script_call_at(&mut self) {
+        self.script_call = Some(self.pos);
+    }
+
+    /// Whether [`Parser::script_call_at`] set a call to start here.
+    pub(crate) fn at_script_call(&self) -> bool {
+        self.script_call == Some(self.pos)
     }
 
     /// The tokens of the name that [`Parser::script_name_at`] set, if it

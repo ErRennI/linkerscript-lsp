@@ -640,8 +640,13 @@ fn number_as_first_word(p: &mut Parser) {
 /// the other words that are keywords only in expressions are names, and
 /// the keywords of that state are syntax errors, but for `SIZEOF_HEADERS`,
 /// which is an expression there too, and the functions, which a `(`
-/// follows.
+/// follows. There `o` and `org` are `ORIGIN`, and `l` and `len` are
+/// `LENGTH`, calls with a `(` after them.
 fn one_word_address(p: &mut Parser) {
+    if p.nth(1) == L_PAREN && super::is_script_function_alias(p.current_text()) {
+        p.script_call_at();
+        return;
+    }
     let call = p.nth(1) == L_PAREN && !section_type_follows(p);
     // A command with its opener, as `INCLUDE f.ld`, is left to the
     // expression, which ends before it.

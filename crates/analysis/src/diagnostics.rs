@@ -1586,8 +1586,10 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
     let Some(name_token) = call.syntax().first_token() else {
         return;
     };
+    // `o(RAM)` as the first word of an address is `ORIGIN(RAM)` for ld.
+    let func = call.func_name();
+    let doc = docs::lookup(&func);
     let name = name_token.text();
-    let doc = docs::lookup(name);
     let Some(doc) = doc.filter(|d| d.kind == DocKind::Function) else {
         let message = if doc.is_some() {
             format!("`{name}` cannot be used in an expression")

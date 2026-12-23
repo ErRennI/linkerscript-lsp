@@ -3142,6 +3142,49 @@ fn fill_expression_ends_before_discard() {
 }
 
 #[test]
+fn origin_and_length_abbreviations_start_an_address() {
+    // GNU ld 2.42 reads `o` and `org` as `ORIGIN`, and `l` and `len` as
+    // `LENGTH`, in the first word of an output section's address (probe
+    // accept_address_origin_abbreviations); `NOLOAD` names a region there.
+    let memory = "MEMORY { RAM : ORIGIN = 0x4000, LENGTH = 0x100000,\n\
+                  NOLOAD : ORIGIN = 0x200000, LENGTH = 0x1000 }\n";
+    for address in [
+        "o(RAM)",
+        "org (RAM)",
+        "l(RAM) - 0x1000",
+        "len (RAM) - 0x1000",
+        "o (NOLOAD)",
+        "org(RAM) * 2",
+    ] {
+        let text = format!("{memory}SECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        assert_eq!(diags(&text), [], "{text}");
+    }
+    let text = format!("{memory}SECTIONS {{ .text o(NOPE) : {{ *(.text) }} }}\n");
+    let d = diags(&text);
+    assert_eq!(codes(&d), ["undefined-region"], "{d:?}");
+    assert!(d[0].message.contains("read `ORIGIN(NOPE)` as 0"), "{d:?}");
+    // Elsewhere ld reads them as names, which no `(` follows.
+    for (address, at) in [
+        ("o(RAM) - o(RAM)", "o(RAM)"),
+        ("1 + l(RAM)", "l"),
+        ("(org(RAM))", "org"),
+    ] {
+        let text = format!("{memory}SECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        let d = diags(&text);
+        let errors: Vec<_> = d.iter().filter(|d| d.severity == Severity::Error).collect();
+        assert_eq!(errors.len(), 1, "{text}: {d:?}");
+        let start = usize::from(errors[0].range.start());
+        assert!(text[start..].starts_with(at), "{text}: {d:?}");
+        assert!(text[start..].rfind(at).is_some());
+    }
+    let text = format!("{memory}SECTIONS {{ OVERLAY o(RAM) : {{ .a {{ *(.a) }} }} }}\n");
+    assert!(
+        diags(&text).iter().any(|d| d.severity == Severity::Error),
+        "{text}"
+    );
+}
+
+#[test]
 fn glued_names_where_ld_reads_file_names_are_fine() {
     // GNU ld 2.42 links each of these (checked with `ld -T`), reading
     // `RAM-2`, `.x+y`, `y/2` and the like as one name.

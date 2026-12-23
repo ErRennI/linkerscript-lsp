@@ -771,6 +771,84 @@ fn a_parenthesis_after_a_function_in_an_address_starts_its_arguments() {
 }
 
 /// In its SCRIPT state, where GNU ld reads the first word of an output
+/// section's address, `o` and `org` are `ORIGIN`, and `l` and `len` are
+/// `LENGTH`: with a `(` after them they are calls, as in `.text o(RAM) :`
+/// and `.text org (NOLOAD) :` with a region `NOLOAD` (probe
+/// accept_address_origin_abbreviations, each shape checked with ld
+/// 2.42). In an expression they are names, which no `(` follows.
+#[test]
+fn origin_and_length_abbreviations_start_an_address_as_calls() {
+    let section = |address: &str| format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
+    for (address, call) in [
+        ("o(RAM)", "o(RAM)"),
+        ("o (RAM)", "o (RAM)"),
+        ("org(RAM)", "org(RAM)"),
+        ("org (RAM)", "org (RAM)"),
+        ("l(RAM)", "l(RAM)"),
+        ("len (RAM)", "len (RAM)"),
+        ("o (NOLOAD)", "o (NOLOAD)"),
+        ("len (NOLOAD)", "len (NOLOAD)"),
+        ("o(RAM-2)", "o(RAM-2)"),
+        ("o(RAM) + 1", "o(RAM)"),
+        ("org(RAM) ? 1 : 2", "org(RAM)"),
+    ] {
+        let text = section(address);
+        let parse = parse(&text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
+        let found = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::CALL_EXPR)
+            .unwrap();
+        assert_eq!(found.to_string(), call, "{text:?}");
+        // The region is a name, as in `ORIGIN(RAM-2)`.
+        let arg = found
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+            .and_then(|list| list.first_child())
+            .unwrap();
+        assert_eq!(arg.kind(), SyntaxKind::NAME_REF, "{text:?}");
+        let types = parse
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::SECTION_TYPE)
+            .count();
+        assert_eq!(types, 0, "{text:?}");
+        let func = syntax::ast::CallExpr::cast(found).unwrap().func_name();
+        let full = if address.starts_with('o') {
+            "ORIGIN"
+        } else {
+            "LENGTH"
+        };
+        assert_eq!(func, full, "{text:?}");
+    }
+    assert!(!parse(&section("o")).errors().is_empty());
+    // Elsewhere ld reads them as names, which no `(` follows: calls of
+    // functions it does not know.
+    for text in [
+        section("1 + o(RAM)"),
+        section("(o(RAM))"),
+        section("o(RAM) + l(RAM)"),
+        "x = o(RAM);".to_string(),
+        "MEMORY { RAM : o = 0, l = 1 }\nSECTIONS { .text 1 : AT(o(RAM)) { *(.text) } }".to_string(),
+    ] {
+        let parse = parse(&text);
+        let names: Vec<_> = parse
+            .syntax_node()
+            .descendants()
+            .filter_map(syntax::ast::CallExpr::cast)
+            .map(|call| call.func_name())
+            .filter(|name| name != "ORIGIN")
+            .collect();
+        assert!(!names.is_empty(), "{text:?}");
+        assert!(
+            names.iter().all(|n| n == "o" || n == "l"),
+            "{text:?}: {names:?}"
+        );
+    }
+}
+
+/// In its SCRIPT state, where GNU ld reads the first word of an output
 /// section's address, a number is decimal digits, or hexadecimal ones
 /// after `0x` or `$`, and a `K` or `M`: in `1fx`, `7o` or `1K2` a name or
 /// a number follows it there, a syntax error (probes

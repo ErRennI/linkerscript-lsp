@@ -463,7 +463,9 @@ fn atom(p: &mut Parser) -> Option<CompletedMarker> {
         IDENT if p.current_text() == "ASSERT" && p.nth(1) == L_PAREN => Some(call_expr(p)),
         // A command keyword here means the expression was left unfinished.
         IDENT if !super::at_command_start_in_expression(p) => Some(
-            if p.nth(1) == L_PAREN && !super::sections::section_type_follows(p) {
+            if p.nth(1) == L_PAREN
+                && (p.at_script_call() || !super::sections::section_type_follows(p))
+            {
                 call_expr(p)
             } else {
                 // An expression that the text ends in, as `ALIGN` being
@@ -505,7 +507,8 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
     let assert = p.current_text() == "ASSERT";
     let expression_name_arg = matches!(p.current_text(), "DEFINED" | "CONSTANT");
     let segment = p.current_text() == "SEGMENT_START";
-    let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text());
+    // `o (RAM)` as the first word of an address is `ORIGIN (RAM)`.
+    let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text()) || p.at_script_call();
     p.bump(IDENT);
     let args = p.start();
     p.bump(L_PAREN);
