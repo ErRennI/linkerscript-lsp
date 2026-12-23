@@ -295,6 +295,17 @@ fn unknown_section_flags_get_a_warning() {
 }
 
 #[test]
+fn unclosed_quote_is_skipped_as_ld_skips_it() {
+    // GNU ld 2.42 warns "ignoring invalid character `\"' in expression"
+    // and links (probe accept_unclosed_quote).
+    let text = "abc = 1;\nx = \"abc;\nSECTIONS { .text : { *(.text) } }\n";
+    assert_codes(text, &["invalid-character"]);
+    let (d, covered) = only(text, "invalid-character");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(covered, "\"");
+}
+
+#[test]
 fn quoted_phdr_is_defined() {
     // GNU ld 2.42 links this: `"p"` defines the segment `p`.
     assert_codes(

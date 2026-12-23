@@ -145,10 +145,6 @@ enum Context {
 /// where `y/` is one. It stays within the line of `offset` (as LSP asks of
 /// a completion edit), and is empty at `offset` without a name.
 pub fn completion_word(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
-    let root = an.parse(file).syntax_node();
-    let Some(name) = Name::at(&root, offset) else {
-        return TextRange::empty(offset);
-    };
     let text = an.file_text(file);
     let at = usize::from(offset);
     let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
@@ -158,11 +154,36 @@ pub fn completion_word(an: &Analysis, file: FileId, offset: TextSize) -> TextRan
         TextSize::from(line_start as u32),
         TextSize::from(line_end as u32),
     );
+    // A string being typed: from its `"` to the end of the line.
+    if let Some(quote) = open_quote_on_line(an, file, offset) {
+        return TextRange::new(quote, line_end.max(offset));
+    }
+    let root = an.parse(file).syntax_node();
+    let Some(name) = Name::at(&root, offset) else {
+        return TextRange::empty(offset);
+    };
     let range = name.range();
     TextRange::new(
         range.start().max(line_start),
         range.end().min(line_end).max(offset),
     )
+}
+
+/// The start of the `"` before `offset` on its line that no `"` follows in
+/// the file, if there is one: a string being typed. ld skips such a `"`,
+/// and the parser does (see [`syntax::Parse::invalid_chars`]), but what
+/// follows it on its line is taken to be in the string, where nothing is
+/// completed. (There is one such `"` at most, the last of the file.)
+fn open_quote_on_line(an: &Analysis, file: FileId, offset: TextSize) -> Option<TextSize> {
+    let text = an.file_text(file);
+    let quote = an
+        .parse(file)
+        .invalid_chars()
+        .iter()
+        .find(|range| text[**range].starts_with('"'))?
+        .start();
+    let between = &text[usize::from(quote)..usize::from(offset.max(quote))];
+    (quote < offset && !between.contains(['\n', '\r'])).then_some(quote)
 }
 
 /// A name as GNU ld reads it where it is written: its first and last
@@ -212,6 +233,9 @@ impl Name {
 /// sorted by label. Empty inside a comment, a string or a number, and
 /// where nothing is known to fit.
 pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<CompletionItem> {
+    if open_quote_on_line(an, file, offset).is_some() {
+        return Vec::new();
+    }
     let root = an.parse(file).syntax_node();
     let Some(cursor) = Cursor::at(&root, offset) else {
         return Vec::new();
@@ -339,14 +363,13 @@ impl Cursor {
 }
 
 /// Whether the cursor at `offset` is inside `token`, which holds the
-/// character before it: before its end, or at the end of a comment or
-/// string left unclosed. A `#` comment is closed only by the end of its
-/// line, which is not part of it.
+/// character before it: before its end, or at the end of a comment left
+/// unclosed. A `#` comment is closed only by the end of its line, which is
+/// not part of it. (A string is always closed; see [`open_quote_on_line`].)
 pub(crate) fn is_inside(token: &SyntaxToken, offset: TextSize) -> bool {
     let text = token.text();
     let closed = match token.kind() {
         COMMENT => text.starts_with("/*") && text.len() >= 4 && text.ends_with("*/"),
-        STRING => text.len() >= 2 && text.ends_with('"'),
         _ => true,
     };
     offset < token.text_range().end() || !closed

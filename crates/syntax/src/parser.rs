@@ -927,9 +927,9 @@ impl<'a> Sink<'a> {
         let text: &'a str = self.text;
         let text = &text[range];
         let unterminated = match kind {
-            // A `#` comment ends at the end of the line.
+            // A `#` comment ends at the end of the line. (A `"` that no
+            // `"` follows starts no token; see `lexer::string`.)
             COMMENT => text.starts_with("/*") && !(text.len() >= 4 && text.ends_with("*/")),
-            STRING => !(text.len() >= 2 && text.ends_with('"')),
             ERROR => {
                 self.invalid_chars.push(range);
                 false
@@ -937,9 +937,8 @@ impl<'a> Sink<'a> {
             _ => false,
         };
         if unterminated {
-            let what = if kind == COMMENT { "comment" } else { "string" };
             self.errors.push(SyntaxError {
-                message: format!("unterminated {what}"),
+                message: "unterminated comment".to_string(),
                 range,
             });
         }

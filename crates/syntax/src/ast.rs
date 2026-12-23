@@ -37,8 +37,7 @@ fn child<N: AstNode>(node: &SyntaxNode) -> Option<N> {
     children(node).next()
 }
 
-/// The text of a quoted string without its quotes (an unterminated string
-/// loses only the opening quote).
+/// The text of a quoted string without its quotes.
 fn unquote(text: &str) -> &str {
     let text = text.strip_prefix('"').unwrap_or(text);
     text.strip_suffix('"').unwrap_or(text)

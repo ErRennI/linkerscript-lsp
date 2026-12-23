@@ -335,10 +335,15 @@ fn comment(rest: &str) -> (SyntaxKind, usize) {
     (COMMENT, len)
 }
 
-/// The string at the start of `rest`, unterminated if no `"` closes it.
+/// The string at the start of `rest`, up to the next `"`, line breaks
+/// included, as GNU ld reads it. A `"` that no `"` follows starts no
+/// token: ld skips it with a warning ("ignoring invalid character") and
+/// reads on.
 fn string(rest: &str) -> (SyntaxKind, usize) {
-    let len = rest[1..].find('"').map_or(rest.len(), |i| 1 + i + 1);
-    (STRING, len)
+    match rest[1..].find('"') {
+        Some(i) => (STRING, 1 + i + 1),
+        None => (ERROR, 1),
+    }
 }
 
 /// The number or identifier at the start of `rest`, which starts with a
@@ -682,8 +687,11 @@ mod tests {
         assert_eq!(kinds("/* abc"), [COMMENT]);
     }
     #[test]
-    fn lex_unterminated_string() {
-        assert_eq!(kinds("\"abc"), [STRING]);
+    fn lex_unclosed_quote() {
+        // As in ld, a `"` that no `"` follows starts no token.
+        assert_eq!(kinds("\"abc"), [ERROR, IDENT]);
+        assert_eq!(kinds("\"a\"\"b"), [STRING, ERROR, IDENT]);
+        assert_eq!(kinds("@\"x"), [ERROR, ERROR, IDENT]);
     }
     #[test]
     fn lex_garbage_is_error() {

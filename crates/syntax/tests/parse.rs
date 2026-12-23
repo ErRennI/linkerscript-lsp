@@ -285,18 +285,38 @@ fn unterminated_comment_reports_once() {
     assert_eq!(parse("ENTRY(a) /* x").errors().len(), 1);
 }
 
+/// GNU ld reads a `"` that no `"` follows as a character that starts no
+/// token: it skips it with "ignoring invalid character" and reads on
+/// (probe accept_unclosed_quote).
 #[test]
-fn unterminated_string_reports_once() {
+fn unclosed_quote_is_an_invalid_character() {
+    let text = "abc = 1;\nx = \"abc;\nSECTIONS { .text : { *(.text) } }\n";
+    let p = parse(text);
+    assert_eq!(p.errors(), [], "{}", debug_tree(text));
+    assert_eq!(p.invalid_chars().len(), 1);
+    assert_eq!(&text[p.invalid_chars()[0]], "\"");
+    assert_eq!(count_nodes(text, SyntaxKind::OUTPUT_SECTION), 1);
+    // In every mode, and where a string goes on through lines, it is
+    // closed by the next `"`.
+    for text in [
+        "SECTIONS { .t : { *(\"a) } }",
+        "INPUT(\"a.o)",
+        "VERSION { V { global: \"a; }; }",
+    ] {
+        let p = parse(text);
+        assert_eq!(p.errors(), [], "{}", debug_tree(text));
+        assert_eq!(p.invalid_chars().len(), 1, "{text:?}");
+    }
+    assert_no_errors("x = \"a\nb\"; ENTRY(_start)");
+    // A `"` in a comment is part of it.
+    assert!(parse("x = 1; /* \" */").invalid_chars().is_empty());
+    // What follows is read as if the `"` were not there.
     let p = parse("x = \"abc");
-    let unterminated = p
-        .errors()
-        .iter()
-        .filter(|e| e.message == "unterminated string")
-        .count();
-    assert_eq!(unterminated, 1, "{}", debug_tree("x = \"abc"));
+    let messages: Vec<_> = p.errors().iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, ["expected `;`"]);
     let p = parse("REGION_ALIAS(\"abc");
     let messages: Vec<_> = p.errors().iter().map(|e| e.message.as_str()).collect();
-    assert_eq!(messages, ["unterminated string", "expected `)`"]);
+    assert_eq!(messages, ["expected `)`"]);
 }
 
 #[test]
