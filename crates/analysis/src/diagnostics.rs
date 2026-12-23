@@ -13,8 +13,8 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
-use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange};
+use syntax::ast::{AstNode, BinExpr, CallExpr, Expr, MemoryRegion, Name, NameRef, TernaryExpr};
+use syntax::{NodeOrToken, SyntaxError, SyntaxKind, SyntaxNode, TextRange, WalkEvent};
 
 use crate::docs::{self, DocKind};
 use crate::known_symbols::lookup_known;
@@ -80,6 +80,9 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     let mut numbers = Vec::new();
     let mut exempting = Exempting::default();
     for node in root.descendants() {
+        if may_divide(node.kind()) && is_whole_expression(&node) {
+            constant_divisions(&node, &mut walked);
+        }
         match node.kind() {
             SyntaxKind::CALL_EXPR => {
                 call(&node, parse.errors(), &mut walked);
@@ -1145,6 +1148,9 @@ pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usiz
         if node.text_range().intersect(range).is_none() {
             continue;
         }
+        if may_divide(node.kind()) && is_whole_expression(&node) {
+            constant_divisions(&node, &mut found);
+        }
         match node.kind() {
             SyntaxKind::CALL_EXPR => call(&node, parse.errors(), &mut found),
             SyntaxKind::LITERAL => number(&node, &mut found),
@@ -1156,6 +1162,182 @@ pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usiz
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .count()
+}
+
+/// Whether `kind` is that of an expression node.
+fn is_expression(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        LITERAL
+            | NAME_REF
+            | DOT_EXPR
+            | PAREN_EXPR
+            | PREFIX_EXPR
+            | BIN_EXPR
+            | TERNARY_EXPR
+            | CALL_EXPR
+    )
+}
+
+/// Whether `kind` is that of an expression node that may hold a division.
+fn may_divide(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        PAREN_EXPR | PREFIX_EXPR | BIN_EXPR | TERNARY_EXPR | CALL_EXPR
+    )
+}
+
+/// Whether `node`, an expression node, is a whole expression: no operand
+/// of an operator or argument of a function.
+fn is_whole_expression(node: &SyntaxNode) -> bool {
+    match node.parent() {
+        Some(parent) if is_expression(parent.kind()) => false,
+        Some(parent) if parent.kind() == SyntaxKind::ARG_LIST => parent
+            .parent()
+            .is_none_or(|call| call.kind() != SyntaxKind::CALL_EXPR),
+        _ => true,
+    }
+}
+
+/// The divisions of `expr`, a whole expression, that GNU ld stops or
+/// crashes at as it reads the script. ld works out an operator whose
+/// operands are constant as it parses it (`exp_binop` and the like in its
+/// `ldexp.c`), wherever it is: in a branch of `?:` never taken, in a
+/// `PROVIDE` never used. There a zero divisor stops it ("/ by zero"), and
+/// the quotient of the smallest 64-bit value by -1 crashes it (checked
+/// with GNU ld 2.42).
+///
+/// The values are worked out bottom-up in one walk, so that this takes
+/// time in proportion to the size of `expr`, however deep it is.
+fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    // The values of the operands of the expressions being walked, and for
+    // each of them where its operands start.
+    let mut values: Vec<Option<u64>> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for event in expr.preorder() {
+        match event {
+            WalkEvent::Enter(node) => {
+                if is_expression(node.kind()) {
+                    starts.push(values.len());
+                }
+            }
+            WalkEvent::Leave(node) => {
+                if !is_expression(node.kind()) {
+                    continue;
+                }
+                let start = starts.pop().unwrap_or(0);
+                let value = parse_time_value(&node, &values[start..], out);
+                values.truncate(start);
+                values.push(value);
+            }
+        }
+    }
+}
+
+/// The value of `node`, an expression node whose operands, in order, have
+/// the values `operands`, if GNU ld works it out as it parses it: a
+/// number, or `+ - ~ !`, a binary operator, `?:`, `MIN`, `MAX` or
+/// `LOG2CEIL` on such values. ld leaves anything else, such as a symbol,
+/// `.`, `ABSOLUTE`, `ALIGN` or `DEFINED`, to when it evaluates the
+/// expression, and with it the operators around it (checked with GNU ld
+/// 2.42, in branches of `?:` never taken). The divisions it stops or
+/// crashes at are pushed to `out`.
+fn parse_time_value(
+    node: &SyntaxNode,
+    operands: &[Option<u64>],
+    out: &mut Vec<Diagnostic>,
+) -> Option<u64> {
+    use SyntaxKind::*;
+    let op = || {
+        node.children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .find(|t| !t.kind().is_trivia())
+    };
+    match (node.kind(), operands) {
+        (LITERAL, []) => {
+            let token = node.first_token()?;
+            let text = token.text();
+            if token.kind() != NUMBER {
+                return None;
+            }
+            parse_number(text).or_else(|| ld_number_value(text))
+        }
+        (PAREN_EXPR, &[value]) => value,
+        (PREFIX_EXPR, &[value]) => {
+            let value = value?;
+            match op()?.kind() {
+                PLUS => Some(value),
+                MINUS => Some(value.wrapping_neg()),
+                TILDE => Some(!value),
+                BANG => Some(u64::from(value == 0)),
+                _ => None,
+            }
+        }
+        (TERNARY_EXPR, &[condition, then, other]) => {
+            let (condition, then, other) = (condition?, then?, other?);
+            Some(if condition != 0 { then } else { other })
+        }
+        (BIN_EXPR, [lhs, rhs @ ..]) => {
+            let bin = BinExpr::cast(node.clone())?;
+            let ops = bin.ops();
+            if ops.len() != rhs.len() || ops.iter().any(|(_, rhs)| rhs.is_none()) {
+                return None;
+            }
+            let mut value = *lhs;
+            for ((op, rhs_node), &divisor) in ops.iter().zip(rhs) {
+                let (Some(dividend), Some(divisor)) = (value, divisor) else {
+                    value = None;
+                    continue;
+                };
+                let division = matches!(op.kind(), SLASH | PERCENT);
+                let message = if division && divisor == 0 {
+                    format!(
+                        "GNU ld works out this constant division as it reads the script, \
+                         wherever it is, and stops with \"{} by zero\"",
+                        op.text()
+                    )
+                } else if division && dividend == 1 << 63 && divisor == u64::MAX {
+                    "GNU ld works out this constant division as it reads the script, \
+                     wherever it is, and crashes: the quotient of -0x8000000000000000 by -1 \
+                     does not fit in 64 bits"
+                        .to_string()
+                } else {
+                    value = eval::binary(op.kind(), dividend, divisor);
+                    continue;
+                };
+                let end = rhs_node
+                    .as_ref()
+                    .map_or(op.text_range().end(), |rhs| rhs.syntax().text_range().end());
+                out.push(Diagnostic {
+                    range: TextRange::new(op.text_range().start(), end),
+                    severity: Severity::Error,
+                    code: "constant-division",
+                    message,
+                });
+                value = None;
+            }
+            value
+        }
+        (CALL_EXPR, args) => {
+            let name = node.first_token()?;
+            match (name.text(), args) {
+                ("MIN", &[a, b]) => Some(a?.min(b?)),
+                ("MAX", &[a, b]) => Some(a?.max(b?)),
+                ("LOG2CEIL", &[x]) => {
+                    let x = x?;
+                    Some(if x <= 1 {
+                        0
+                    } else {
+                        u64::from(64 - (x - 1).leading_zeros())
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A number of the literal `node` that is not a valid 64-bit value. GNU ld

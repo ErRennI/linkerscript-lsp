@@ -196,32 +196,7 @@ impl<'a> Evaluator<'a> {
         }
         let lhs = lhs?;
         let rhs = self.eval(rhs)?;
-        match op {
-            PLUS => Some(lhs.wrapping_add(rhs)),
-            MINUS => Some(lhs.wrapping_sub(rhs)),
-            STAR => Some(lhs.wrapping_mul(rhs)),
-            // Signed, as in ld. ld itself crashes on a zero divisor and on
-            // the quotient of the smallest value by -1; here only the
-            // zero divisor is unknown.
-            SLASH => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_div(signed(rhs)))),
-            PERCENT => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_rem(signed(rhs)))),
-            // ld shifts at run time on a 64-bit value, so the hardware
-            // masks the count to its low six bits.
-            SHL => Some(lhs.wrapping_shl(shift_count(rhs))),
-            SHR => Some(lhs.wrapping_shr(shift_count(rhs))),
-            AMP => Some(lhs & rhs),
-            PIPE => Some(lhs | rhs),
-            CARET => Some(lhs ^ rhs),
-            AMP2 => Some(u64::from(rhs != 0)),
-            PIPE2 => Some(u64::from(rhs != 0)),
-            EQ2 => Some(u64::from(lhs == rhs)),
-            NEQ => Some(u64::from(lhs != rhs)),
-            LT => Some(u64::from(lhs < rhs)),
-            GT => Some(u64::from(lhs > rhs)),
-            LTEQ => Some(u64::from(lhs <= rhs)),
-            GTEQ => Some(u64::from(lhs >= rhs)),
-            _ => None,
-        }
+        binary(op, lhs, rhs)
     }
 
     fn call(&mut self, call: &CallExpr) -> Option<u64> {
@@ -318,6 +293,38 @@ impl<'a> Evaluator<'a> {
         let value = f(self);
         self.depth -= 1;
         value
+    }
+}
+
+/// `lhs op rhs` for a binary operator `op` of GNU ld, both sides known;
+/// `None` for a division by zero.
+pub(crate) fn binary(op: SyntaxKind, lhs: u64, rhs: u64) -> Option<u64> {
+    use SyntaxKind::*;
+    match op {
+        PLUS => Some(lhs.wrapping_add(rhs)),
+        MINUS => Some(lhs.wrapping_sub(rhs)),
+        STAR => Some(lhs.wrapping_mul(rhs)),
+        // Signed, as in ld. ld itself crashes on a zero divisor and on
+        // the quotient of the smallest value by -1; here only the
+        // zero divisor is unknown.
+        SLASH => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_div(signed(rhs)))),
+        PERCENT => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_rem(signed(rhs)))),
+        // ld shifts at run time on a 64-bit value, so the hardware
+        // masks the count to its low six bits.
+        SHL => Some(lhs.wrapping_shl(shift_count(rhs))),
+        SHR => Some(lhs.wrapping_shr(shift_count(rhs))),
+        AMP => Some(lhs & rhs),
+        PIPE => Some(lhs | rhs),
+        CARET => Some(lhs ^ rhs),
+        AMP2 => Some(u64::from(lhs != 0 && rhs != 0)),
+        PIPE2 => Some(u64::from(lhs != 0 || rhs != 0)),
+        EQ2 => Some(u64::from(lhs == rhs)),
+        NEQ => Some(u64::from(lhs != rhs)),
+        LT => Some(u64::from(lhs < rhs)),
+        GT => Some(u64::from(lhs > rhs)),
+        LTEQ => Some(u64::from(lhs <= rhs)),
+        GTEQ => Some(u64::from(lhs >= rhs)),
+        _ => None,
     }
 }
 

@@ -1297,6 +1297,57 @@ fn arg_count_is_not_reported_on_syntax_errors() {
     assert_codes("x = MAX(1, );\n", &["syntax"]);
 }
 
+// constant-division
+
+/// GNU ld works out an operator whose operands are constant as it reads
+/// the script, so that it stops at a constant division by zero wherever
+/// it is, in a branch never taken or a `PROVIDE` never used too, and
+/// crashes on the quotient of the smallest 64-bit value by -1 (probes
+/// reject_constant_division_*, accept_constant_divisions).
+#[test]
+fn constant_divisions_ld_stops_at() {
+    for (text, covered) in [
+        ("x = 1 / 0;\n", "/ 0"),
+        ("x = 1 ? 1 : 1 % 0;\n", "% 0"),
+        ("PROVIDE(x = 2 / (1 - 1));\n", "/ (1 - 1)"),
+        ("x = 1 ? 1 : 1 / MAX(0, 0x0);\n", "/ MAX(0, 0x0)"),
+        ("x = MAX(1, 4 / 0);\n", "/ 0"),
+        ("ASSERT(1 / (2 / 0), \"m\")\n", "/ 0"),
+        ("SECTIONS { .t : { LONG(1 % 0) } }\n", "% 0"),
+        ("x = 1 ? 1 : 1 / (0 ? 1 : 0) + y;\n", "/ (0 ? 1 : 0)"),
+        ("x = 1 ? 1 : 1 / 0 * y;\n", "/ 0"),
+        ("x = 1 ? 1 : 1 / !1;\n", "/ !1"),
+        ("x = 1 ? 1 : 1 / 0K;\n", "/ 0K"),
+        ("x = 1 ? 1 : 1 / (0 || 0);\n", "/ (0 || 0)"),
+        ("x = 1 ? 1 : -0x8000000000000000 / -1;\n", "/ -1"),
+        (
+            "x = 1 ? 1 : 0x8000000000000000 % 0xffffffffffffffff;\n",
+            "% 0xffffffffffffffff",
+        ),
+    ] {
+        let (d, found) = only(text, "constant-division");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+        assert_eq!(found, covered, "{text:?}");
+    }
+    // Not constant for ld as it reads the script, and not used.
+    for text in [
+        "x = 1 ? 1 : y * 1 / 0;\n",
+        "x = 1 ? 1 : 1 / (0 ? y : 0);\n",
+        "x = 1 ? 1 : 1 / (0 && y);\n",
+        "x = 1 ? 1 : 1 / ABSOLUTE(0);\n",
+        "x = 1 ? 1 : 1 / ALIGN(0, 4);\n",
+        "x = 1 ? 1 : 1 / DEFINED(y);\n",
+        "x = 1 / (1 << 64);\n",
+        "x = 1 / (-1 > 1);\n",
+        "x = 0x8000000000000000 / 1;\n",
+    ] {
+        assert!(
+            !diags(text).iter().any(|d| d.code == "constant-division"),
+            "{text:?}"
+        );
+    }
+}
+
 // invalid-number
 
 #[test]
