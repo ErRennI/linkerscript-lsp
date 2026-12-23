@@ -754,12 +754,14 @@ fn lays_out_all_sections(an: &Analysis, file: FileId) -> bool {
 /// a name in an expression on through `/` and `~`, so that `y/2` is a
 /// symbol for it, not a division, `_end/* c */` the symbol `_end/` and then
 /// `* c */`, and `x/* 2` the symbol `x/` times 2; such a name, unless
-/// quoted, gets the code `glued-operator`, which says so.
+/// quoted, gets the code `glued-operator`, which says so. A `/` or `~`
+/// that starts the name, as in the first words `/x` and `~x` of an
+/// address, is no operator glued to it.
 fn undefined_symbol(written: &str, name: &str, after: &str) -> (&'static str, String) {
     let glued = if written.starts_with('"') {
         None
     } else {
-        written.chars().find(|&c| matches!(c, '/' | '~'))
+        written.chars().skip(1).find(|&c| matches!(c, '/' | '~'))
     };
     let star_after = written.ends_with('/') && after.starts_with('*');
     match glued {

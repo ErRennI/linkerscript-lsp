@@ -3206,6 +3206,25 @@ fn bracket_and_slash_names_in_the_first_word_of_an_address_are_symbols() {
 }
 
 #[test]
+fn a_slash_or_tilde_that_starts_a_name_is_no_glued_operator() {
+    // `/` and `/x` as the first word of an address are symbols for GNU ld;
+    // written with spaces, `/ x` is a syntax error, so advice about spaces
+    // around `/` would mislead. `~x` is one too, which `(~x)` is not.
+    for (address, code, advice) in [
+        ("/", "undefined-symbol", ""),
+        ("/x", "undefined-symbol", ""),
+        ("~x", "glued-operator", "as `(~x)`, ld reads an expression"),
+        ("/x/y", "glued-operator", "with spaces around `/`"),
+    ] {
+        let text = format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        let d = diags(&text);
+        assert_eq!(codes(&d), [code], "{text}: {d:?}");
+        assert_eq!(d[0].severity, Severity::Warning, "{text}");
+        assert!(d[0].message.contains(advice), "{text}: {}", d[0].message);
+    }
+}
+
+#[test]
 fn bind_addresses_are_fine() {
     // GNU ld 2.42 reads `BIND(addr)` as the address of an output section,
     // with `BLOCK(align)` after it, whose expression it never evaluates
