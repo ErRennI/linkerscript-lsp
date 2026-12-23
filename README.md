@@ -5,7 +5,7 @@ A fault-tolerant language server for GNU ld linker scripts (`.ld`, `.lds`, `.x`)
 ## Features
 
 - Diagnostics (syntax errors, semantic checks on symbols, regions and sections)
-- Warnings where GNU ld reads a script other than it looks: an operator glued into a name (`y/2`), a comma glued to a pattern (`*(.text, .data)`), an assignment read as a file name (`_etext=.;` in an output section)
+- Warnings where GNU ld reads a script other than it looks: an operator glued into a name (`y/2`), a comma glued to a pattern (`*(.text, .data)`), an assignment read as a file name (`_etext=.;` in an output section), a command read as one (`ENTRY(.text)` in an output section)
 - Warnings for a file `INCLUDE`d twice that declares memory regions (an error if it has a `REGION_ALIAS`), and for `ADDR`, `SIZEOF` and the like of a name that is no output section
 - Quick fixes: "Change to …" for undefined names, "Add to MEMORY", "Remove the comma(s)", "Add spaces around `/`" and "Add spaces around `=`"
 - Completion (triggers: `>`, `(`, `:`, `.`)

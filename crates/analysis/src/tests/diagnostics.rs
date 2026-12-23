@@ -2132,6 +2132,39 @@ fn constant_divisions_ld_stops_at() {
 /// `FLAGS(...)` of a segment, which ld works out without stopping at
 /// it, nothing (probes reject_division_by_zero_as_ld_evaluates,
 /// accept_divisions_ld_does_not_stop_at).
+/// GNU ld takes no command in a section body but `ASSERT`, `INCLUDE` and
+/// the `PROVIDE`s: there `ENTRY(.text)` names the file `ENTRY`, and ld
+/// stops with "cannot find ENTRY" unless there is such a file (checked
+/// with GNU ld 2.42), a Warning.
+#[test]
+fn command_words_in_a_section_body_are_files_for_ld() {
+    for (body, covered) in [
+        ("ENTRY(.text)", "ENTRY"),
+        ("KEEP(INPUT(.data))", "INPUT"),
+        ("FLOAT", "FLOAT"),
+        ("INSERT AFTER .x", "INSERT"),
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} *(.t) }} }}\n");
+        let (d, at) = only(&text, "command-as-file");
+        assert_eq!(d.severity, Severity::Warning, "{text:?}");
+        assert_eq!(at, covered, "{text:?}");
+    }
+    for body in [
+        "\"ENTRY\"(.text)",
+        "ENTRY*(.text)",
+        "entry(.text)",
+        "*(ENTRY)",
+    ] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}\n");
+        assert_codes(&text, &[]);
+    }
+    // The keywords of commands that ld takes there are syntax errors alone.
+    for body in ["ASSERT *(.t)", "INCLUDE)"] {
+        let text = format!("SECTIONS {{ .t : {{ {body} }} }}\n");
+        assert!(diags(&text).iter().all(|d| d.code == "syntax"), "{text:?}");
+    }
+}
+
 #[test]
 fn divisions_by_zero_that_ld_meets_as_it_evaluates() {
     for (text, covered, severity) in [

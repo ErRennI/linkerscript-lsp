@@ -376,6 +376,32 @@ fn assignment_as_file(
     }
 }
 
+/// The Warning for `node`, the pattern of the files of input sections,
+/// if it is the keyword of a command, as in `ENTRY(.text)`: GNU ld (2.42)
+/// takes no command in a section body but `ASSERT`, `INCLUDE` and the
+/// `PROVIDE`s, so that it reads the keyword as the name of a file there,
+/// and stops with "cannot find ENTRY" unless there is such a file.
+fn command_as_file(node: &SyntaxNode) -> Option<Diagnostic> {
+    let token = node.first_token()?;
+    let word = token.text();
+    // Those that ld takes there are keywords, a syntax error, as a name.
+    let command = syntax::is_top_level_keyword(word)
+        && !matches!(word, "ASSERT" | "INCLUDE" | "PROVIDE" | "PROVIDE_HIDDEN");
+    if token.text_range() != node.text_range() || !command {
+        return None;
+    }
+    Some(Diagnostic {
+        range: node.text_range(),
+        severity: Severity::Warning,
+        code: "command-as-file",
+        message: format!(
+            "ld reads `{word}` here as the name of an input file, not as a command: in a \
+             section body it takes no command but `ASSERT`, `INCLUDE` and the `PROVIDE`s, and \
+             stops with \"cannot find {word}\" unless there is such a file"
+        ),
+    })
+}
+
 /// Where the first assignment operator is in `written`, text that reads as
 /// an assignment but that GNU ld reads as file names.
 pub(crate) fn assignment_operator(written: &str) -> Option<Range<usize>> {
@@ -412,6 +438,9 @@ fn node_checks(
         SyntaxKind::ARG_LIST => walked.extend(skipped_in_file_list(node)),
         SyntaxKind::LITERAL => number(node, numbers),
         SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
+            if node.kind() == SyntaxKind::FILE_PATTERN {
+                walked.extend(command_as_file(node));
+            }
             // A file name of what reads as an assignment has the Warning
             // of that.
             walked.extend(glued_comma(node).filter(|d| {
