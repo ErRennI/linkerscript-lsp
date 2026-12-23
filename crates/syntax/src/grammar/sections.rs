@@ -83,17 +83,25 @@ pub(super) fn block(p: &mut Parser) {
 
 /// The items inside `SECTIONS { }`, up to `}`, the end of the input or a
 /// command that cannot appear there.
+///
+/// GNU ld takes a `;` there only at the end of an assignment, which is
+/// part of it: one on its own is a syntax error, as after an output
+/// section or `ENTRY(...)`.
 pub(super) fn items(p: &mut Parser) {
-    item_list(p, item);
+    item_list(p, item, false);
 }
 
-/// Items parsed by `item`, with `;`s allowed between them, up to `}`, the
-/// end of the input or an item that `item` declines.
-fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool) {
+/// Items parsed by `item`, up to `}`, the end of the input or an item that
+/// `item` declines, with `;`s between them if `semicolons`, or else each
+/// reported.
+fn item_list(p: &mut Parser, item: fn(&mut Parser) -> bool, semicolons: bool) {
     loop {
         match p.current() {
             R_CURLY | EOF => break,
-            SEMICOLON => p.bump(SEMICOLON),
+            SEMICOLON if semicolons => p.bump(SEMICOLON),
+            SEMICOLON => {
+                p.err_and_bump("GNU ld takes a `;` in `SECTIONS` only at the end of an assignment")
+            }
             _ => {
                 let before = p.progress();
                 if !item(p) {
@@ -858,7 +866,7 @@ fn body(p: &mut Parser) {
 /// The items of a section body, up to `}`, the end of the input, a command
 /// that cannot appear there or the next output section.
 pub(super) fn body_items(p: &mut Parser) {
-    p.section_body(|p| item_list(p, body_item));
+    p.section_body(|p| item_list(p, body_item, true));
 }
 
 /// One statement or input section description in a section body. Returns

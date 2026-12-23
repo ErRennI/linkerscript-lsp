@@ -844,6 +844,45 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// Directly in `SECTIONS`, GNU ld takes a `;` only as the end of an
+/// assignment: one on its own, after an output section, its tail,
+/// `ENTRY(...)`, `ASSERT(...)` or `INCLUDE`, or a second one, is a syntax
+/// error (probes reject_semicolon_in_sections, accept_semicolons). At the
+/// top level and in section bodies it is not.
+#[test]
+fn a_semicolon_in_sections_ends_an_assignment_only() {
+    for text in [
+        "SECTIONS { ; }",
+        "SECTIONS { .text : { *(.text) } ; }",
+        "MEMORY { RAM : o = 0, l = 1K } SECTIONS { .text : { *(.text) } >RAM; .data : { } }",
+        "SECTIONS { .text : { *(.text) } =0x90 ; }",
+        "SECTIONS { x = 1;; }",
+        "SECTIONS { ENTRY(a); }",
+        "SECTIONS { ASSERT(1, \"m\"); }",
+        "SECTIONS { INCLUDE e.ld; }",
+        "SECTIONS { OVERLAY : { .a { *(.a) } } ; }",
+    ] {
+        assert_eq!(
+            parse(text).errors().len(),
+            1,
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
+    }
+    for text in [
+        "SECTIONS { x = 1; PROVIDE(y = 1); HIDDEN(z = 1); . = 4; }",
+        "SECTIONS { x = 1, .text : { *(.text) } , }",
+        "SECTIONS { .text : { ; *(.text) ; ; } }",
+        "ENTRY(a); ; SECTIONS { .text : { *(.text) } } ;",
+    ] {
+        assert!(
+            parse(text).errors().is_empty(),
+            "{text:?}: {:?}",
+            parse(text).errors()
+        );
+    }
+}
+
 /// GNU ld's WILD state reads the longest name it can: a keyword of it with
 /// a character of patterns right after it, as `ASCIZ]`, `INCLUDE*e.ld` or
 /// `CONSTRUCTORS]`, is a name there, of an input file (probes
@@ -2840,8 +2879,8 @@ fn unclosed_body_recovers() {
 fn sections_forms_parse_without_errors() {
     for s in [
         "SECTIONS { }",
-        "SECTIONS { . = 0x10000; .text : { *(.text) } _end = .; ; }",
-        "SECTIONS { ENTRY(_start) ASSERT(1, \"m\"); PROVIDE(x = .); PROVIDE_HIDDEN(y = .); \
+        "SECTIONS { . = 0x10000; .text : { *(.text) } _end = .; }",
+        "SECTIONS { ENTRY(_start) ASSERT(1, \"m\") PROVIDE(x = .); PROVIDE_HIDDEN(y = .); \
          HIDDEN(z = .); INCLUDE extra.ld }",
         "SECTIONS { .a 0x1000 : { } .b ALIGN(4) : { } .c (0x2000) : { } .d 0x3000 (NOLOAD) : { } \
          .e ADDR(.a) + 4 : { } .f addr (NOLOAD) : { } .g . : { } }",
@@ -3951,7 +3990,7 @@ fn sections_body_fragment() {
     let text = ".text : { *(.text*) } > FLASH\n\
                 _etext = .;\n\
                 PROVIDE(_end = .);\n\
-                ASSERT(_etext < 0x1000, \"too big\");\n\
+                ASSERT(_etext < 0x1000, \"too big\")\n\
                 OVERLAY : { .a { *(.a) } }\n\
                 ENTRY(main)\n\
                 INCLUDE more.ld\n\
