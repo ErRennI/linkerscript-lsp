@@ -1327,6 +1327,10 @@ fn input_section(p: &mut Parser) {
     if p.at(L_PAREN) {
         let list = p.start();
         p.bump(L_PAREN);
+        // GNU ld wants a pattern there (`,` is one for it).
+        if p.at(R_PAREN) {
+            p.error("expected a section name pattern");
+        }
         patterns(p, SECTION_PATTERN);
         p.expect(R_PAREN);
         list.complete(p, SECTION_PATTERN_LIST);

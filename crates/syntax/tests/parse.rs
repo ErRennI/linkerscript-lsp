@@ -844,6 +844,30 @@ fn keywords_of_the_wild_state_are_no_patterns() {
     }
 }
 
+/// GNU ld wants a section name pattern in the list of an input section
+/// description: `*()` is a syntax error; `*(,)` reads the pattern `,`
+/// (probes reject_empty_section_list, accept_comma_section_patterns).
+#[test]
+fn the_list_of_sections_of_a_file_pattern_is_not_empty() {
+    let body = |items: &str| format!("SECTIONS {{ .t : {{ {items} }} }}");
+    for items in ["*()", "a.o()", "*( )", "KEEP(*())", "SORT(*)()", "*(/**/)"] {
+        assert_eq!(
+            parse(&body(items)).errors().len(),
+            1,
+            "{items:?}: {:?}",
+            parse(&body(items)).errors()
+        );
+    }
+    for items in [
+        "*(,)",
+        "*( , .text)",
+        "*(.text ,)",
+        "*(EXCLUDE_FILE(a.o) .text)",
+    ] {
+        assert!(parse(&body(items)).errors().is_empty(), "{items:?}");
+    }
+}
+
 /// Directly in `SECTIONS`, GNU ld takes a `;` only as the end of an
 /// assignment: one on its own, after an output section, its tail,
 /// `ENTRY(...)`, `ASSERT(...)` or `INCLUDE`, or a second one, is a syntax
