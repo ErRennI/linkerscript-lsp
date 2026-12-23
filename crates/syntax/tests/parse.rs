@@ -348,6 +348,31 @@ fn keywords_in_section_bodies_are_read_in_the_wild_state() {
     }
 }
 
+/// After `>`, `AT>` and `:` at the end of an output section, GNU ld reads
+/// the name in its SCRIPT state, which skips `[`, `|`, `*` and the like
+/// before it with a warning (probe accept_skipped_before_tail_names).
+#[test]
+fn characters_ld_skips_before_tail_names_are_invalid_characters() {
+    for (tail, kind, name) in [
+        ("> [RAM", SyntaxKind::REGION_REF, "RAM"),
+        (">|RAM", SyntaxKind::REGION_REF, "RAM"),
+        ("> %RAM", SyntaxKind::REGION_REF, "RAM"),
+        ("> *RAM", SyntaxKind::REGION_REF, "RAM"),
+        ("> ?RAM", SyntaxKind::REGION_REF, "RAM"),
+        ("> [RAM]", SyntaxKind::REGION_REF, "RAM]"),
+        (">RAM AT> [ROM", SyntaxKind::LMA_REGION_REF, "ROM"),
+        (">RAM AT>|ROM", SyntaxKind::LMA_REGION_REF, "ROM"),
+        (">RAM :[text", SyntaxKind::PHDR_REF, "text"),
+        (">RAM : |text", SyntaxKind::PHDR_REF, "text"),
+    ] {
+        let text = format!("SECTIONS {{ .text : {{ *(.text) }} {tail} }}");
+        assert_no_errors(&text);
+        assert!(!parse(&text).invalid_chars().is_empty(), "{text:?}");
+        let refs = node_texts(&text, kind);
+        assert!(refs.iter().any(|r| r.ends_with(name)), "{text:?}: {refs:?}");
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {

@@ -665,12 +665,14 @@ fn section_tail(p: &mut Parser) {
 /// (see [`LD_SCRIPT_NAME_TOKENS`]): `RAM:text` in `>RAM:text` is one
 /// region. A name is missing where the next output section starts on a
 /// line of its own (see [`at_section_line`]), unless that section starts
-/// after it.
+/// after it. What the SCRIPT state skips before the name is skipped, as
+/// the `[` of `> [RAM`.
 fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str) {
     let m = p.start();
     for _ in 0..prefix {
         p.bump_any();
     }
+    skip_what_script_skips(p);
     let at_name = p.at(STRING) || (p.at(IDENT) && !at_command_start(p));
     let len = if p.at(STRING) {
         1
