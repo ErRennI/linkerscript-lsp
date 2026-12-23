@@ -1700,17 +1700,26 @@ fn nonconstant_alignments_stop_ld() {
 /// makes it for a statement of its body that is no input section
 /// description: an assignment, `PROVIDE`, data, a fill, `ASSERT` or
 /// `CREATE_OBJECT_SYMBOLS`. Otherwise only an input section placed there
-/// makes it, and a constraint (`ONLY_IF_RW`, `ONLY_IF_RO`) keeps it or not
-/// by the input sections: that depends on the inputs, a Warning (probes
-/// accept_alignment_of_sections_ld_may_not_make, checked with ld 2.42).
+/// makes it, which may be an orphan of its name: that depends on the
+/// inputs, a Warning. A constraint keeps the section or not by its input
+/// sections; with no description that places one, `ONLY_IF_RO` keeps it
+/// and `ONLY_IF_RW` drops it whatever the inputs, and `SPECIAL` keeps it
+/// (probes accept_alignment_of_sections_ld_may_not_make,
+/// reject_nonconstant_alignment_of_kept_section, checked with ld 2.42).
 #[test]
 fn nonconstant_alignments_of_sections_ld_may_not_make_are_warnings() {
+    use Severity::{Error, Warning};
     let at = |constraint: &str, body: &str| {
         let text = format!(
             "SECTIONS {{ .text : {{ *(.text) }} .x : ALIGN(SIZEOF(.text)) {constraint} {{ {body} }} }}\n"
         );
-        let (d, _) = only(&text, "nonconstant-alignment");
-        d.severity
+        let found: Vec<_> = diags(&text)
+            .into_iter()
+            .filter(|d| d.code == "nonconstant-alignment")
+            .map(|d| d.severity)
+            .collect();
+        assert!(found.len() <= 1, "{text:?}");
+        found.first().copied()
     };
     for body in [
         "x = .;",
@@ -1723,12 +1732,16 @@ fn nonconstant_alignments_of_sections_ld_may_not_make_are_warnings() {
         "FILL(0)",
         "ASSERT(1, \"m\");",
         "CREATE_OBJECT_SYMBOLS",
-        "*(.none) x = .;",
     ] {
-        assert_eq!(at("", body), Severity::Error, "{body:?}");
-        assert_eq!(at("ONLY_IF_RW", body), Severity::Warning, "{body:?}");
-        assert_eq!(at("ONLY_IF_RO", body), Severity::Warning, "{body:?}");
+        assert_eq!(at("", body), Some(Error), "{body:?}");
+        assert_eq!(at("SPECIAL", body), Some(Error), "{body:?}");
+        assert_eq!(at("ONLY_IF_RO", body), Some(Error), "{body:?}");
+        assert_eq!(at("ONLY_IF_RW", body), None, "{body:?}");
     }
+    assert_eq!(at("", "*(.none) x = .;"), Some(Error));
+    assert_eq!(at("SPECIAL", "*(.none) x = .;"), Some(Error));
+    assert_eq!(at("ONLY_IF_RO", "*(.none) x = .;"), Some(Warning));
+    assert_eq!(at("ONLY_IF_RW", "*(.none) x = .;"), Some(Warning));
     for body in [
         "",
         "*(.data)",
@@ -1736,7 +1749,15 @@ fn nonconstant_alignments_of_sections_ld_may_not_make_are_warnings() {
         "CONSTRUCTORS",
         "LINKER_VERSION",
     ] {
-        assert_eq!(at("", body), Severity::Warning, "{body:?}");
+        assert_eq!(at("", body), Some(Warning), "{body:?}");
+        assert_eq!(at("SPECIAL", body), Some(Warning), "{body:?}");
+        assert_eq!(at("ONLY_IF_RO", body), Some(Warning), "{body:?}");
+    }
+    for body in ["*(.data)", "KEEP(*(.none))", "CONSTRUCTORS"] {
+        assert_eq!(at("ONLY_IF_RW", body), Some(Warning), "{body:?}");
+    }
+    for body in ["", "LINKER_VERSION"] {
+        assert_eq!(at("ONLY_IF_RW", body), None, "{body:?}");
     }
 }
 
@@ -1778,12 +1799,29 @@ fn statements_in_discard_stop_ld() {
     let (d, _) = only(text, "discarded-statement");
     assert_eq!(d.severity, Severity::Error, "{text:?}");
     // With a constraint, ld keeps the section or not by its input
-    // sections: `ONLY_IF_RW { x = .; }` links, and with a writable input
-    // section stops ld; that depends on the inputs.
-    for constraint in ["ONLY_IF_RW", "ONLY_IF_RO"] {
-        let text = format!("SECTIONS {{ /DISCARD/ : {constraint} {{ x = .; *(.data) }} }}\n");
-        let (d, _) = only(&text, "discarded-statement");
-        assert_eq!(d.severity, Severity::Warning, "{text:?}");
+    // sections: `ONLY_IF_RW { x = .; *(.data) }` links, and with a
+    // writable input section stops ld; that depends on the inputs. With
+    // no input section description, `ONLY_IF_RO` keeps it and
+    // `ONLY_IF_RW` drops it whatever the inputs; `SPECIAL` keeps it
+    // (probes reject_discard_kept_by_constraint,
+    // accept_discard_dropped_by_constraint).
+    for (constraint, body, expected) in [
+        ("ONLY_IF_RW", "x = .; *(.data)", Some(Severity::Warning)),
+        ("ONLY_IF_RO", "x = .; *(.data)", Some(Severity::Warning)),
+        ("ONLY_IF_RO", "LONG(0)", Some(Severity::Error)),
+        ("ONLY_IF_RO", "x = .;", Some(Severity::Error)),
+        ("SPECIAL", "x = .;", Some(Severity::Error)),
+        ("SPECIAL", "x = .; *(.data)", Some(Severity::Error)),
+        ("ONLY_IF_RW", "LONG(0)", None),
+        ("ONLY_IF_RW", "x = .;", None),
+    ] {
+        let text = format!("SECTIONS {{ /DISCARD/ : {constraint} {{ {body} }} }}\n");
+        let found: Vec<_> = diags(&text)
+            .into_iter()
+            .filter(|d| d.code == "discarded-statement")
+            .map(|d| d.severity)
+            .collect();
+        assert_eq!(found, Vec::from_iter(expected), "{text:?}");
     }
     for text in [
         "SECTIONS { /DISCARD/ : { *(.comment) KEEP(*(.note)) CONSTRUCTORS } }\n",

@@ -1820,10 +1820,12 @@ fn nonconstant_fill(node: &SyntaxNode) -> Option<Diagnostic> {
 /// before it places any: it stops with "nonconstant expression for section
 /// alignment" (checked with GNU ld 2.42). Symbols are fine there.
 ///
-/// ld works it out where it makes the section, which it does for a
-/// statement of the body other than input section descriptions (see
-/// [`makes_its_section`]); otherwise only for an input section placed
-/// there, which the inputs decide, a Warning.
+/// ld works it out where it makes the section (see [`made`]): whatever
+/// the inputs where its constraint keeps it and a statement of the body
+/// other than input section descriptions makes it, an Error; never where
+/// its constraint drops it whatever the inputs; otherwise for an input
+/// section placed there, or for its constraint, which the inputs decide,
+/// a Warning.
 fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
     let section = node
         .parent()
@@ -1831,13 +1833,17 @@ fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
     let expr = node.children().find(|c| is_expression(c.kind()))?;
     let nonconstant = nonconstant_in(&expr, false)?;
     let what = nonconstant.text().to_string();
-    let (severity, when) = if makes_its_section(&section) {
-        (Severity::Error, "")
-    } else {
-        (
+    let (severity, when) = match (made(&section), kept(&section)) {
+        (Evaluated::Never, _) => return None,
+        (Evaluated::Surely, _) => (Severity::Error, ""),
+        (Evaluated::Maybe, Evaluated::Maybe) => (
+            Severity::Warning,
+            ", where the constraint of the section keeps it, which its input sections decide",
+        ),
+        (Evaluated::Maybe, _) => (
             Severity::Warning,
             ", where an input section placed in it makes ld make the section",
-        )
+        ),
     };
     Some(Diagnostic {
         range: nonconstant.text_range(),
@@ -1849,19 +1855,6 @@ fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
              section alignment\"{when}"
         ),
     })
-}
-
-/// Whether GNU ld makes the output section `section` whatever the inputs
-/// are: it has no constraint (`ONLY_IF_RW` or `ONLY_IF_RO`, which keep it
-/// or not by its input sections), and its body has a statement that makes
-/// it, an assignment, `PROVIDE`, data, a fill, `ASSERT` or
-/// `CREATE_OBJECT_SYMBOLS` (checked with ld 2.42; `CONSTRUCTORS`,
-/// `LINKER_VERSION` and input section descriptions make none).
-fn makes_its_section(section: &SyntaxNode) -> bool {
-    let constrained = section
-        .children()
-        .any(|c| c.kind() == SyntaxKind::SECTION_CONSTRAINT);
-    !constrained && has_making_statement(section)
 }
 
 /// Whether the body of the output section `section` has a statement that
@@ -2350,8 +2343,8 @@ fn provided_dot(node: &SyntaxNode) -> Option<Diagnostic> {
 /// ld would need an output section for: an assignment (`PROVIDE` and
 /// `ASSERT` too), data, a fill or `CREATE_OBJECT_SYMBOLS`. ld makes no
 /// section of `/DISCARD/`, and stops with "illegal use of `/DISCARD/'
-/// section" there, whatever the input files hold (checked with GNU ld
-/// 2.42).
+/// section" there, whatever the input files hold, unless a constraint
+/// drops the section (see [`kept`]; checked with GNU ld 2.42).
 fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     let body = node
         .parent()
@@ -2360,7 +2353,6 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     if !names_discard(&statement) {
         return None;
     }
-    let green = statement.green();
     let what = match node.kind() {
         SyntaxKind::ASSIGNMENT | SyntaxKind::PROVIDE => "an assignment",
         SyntaxKind::ASSERT_CMD => "an `ASSERT`",
@@ -2369,17 +2361,14 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
         _ => "`CREATE_OBJECT_SYMBOLS`",
     };
     // `ONLY_IF_RW` or `ONLY_IF_RO` keeps the section or not by its input
-    // sections, which the inputs decide.
-    let constrained = green.children().any(|c| {
-        matches!(c, NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::SECTION_CONSTRAINT)
-    });
-    let (severity, unless) = if constrained {
-        (
+    // sections, which the inputs may decide.
+    let (severity, unless) = match kept(&statement) {
+        Evaluated::Never => return None,
+        Evaluated::Maybe => (
             Severity::Warning,
             " unless its constraint drops the section",
-        )
-    } else {
-        (Severity::Error, "")
+        ),
+        Evaluated::Surely => (Severity::Error, ""),
     };
     Some(Diagnostic {
         range: node.text_range(),
