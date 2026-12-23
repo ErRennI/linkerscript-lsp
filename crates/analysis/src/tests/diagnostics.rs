@@ -1731,6 +1731,14 @@ fn statements_in_discard_stop_ld() {
     }
     let text = "SECTIONS { OVERLAY : { /DISCARD/ { x = 1; } } .text : { *(.text) } }\n";
     assert_eq!(codes(&diags(text)), ["discarded-statement"]);
+    // With a constraint, ld keeps the section or not by its input
+    // sections: `ONLY_IF_RW { x = .; }` links, and with a writable input
+    // section stops ld; that depends on the inputs.
+    for constraint in ["ONLY_IF_RW", "ONLY_IF_RO"] {
+        let text = format!("SECTIONS {{ /DISCARD/ : {constraint} {{ x = .; *(.data) }} }}\n");
+        let (d, _) = only(&text, "discarded-statement");
+        assert_eq!(d.severity, Severity::Warning, "{text:?}");
+    }
     for text in [
         "SECTIONS { /DISCARD/ : { *(.comment) KEEP(*(.note)) CONSTRUCTORS } }\n",
         "SECTIONS { /DISCARD/ 0x100 : AT(0x100) { *(.comment) } =0 }\n",

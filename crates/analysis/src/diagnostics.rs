@@ -2061,14 +2061,27 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
         SyntaxKind::DATA_CMD => "data",
         _ => "`CREATE_OBJECT_SYMBOLS`",
     };
+    // `ONLY_IF_RW` or `ONLY_IF_RO` keeps the section or not by its input
+    // sections, which the inputs decide.
+    let constrained = green.children().any(|c| {
+        matches!(c, NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::SECTION_CONSTRAINT)
+    });
+    let (severity, unless) = if constrained {
+        (
+            Severity::Warning,
+            " unless its constraint drops the section",
+        )
+    } else {
+        (Severity::Error, "")
+    };
     Some(Diagnostic {
         range: node.text_range(),
-        severity: Severity::Error,
+        severity,
         code: "discarded-statement",
         message: format!(
             "GNU ld makes no output section of `/DISCARD/`, and stops with \"illegal use \
-             of `/DISCARD/' section\" at {what} in it; only input section descriptions go \
-             there"
+             of `/DISCARD/' section\" at {what} in it{unless}; only input section \
+             descriptions go there"
         ),
     })
 }
