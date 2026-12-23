@@ -589,7 +589,9 @@ fn parenthesize_address(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(
         .parent()
         .filter(|p| p.kind() == SyntaxKind::OUTPUT_SECTION)?;
     let written = &an.file_text(file)[d.range];
-    if !crate::diagnostics::glued_as_in_commands(written) {
+    if !crate::diagnostics::glued_as_in_commands(written)
+        || !crate::diagnostics::parenthesized_reads_expression(written)
+    {
         return None;
     }
     let edit = FileEdit {

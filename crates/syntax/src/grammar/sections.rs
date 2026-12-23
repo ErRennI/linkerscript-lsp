@@ -465,7 +465,7 @@ fn output_section(p: &mut Parser) {
     // GNU ld reads the token after the name in its SCRIPT state, and the
     // address in its EXPRESSION state.
     skip_what_script_skips(p);
-    if !at_section_type(p, 0) && !p.at(COLON) && at_expr_start(p) {
+    if !at_section_type(p, 0) && !p.at(COLON) && (at_expr_start(p) || at_slash_name(p)) {
         address_glued_to_colon(p);
         first_word_of_address(p);
         address(p);
@@ -516,6 +516,15 @@ fn section_name(p: &mut Parser, overlay: bool) {
 /// or `OVERLAY`: a quoted name is a symbol there, as in `.t "start" : {`.
 fn at_expr_start(p: &Parser) -> bool {
     p.at_any(&[IDENT, NUMBER, STRING, L_PAREN, MINUS, PLUS, BANG, TILDE])
+}
+
+/// Whether a name of GNU ld's SCRIPT state that starts with `/`, as
+/// `/b-2`, is next, with no `:` in it: after the name of an output
+/// section it is the first word of the address (see
+/// [`first_word_of_address`]).
+fn at_slash_name(p: &Parser) -> bool {
+    let len = ld_script_name_len(p, 0);
+    p.at(SLASH) && len > 1 && (1..len).all(|n| p.nth(n) != COLON)
 }
 
 /// Reports an address whose first word GNU ld reads on through the `:`

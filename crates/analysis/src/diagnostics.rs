@@ -486,12 +486,16 @@ fn undefined_names(
             DefKind::Symbol if !is_exempt_symbol(&mut covering, r, exempting) => {
                 let written = &text[r.range];
                 let (code, message) = if first_word_of_address(&mut covering, r, written) {
+                    let advice = if parenthesized_reads_expression(written) {
+                        format!("; in parentheses, as `({written})`, ld reads an expression")
+                    } else {
+                        String::new()
+                    };
                     (
                         "glued-operator",
                         format!(
                             "ld reads `{written}`, the first word of the address, as one \
-                             symbol name, which is not defined in the script; in parentheses, \
-                             as `({written})`, ld reads an expression"
+                             symbol name, which is not defined in the script{advice}"
                         ),
                     )
                 } else {
@@ -560,6 +564,15 @@ fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Ve
 /// expressions too; see [`undefined_symbol`].)
 pub(crate) fn glued_as_in_commands(written: &str) -> bool {
     !written.starts_with('"') && written.contains(['+', '-', '=', ',', '[', ']'])
+}
+
+/// Whether `written`, a name that GNU ld reads as it reads names in
+/// commands, is an expression in parentheses, where ld reads it as an
+/// expression: a symbol and `+` or `-` with what follows, as `base+0x10`
+/// or `~b-2`, but not `base,x`, `base=1` or `/b-2`.
+pub(crate) fn parenthesized_reads_expression(written: &str) -> bool {
+    written.starts_with(|c: char| c.is_ascii_alphabetic() || "_.$~".contains(c))
+        && !written.contains([',', '=', '[', ']'])
 }
 
 /// Whether the use `r`, `written`, is the first word of an output

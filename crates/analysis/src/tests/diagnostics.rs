@@ -2518,6 +2518,17 @@ fn first_word_of_an_address_is_a_name_for_ld() {
         assert!(d.message.contains(&format!("`({word})`")), "{}", d.message);
         assert_eq!(codes(&diags(&text)), ["glued-operator"], "{text}");
     }
+    // Words that are no expression in parentheses either, and one that
+    // starts with `/`, which ld reads as a name there too.
+    for (address, word) in [("base,x", "base,x"), ("base=1", "base=1"), ("/b-2", "/b-2")] {
+        let text = format!("base = 0x100;\nSECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        let (d, covered) = only(&text, "glued-operator");
+        assert_eq!(covered, word, "{text}");
+        assert!(!d.message.contains("parentheses"), "{}", d.message);
+        assert_eq!(codes(&diags(&text)), ["glued-operator"], "{text}");
+    }
+    let text = "\"/b-2\" = 0x1000;\nSECTIONS { .t /b-2 : { *(.text) } }\n";
+    assert_eq!(diags(text), [], "{text}");
     // `~0` is a name in expressions too, and `(~0)` is no address to give.
     let text = "SECTIONS { .text ~0 : { *(.text) } }\n";
     let (d, covered) = only(text, "glued-operator");
