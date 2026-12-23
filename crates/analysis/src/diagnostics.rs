@@ -106,7 +106,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             SyntaxKind::CALL_EXPR => {
                 call(&node, parse.errors(), &mut walked);
                 section_uses.extend(section_use(&node));
-                walked.extend(failing_assert(&node));
+                statement_errors(&node, &mut walked);
                 exempting.add(node);
             }
             SyntaxKind::COMMAND => exempting.add(node),
@@ -124,23 +124,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             }
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             SyntaxKind::PHDR => walked.extend(segment_type(&node)),
-            SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => {
-                walked.extend(nonconstant_fill(&node));
-                walked.extend(discarded_statement(&node));
-            }
-            SyntaxKind::ALIGN_SPEC => walked.extend(nonconstant_alignment(&node)),
-            SyntaxKind::PROVIDE => {
-                walked.extend(provided_dot(&node));
-                walked.extend(discarded_statement(&node));
-            }
-            SyntaxKind::ASSERT_CMD => {
-                walked.extend(failing_assert(&node));
-                walked.extend(discarded_statement(&node));
-            }
-            SyntaxKind::ASSIGNMENT | SyntaxKind::DATA_CMD | SyntaxKind::CREATE_OBJECT_SYMBOLS => {
-                walked.extend(discarded_statement(&node))
-            }
-            _ => {}
+            _ => statement_errors(&node, &mut walked),
         }
     }
     undefined_names(an, file, &root, &exempting, &mut out);
@@ -2105,11 +2089,40 @@ fn evaluated(node: &SyntaxNode) -> Evaluated {
     evaluated
 }
 
-/// The Errors of the expressions of `parse` that `range` touches, beyond
-/// its syntax errors: unknown functions, calls with a wrong number of
-/// arguments and invalid numbers, at which GNU ld stops with a syntax
-/// error. A quick fix must not add any (see `code_actions::checked`). Only
-/// the nodes that `range` touches are walked.
+/// The Errors that `node` alone makes, a statement, an attribute of an
+/// output section or an `ASSERT` call, which GNU ld stops at whatever the
+/// rest of the script: a fill or an alignment that ld cannot work out, a
+/// statement in `/DISCARD/`, a `PROVIDE` of `.`, an `ASSERT` whose
+/// condition is 0.
+fn statement_errors(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    match node.kind() {
+        SyntaxKind::CALL_EXPR => out.extend(failing_assert(node)),
+        SyntaxKind::ASSERT_CMD => {
+            out.extend(failing_assert(node));
+            out.extend(discarded_statement(node));
+        }
+        SyntaxKind::PROVIDE => {
+            out.extend(provided_dot(node));
+            out.extend(discarded_statement(node));
+        }
+        SyntaxKind::FILL_CMD | SyntaxKind::FILL_EXPR => {
+            out.extend(nonconstant_fill(node));
+            out.extend(discarded_statement(node));
+        }
+        SyntaxKind::ALIGN_SPEC => out.extend(nonconstant_alignment(node)),
+        SyntaxKind::ASSIGNMENT | SyntaxKind::DATA_CMD | SyntaxKind::CREATE_OBJECT_SYMBOLS => {
+            out.extend(discarded_statement(node))
+        }
+        _ => {}
+    }
+}
+
+/// The Errors of the expressions and statements of `parse` that `range`
+/// touches, beyond its syntax errors: unknown functions, calls with a
+/// wrong number of arguments and invalid numbers, at which GNU ld stops
+/// with a syntax error, and those of [`statement_errors`]. A quick fix
+/// must not add any (see `code_actions::checked`). Only the nodes that
+/// `range` touches are walked.
 pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usize {
     let mut found = Vec::new();
     let mut nodes = vec![parse.syntax_node()];
@@ -2125,6 +2138,7 @@ pub(crate) fn expression_errors(parse: &syntax::Parse, range: TextRange) -> usiz
             SyntaxKind::LITERAL => number(&node, &mut found),
             _ => {}
         }
+        statement_errors(&node, &mut found);
         nodes.extend(node.children());
     }
     found

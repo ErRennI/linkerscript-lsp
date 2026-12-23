@@ -1247,6 +1247,20 @@ fn no_spaces_around_an_assignment_that_leaves_files_after_it() {
     }
 }
 
+#[test]
+fn no_fix_makes_a_statement_ld_rejects() {
+    // An assignment in `/DISCARD/` stops ld ("illegal use of `/DISCARD/'
+    // section"), as a file name `_a=.` there does not: no spaces are
+    // offered (a fuzz find).
+    for text in [
+        "SECTIONS { /DISCARD/ : { *(.comment) _a=.; } }",
+        "SECTIONS { /DISCARD/ : { *(.comment) _a=. } }",
+        "SECTIONS { /DISCARD/ : { *(.comment) _a =1; } }",
+    ] {
+        assert_eq!(other_titles(text), Vec::<String>::new(), "{text}");
+    }
+}
+
 /// The object that [`every_quick_fix_resolves_its_diagnostic`] links the
 /// fixed scripts with: code with an entry point, and data in `.data`, `.a`
 /// and `.b`.
