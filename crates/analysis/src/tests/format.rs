@@ -488,14 +488,14 @@ fn format_keeps_spacing_ld_reads_in_section_addresses() {
     // GNU ld reads the first word of the address of an output section
     // before the rest, which it reads as an expression (as the lookahead
     // of its parser), with the rules of names: `base-2`, `~b-2` and
-    // `$1000-2` are symbols there, and `base:` is a name, after which `:`
-    // is missing. The address and `:` of `.t`, as written and formatted:
+    // `$1000-2` are symbols there (and `base:` is a name, after which `:`
+    // is missing: a syntax error, which is reported, and no file with one is
+    // formatted). The address and `:` of `.t`, as written and formatted:
     let addresses = [
         ("base-2 :", "base-2 :"),
         ("base+2 :", "base+2 :"),
         ("~b-2 :", "~b-2 :"),
         ("$1000-2 :", "$1000-2 :"),
-        ("base:", "base:"),
         ("base -2 :", "base - 2 :"),
         // A number or an operator first is read alike either way.
         ("0x1000-2 :", "0x1000 - 2 :"),

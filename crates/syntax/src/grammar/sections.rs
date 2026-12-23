@@ -466,6 +466,7 @@ fn output_section(p: &mut Parser) {
     // address in its EXPRESSION state.
     skip_what_script_skips(p);
     if !at_section_type(p, 0) && !p.at(COLON) && at_expr_start(p) {
+        address_glued_to_colon(p);
         address(p);
     }
     if at_section_type(p, 0) {
@@ -514,6 +515,30 @@ fn section_name(p: &mut Parser, overlay: bool) {
 /// or `OVERLAY`: a quoted name is a symbol there, as in `.t "start" : {`.
 fn at_expr_start(p: &Parser) -> bool {
     p.at_any(&[IDENT, NUMBER, STRING, L_PAREN, MINUS, PLUS, BANG, TILDE])
+}
+
+/// Reports an address whose first word GNU ld reads on through the `:`
+/// after it: it reads that word as it reads names in commands (it is the
+/// lookahead of its parser), so that in `.t x: {` the address is `x:` and
+/// no `:` follows, a syntax error.
+fn address_glued_to_colon(p: &mut Parser) {
+    let starts_name = p.at(IDENT) || (p.at(TILDE) && p.nth(1) == IDENT && p.nth_joined(1));
+    if !starts_name {
+        return;
+    }
+    let ld = ld_script_name_len(p, 0);
+    let Some(colon) = (1..ld).find(|&n| p.nth(n) == COLON) else {
+        return;
+    };
+    if section_header_follows(p, ld) {
+        return;
+    }
+    let message = format!(
+        "ld reads `{}` as one name, the start of the address, and stops with a syntax error; \
+         write a space before `:`",
+        p.next_text(ld)
+    );
+    p.error_at_next(colon + 1, &message);
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr

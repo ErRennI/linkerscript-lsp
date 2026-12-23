@@ -907,6 +907,32 @@ fn a_comment_glued_to_a_segment_type_is_no_comment() {
     }
 }
 
+/// GNU ld reads the first word of a section address as it reads names in
+/// commands, on through `:`: in `.t x: {` the address is `x:` and the `:`
+/// is missing, a syntax error (probes reject_section_address_glued_colon,
+/// accept_section_address_colons).
+#[test]
+fn a_colon_glued_to_a_section_address_is_part_of_it() {
+    for text in [
+        "SECTIONS { .t x: { } }",
+        "SECTIONS { .t x-1: { } }",
+        "SECTIONS { .t x:{ } }",
+        "SECTIONS { .t ~x: { } }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
+    for text in [
+        "SECTIONS { .t x : { } }",
+        "SECTIONS { .t 0x10: { } }",
+        "SECTIONS { .t (x): { } }",
+        "SECTIONS { .t ALIGN(4): { } }",
+        "SECTIONS { .t x (NOLOAD): { } }",
+        "SECTIONS { .t \"x\": { } }",
+    ] {
+        assert_no_errors(text);
+    }
+}
+
 #[test]
 fn characters_ld_skips_in_commands_are_invalid_characters() {
     for shape in COMMAND_STATE_SHAPES {
