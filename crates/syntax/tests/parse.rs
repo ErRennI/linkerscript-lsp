@@ -781,6 +781,7 @@ fn a_comment_glued_to_an_address_hides_no_section_header() {
         "x = 2;\nSECTIONS { .a:b x/*(A) : { *(.text) } }",
         "x = 2;\nSECTIONS { .a:b x/* 2 : { *(.text) } }",
     ] {
+        // (The address `x:y/* (A)` below is a name with a `:` too.)
         let parse = parse(text);
         assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
         let name = parse
@@ -790,6 +791,13 @@ fn a_comment_glued_to_an_address_hides_no_section_header() {
             .and_then(|s| s.first_child())
             .unwrap();
         assert_eq!(name.to_string(), ".a:b", "{text:?}");
+    }
+    for text in [
+        "SECTIONS { .text x:y/* (A) : { *(.text) } }",
+        "SECTIONS { .text x:y/*(A)\n : { *(.text) } }",
+    ] {
+        let parse = parse(text);
+        assert!(parse.errors().is_empty(), "{text:?}: {:?}", parse.errors());
     }
 }
 
