@@ -824,6 +824,9 @@ fn bare_assert_messages_are_one_name() {
         ("x = ASSERT(1, a~b);", "a~b"),
         ("SECTIONS { .t : { . = ASSERT(1, $x.y); } }", "$x.y"),
         ("ASSERT(1, \"m\")", "\"m\""),
+        // ld's EXPRESSION state reads `/DISCARD/` as a name too.
+        ("ASSERT(1, /DISCARD/);", "/DISCARD/"),
+        ("SECTIONS { .t : { ASSERT(1, /DISCARD/); } }", "/DISCARD/"),
     ] {
         assert_no_errors(text);
         assert_eq!(
@@ -844,6 +847,9 @@ fn bare_assert_messages_are_one_name() {
         "x = ASSERT(1, a+b);",
         // ld reads `a/` and stops at the `*`.
         "ASSERT(1, a/**/);",
+        "ASSERT(1, /DISCARD/x);",
+        "ASSERT(1, /DISCARD);",
+        "ASSERT(1, /x);",
     ] {
         assert!(!parse(text).errors().is_empty(), "{text:?}");
     }

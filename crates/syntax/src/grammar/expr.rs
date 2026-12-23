@@ -80,17 +80,21 @@ pub(crate) fn infix_at(p: &Parser, n: usize) -> bool {
 
 /// The message of `ASSERT(exp, message)`, as a `LITERAL`: it names no
 /// symbol. GNU ld reads it as one name of its EXPRESSION state (its grammar
-/// is `ASSERT '(' exp ',' NAME ')'`): a quoted string, or a name such as
-/// `stack_overflow` or `a/2` (see [`EXPRESSION_NAME_TOKENS`]). It stops
-/// with a syntax error at anything else, as at the `-` of `a-b`, which the
-/// parser reports where the `)` is expected.
+/// is `ASSERT '(' exp ',' NAME ')'`): a quoted string, `/DISCARD/`, or a
+/// name such as `stack_overflow` or `a/2` (see [`EXPRESSION_NAME_TOKENS`]).
+/// It stops with a syntax error at anything else, as at the `-` of `a-b`,
+/// which the parser reports where the `)` is expected.
 pub(crate) fn assert_message(p: &mut Parser) {
     let commands = p.lex_mode() == LexMode::Script;
     if commands {
         p.relex(LexMode::Expression);
     }
     let m = p.start();
-    if p.at(IDENT) {
+    if at_discard_name(p) {
+        for _ in 0..3 {
+            p.bump_any();
+        }
+    } else if p.at(IDENT) {
         p.bump(IDENT);
         while p.at_any(EXPRESSION_NAME_TOKENS) && p.at_joined() {
             p.bump_any();
@@ -102,6 +106,19 @@ pub(crate) fn assert_message(p: &mut Parser) {
     if commands {
         p.relex(LexMode::Script);
     }
+}
+
+/// Whether `/DISCARD/` is here, lexed as [`LexMode::Expression`] lexes
+/// it, which GNU ld's EXPRESSION state reads as a name of its own: not
+/// glued to more of a name, as in `/DISCARD/x`.
+fn at_discard_name(p: &Parser) -> bool {
+    p.at(SLASH)
+        && p.nth(1) == IDENT
+        && p.nth_text(1) == "DISCARD"
+        && p.nth_joined(1)
+        && p.nth(2) == SLASH
+        && p.nth_joined(2)
+        && !(p.nth_joined(3) && EXPRESSION_NAME_TOKENS.contains(&p.nth(3)))
 }
 
 /// Binding power of a binary operator; higher binds tighter. All of them
