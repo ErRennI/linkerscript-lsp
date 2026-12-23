@@ -467,7 +467,7 @@ fn undefined_names(
         }
         let (severity, code, message) = match r.kind {
             DefKind::Region => {
-                let (severity, message) = undefined_region(&mut covering, r, severity, &maybe);
+                let (severity, message) = undefined_region(&mut covering, r, &maybe);
                 (severity, "undefined-region", message)
             }
             DefKind::Phdr => (
@@ -695,35 +695,28 @@ fn undefined_symbol(written: &str, name: &str, comment_after: bool) -> (&'static
 }
 
 /// The severity and message of the use `r` of an undefined region, given
-/// those for a definition that may not have been seen. GNU ld only warns
-/// about such a region and makes one up, which starts at 0 and has the
-/// largest length, except in a `REGION_ALIAS`, which it rejects.
-fn undefined_region(
-    covering: &mut Covering,
-    r: &Ref,
-    unseen: Severity,
-    maybe: &str,
-) -> (Severity, String) {
+/// the reason why a definition may not have been seen, if there is one.
+/// GNU ld only warns about such a region and makes one up, which starts at
+/// 0 and has the largest length, except in a `REGION_ALIAS`, which it
+/// rejects unless a script it read before declares the region: a Warning
+/// in every use.
+fn undefined_region(covering: &mut Covering, r: &Ref, maybe: &str) -> (Severity, String) {
     let name = &r.name;
     let used = region_use(covering, r);
     if !maybe.is_empty() {
-        let severity = if used == RegionUse::Alias {
-            unseen
-        } else {
-            Severity::Warning
-        };
         return (
-            severity,
+            Severity::Warning,
             format!("memory region `{name}` is not defined{maybe}"),
         );
     }
     let what_ld_does = match used {
+        // A script given before, with `-T`, may declare it.
         RegionUse::Alias => {
             return (
-                Severity::Error,
+                Severity::Warning,
                 format!(
                     "memory region `{name}` is not defined; ld stops with an error at a \
-                     `REGION_ALIAS` of it"
+                     `REGION_ALIAS` of it unless a script read before declares it"
                 ),
             )
         }
@@ -1179,7 +1172,9 @@ fn read_file<'m>(
 /// stops at an `INCLUDE` of a file it is reading ("linker script file
 /// 'a.ld' appears multiple times"), which such a cycle comes to wherever
 /// ld starts reading it; a file read twice one after the other is fine
-/// (checked with GNU ld 2.42).
+/// (checked with GNU ld 2.42). ld finds an `INCLUDE` in its working
+/// directory and the `-L` paths, not next to the script, where another
+/// file may be: a Warning.
 fn include_cycles(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for (range, target) in an.resolved_includes(file) {
@@ -1198,7 +1193,7 @@ fn include_cycles(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         if cycle {
             out.push(Diagnostic {
                 range,
-                severity: Severity::Error,
+                severity: Severity::Warning,
                 code: "include-cycle",
                 message: format!(
                     "`{}` includes this file again, and GNU ld stops at an INCLUDE of a file \
@@ -1219,7 +1214,8 @@ const MAX_INCLUDE_DEPTH: usize = 10;
 
 /// The `INCLUDE`s of `file` that start chains of more files than GNU ld
 /// reads, with `file` (see [`MAX_INCLUDE_DEPTH`]). `file` may itself be
-/// read through `INCLUDE`s, which only makes the chain longer.
+/// read through `INCLUDE`s, which only makes the chain longer. A Warning,
+/// as ld may find other files (see [`include_cycles`]).
 fn include_depth(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     let includes = an.resolved_includes(file);
     if includes.is_empty() {
@@ -1261,7 +1257,7 @@ fn include_depth(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         if files > MAX_INCLUDE_DEPTH {
             out.push(Diagnostic {
                 range,
-                severity: Severity::Error,
+                severity: Severity::Warning,
                 code: "include-depth",
                 message: format!(
                     "this INCLUDE starts a chain of {files} files with this one, and GNU ld reads \
@@ -1280,7 +1276,9 @@ fn include_depth(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
 /// to alias ("redefinition of memory region alias"), and the region of a
 /// `REGION_ALIAS` declared only after it ("memory region `RAM' for alias
 /// `A' does not exist"; checked with GNU ld 2.42). `ORIGIN` and `LENGTH`
-/// are evaluated later, and make up no region.
+/// are evaluated later, and make up no region. A script given before
+/// with `-T` may declare the region of an alias, a Warning; a region made
+/// up at a use stops ld at the alias whatever it read before.
 fn region_alias_order(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<Diagnostic>) {
     let model = an.model(root);
     let refs = || {
@@ -1332,22 +1330,25 @@ fn region_alias_order(an: &Analysis, file: FileId, root: FileId, out: &mut Vec<D
             defining_node(an, d).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD)
         };
         let name = &r.name;
-        let message = if used == RegionUse::Alias {
+        let (severity, message) = if used == RegionUse::Alias {
             let alias = covering
                 .node(r.range)
                 .and_then(|n| n.ancestors().find_map(RegionAlias::cast))
                 .and_then(|a| a.alias())
                 .map_or(String::new(), |a| format!(" `{}'", a.text()));
-            format!(
+            let message = format!(
                 "memory region `{name}` is defined only after this `REGION_ALIAS`, and GNU ld \
-                 stops here: \"memory region `{name}' for alias{alias} does not exist\""
-            )
+                 stops here unless a script read before declares it: \"memory region \
+                 `{name}' for alias{alias} does not exist\""
+            );
+            (Severity::Warning, message)
         } else if defs.iter().any(is_alias) {
-            format!(
+            let message = format!(
                 "region alias `{name}` is defined only after this use, where GNU ld makes up a \
                  region `{name}`; it then stops at the `REGION_ALIAS`: \"redefinition of memory \
                  region alias `{name}'\". Define the alias before its first use"
-            )
+            );
+            (severity, message)
         } else {
             continue;
         };

@@ -161,11 +161,12 @@ fn undefined_region_everywhere_a_region_is_named() {
     );
     let found: Vec<_> = d.iter().map(|d| (d.code, d.severity)).collect();
     use Severity::*;
-    // ld rejects only the alias of an undefined region.
+    // ld rejects only the alias of an undefined region, which an earlier
+    // `-T` script may declare.
     assert_eq!(
         found,
         [
-            ("undefined-region", Error),
+            ("undefined-region", Warning),
             ("undefined-region", Warning),
             ("undefined-region", Warning),
             ("undefined-region", Warning),
@@ -175,7 +176,7 @@ fn undefined_region_everywhere_a_region_is_named() {
     assert_eq!(
         d[0].message,
         "memory region `ROM` is not defined; ld stops with an error at a \
-         `REGION_ALIAS` of it"
+         `REGION_ALIAS` of it unless a script read before declares it"
     );
     assert!(
         d[1].message.contains("place the load address"),
@@ -650,6 +651,17 @@ fn region_aliases_out_of_order_stop_ld() {
             ),
             "A",
         ),
+    ] {
+        let (d, found) = only(&text, "region-alias-order");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Error, covered),
+            "{text:?}"
+        );
+    }
+    // The region of a `REGION_ALIAS` declared only after it: an earlier
+    // `-T` script that declares it makes ld link, a Warning.
+    for (text, covered) in [
         (
             format!("REGION_ALIAS(\"A\", RAM);\n{MEMORY}SECTIONS {{ .t : {{ *(.t) }} > A }}\n"),
             "RAM",
@@ -662,7 +674,7 @@ fn region_aliases_out_of_order_stop_ld() {
         let (d, found) = only(&text, "region-alias-order");
         assert_eq!(
             (d.severity, found.as_str()),
-            (Severity::Error, covered),
+            (Severity::Warning, covered),
             "{text:?}"
         );
     }
@@ -707,7 +719,9 @@ fn include_cycles_stop_ld() {
     for (file, covered) in [(a, "b.ld"), (b, "a.ld")] {
         let d = diagnostics(&an, file);
         assert_eq!(codes(&d), ["include-cycle"], "{d:#?}");
-        assert_eq!(d[0].severity, Severity::Error);
+        // ld finds an INCLUDE from its working directory and the `-L`
+        // paths, which may hold another file.
+        assert_eq!(d[0].severity, Severity::Warning);
         assert_eq!(&an.file_text(file)[d[0].range], covered);
     }
     let (an, main) = multi_fixture("//- /main.ld\nINCLUDE main.ld\n");
@@ -740,7 +754,7 @@ fn includes_nested_too_deeply_stop_ld() {
     let (an, f1) = multi_fixture(&include_chain(11));
     let d = diagnostics(&an, f1);
     assert_eq!(codes(&d), ["include-depth"], "{d:#?}");
-    assert_eq!(d[0].severity, Severity::Error);
+    assert_eq!(d[0].severity, Severity::Warning);
     assert_eq!(&an.file_text(f1)[d[0].range], "f2.ld");
     // The next file starts a chain of 10, which ld reads; but it may be
     // read through more INCLUDEs, as here.
