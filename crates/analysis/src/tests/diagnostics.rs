@@ -1295,6 +1295,37 @@ fn glued_comma_in_every_pattern_context() {
 }
 
 #[test]
+fn comma_in_a_file_name() {
+    // ld 2.42 reads a comma that starts a file name pattern as part of it:
+    // `,*` matches no file, and `.a` is not placed here (its map); a comma
+    // written after a file name, or alone, makes ld look for a file of that
+    // name ("cannot find a.o,", "cannot find ,").
+    for (text, covered, says) in [
+        (
+            "SECTIONS { .o : { *(.text) ,*(.a) } }",
+            ",*",
+            "matches no file",
+        ),
+        (
+            "SECTIONS { .o : { KEEP(,*(.a)) } }",
+            ",*",
+            "matches no file",
+        ),
+        ("SECTIONS { .o : { a.o,(.t) } }", "a.o,", "cannot find a.o,"),
+        (
+            "SECTIONS { .o : { *(.text) , *(.a) } }",
+            ",",
+            "cannot find ,",
+        ),
+    ] {
+        let (d, got) = only(text, "glued-comma");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(got, covered, "{text}");
+        assert!(d.message.contains(says), "{text}: {}", d.message);
+    }
+}
+
+#[test]
 fn glued_comma_spaced_is_silent() {
     assert_codes("SECTIONS { .foo : { *(.text .data) } }", &[]);
     // A comma alone is a name of its own for ld, which matches no section

@@ -108,7 +108,14 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
             SyntaxKind::ARG_LIST => walked.extend(skipped_in_file_list(&node)),
             SyntaxKind::LITERAL => number(&node, &mut numbers),
             SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN => {
-                walked.extend(glued_comma(&node));
+                // A file name of what reads as an assignment has the
+                // Warning of that.
+                walked.extend(glued_comma(&node).filter(|d| {
+                    !parse
+                        .assignments_read_as_files()
+                        .iter()
+                        .any(|r| r.contains_range(d.range))
+                }));
             }
             SyntaxKind::INPUT_SECTION_FLAGS => unknown_section_flags(&node, &mut walked),
             SyntaxKind::PHDR => walked.extend(segment_type(&node)),
@@ -208,23 +215,28 @@ fn is_file_list(node: &SyntaxNode) -> bool {
 /// in `*(.text, .data)` or `*(.text ,.data)`, as part of the name, so that
 /// `.text,` and `,.data` are patterns, which match no `.text` and `.data`
 /// sections; those are then placed by no one. (The parser leaves a comma
-/// before a name out of the pattern.) A file name pattern is glued the
-/// same way in an `EXCLUDE_FILE` list (the file is not excluded) and, if
-/// it has wildcard characters, before a section list (it matches no
-/// files); a plain name there, and in `INPUT` or `GROUP`, makes ld stop
-/// with "cannot find", which it says itself.
+/// before a name out of a section pattern, and keeps it in a file name
+/// pattern, as in `,*(.a)`.) A file name pattern is glued the same way in
+/// an `EXCLUDE_FILE` list (the file is not excluded) and, if it has
+/// wildcard characters, before a section list (it matches no files). A
+/// plain file name with a comma, as `a.o,(.t)`, or a comma alone where a
+/// file name pattern goes, makes ld look for a file of that name, and
+/// stop with "cannot find" unless there is one. (A comma alone among
+/// section patterns matches no section, and does no harm.)
 fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
     // Most patterns have no comma: they are told apart by their tokens,
     // before their text is made.
     let before = node
         .prev_sibling_or_token()
         .filter(|e| e.kind() == SyntaxKind::COMMA);
+    let first = node.first_token()?;
     let last = node.last_token()?;
-    if before.is_none() && last.kind() != SyntaxKind::COMMA {
+    let file = node.kind() == SyntaxKind::FILE_PATTERN;
+    let led = file && first.kind() == SyntaxKind::COMMA;
+    if before.is_none() && last.kind() != SyntaxKind::COMMA && !led {
         return None;
     }
-    let first = node.first_token()?;
-    if first.kind() == SyntaxKind::STRING || (before.is_none() && first == last) {
+    if first.kind() == SyntaxKind::STRING || (before.is_none() && first == last && !led) {
         return None;
     }
     let pattern = node.text().to_string();
@@ -235,31 +247,42 @@ fn glued_comma(node: &SyntaxNode) -> Option<Diagnostic> {
         ),
         None => (node.text_range(), pattern.clone()),
     };
-    let name = pattern.trim_end_matches(',');
+    let name = pattern.trim_matches(',');
+    let excluded = node
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::EXCLUDE_FILE);
+    let warning = |message| Diagnostic {
+        range,
+        severity: Severity::Warning,
+        code: "glued-comma",
+        message,
+    };
     if name.is_empty() {
-        return None;
+        return (file && !excluded).then(|| {
+            warning(
+                "ld reads `,` here as a file name, and stops with \"cannot find ,\" unless \
+                 there is such a file; ld has no comma between input section descriptions"
+                    .to_string(),
+            )
+        });
     }
     let (what, effect) = if node.kind() == SyntaxKind::SECTION_PATTERN {
         ("sections", "so that no such section is placed here")
-    } else if node
-        .parent()
-        .is_some_and(|p| p.kind() == SyntaxKind::EXCLUDE_FILE)
-    {
+    } else if excluded {
         ("files", "so that no file is excluded by it")
     } else if name.contains(['*', '?', '[']) {
         ("files", "so that it matches no file")
     } else {
-        return None;
+        return Some(warning(format!(
+            "ld reads `{text}` as one file name, the comma included, and stops with \
+             \"cannot find {text}\" unless there is such a file; separate the patterns with \
+             spaces, as ld has no comma here"
+        )));
     };
-    Some(Diagnostic {
-        range,
-        severity: Severity::Warning,
-        code: "glued-comma",
-        message: format!(
-            "ld reads `{text}` as one pattern, which matches no `{name}` {what}, {effect}; \
-             separate the patterns with spaces, as ld has no comma here"
-        ),
-    })
+    Some(warning(format!(
+        "ld reads `{text}` as one pattern, which matches no `{name}` {what}, {effect}; \
+         separate the patterns with spaces, as ld has no comma here"
+    )))
 }
 
 /// The section flags that GNU ld 2.42 knows in `INPUT_SECTION_FLAGS`

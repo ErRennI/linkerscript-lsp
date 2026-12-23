@@ -1011,6 +1011,12 @@ fn remove_a_glued_comma() {
         ),
         ("*, (.t)", "* (.t)"),
         ("x.*,(.t)", "x.*(.t)"),
+        // A file name pattern that starts with a comma, a file name that
+        // ends with one, and a comma alone where a file name goes.
+        ("*(.text) ,*(.a)", "*(.text) *(.a)"),
+        ("KEEP(,*(.a))", "KEEP(*(.a))"),
+        ("a.o,(.t)", "a.o(.t)"),
+        ("*(.text) , *(.a)", "*(.text)  *(.a)"),
     ] {
         let wrap = |body: &str| format!("SECTIONS {{ .o : {{ {body} }} }}");
         let text = wrap(text);

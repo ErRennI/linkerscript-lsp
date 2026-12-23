@@ -494,7 +494,8 @@ fn offset(at: usize) -> TextSize {
 }
 
 /// "Remove the comma" for a pattern that a comma is glued to the end of,
-/// or "Remove the commas" for one that several are (`.a,,`). GNU ld (2.42)
+/// or a file name pattern that one starts, or "Remove the commas" for one
+/// that several are (`.a,,`). GNU ld (2.42)
 /// has no comma between patterns: it reads those glued to a pattern as part
 /// of it, also with a space after them, and one on its own as a pattern or
 /// file of its own (`* , (.t)` names the file `,`), so only without the
@@ -525,7 +526,16 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
         .rev()
         .take_while(|part| part.kind() == SyntaxKind::COMMA)
         .count();
-    let commas = &parts[parts.len() - glued..];
+    // Or those that a file name pattern starts with, as in `,*(.a)`.
+    let leading = parts
+        .iter()
+        .take_while(|part| part.kind() == SyntaxKind::COMMA)
+        .count();
+    let (glued, commas) = if glued == 0 {
+        (leading, &parts[..leading])
+    } else {
+        (glued, &parts[parts.len() - glued..])
+    };
     let edit = FileEdit {
         file,
         range: TextRange::new(
