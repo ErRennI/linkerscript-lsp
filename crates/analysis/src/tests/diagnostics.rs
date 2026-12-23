@@ -1649,6 +1649,162 @@ fn nonconstant_alignments_stop_ld() {
     assert_eq!(diags(&text), [], "{text:?}");
 }
 
+// unplaced-section
+
+/// GNU ld places output sections one after the other, and knows the
+/// address of one (`ADDR`) only once it has placed it, its contents
+/// included, and its load address (`LOADADDR`) once it has worked that out
+/// too. Where it surely evaluates either before, in the address,
+/// `SUBALIGN` or `AT(...)` of an output section, in the address or
+/// `AT(...)` of an overlay, or in an assignment to `.`, it stops ("non
+/// constant or forward reference address expression", "invalid assignment
+/// to location counter" and the like): unless a script that ld reads
+/// before places the section, which makes it a Warning (probes
+/// linkfail_unplaced_section_address, linkfail_unplaced_section_dot,
+/// accept_placed_sections).
+#[test]
+fn sections_used_before_ld_places_them() {
+    const B: &str = " .b : { *(.data) } }\n";
+    for (text, covered, ld) in [
+        (
+            format!("SECTIONS {{ .a ADDR(.b) : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "address expression for section .a",
+        ),
+        (
+            format!("SECTIONS {{ .a ADDR(.a) : {{ *(.text) }}{B}"),
+            "ADDR(.a)",
+            "address expression for section .a",
+        ),
+        (
+            format!("SECTIONS {{ .a 0x100 + ADDR(.b) * 0 : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "address expression",
+        ),
+        (
+            format!("SECTIONS {{ /DISCARD/ ADDR(.b) : {{ *(.comment) }}{B}"),
+            "ADDR(.b)",
+            "for section /DISCARD/",
+        ),
+        (
+            format!("SECTIONS {{ .a : AT(ADDR(.b)) {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "load base",
+        ),
+        (
+            format!("SECTIONS {{ .a : AT(LOADADDR(.b)) {{ *(.text) }}{B}"),
+            "LOADADDR(.b)",
+            "load base",
+        ),
+        (
+            format!("SECTIONS {{ .a : AT(LOADADDR(.a)) {{ *(.text) }}{B}"),
+            "LOADADDR(.a)",
+            "load base",
+        ),
+        (
+            format!("SECTIONS {{ .a : SUBALIGN(ADDR(.b)) {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "subsection alignment",
+        ),
+        (
+            format!("SECTIONS {{ .a : SUBALIGN(ADDR(.a)) {{ *(.text) }}{B}"),
+            "ADDR(.a)",
+            "subsection alignment",
+        ),
+        (
+            format!("SECTIONS {{ . = ADDR(.b); .a : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ . += ADDR(.b); .a : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ . = 0 && ADDR(.b); .a : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ . = ADDR(.b) ? 0 : 0; .a : {{ *(.text) }}{B}"),
+            "ADDR(.b)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ .a : {{ *(.text) . = ADDR(.b); }}{B}"),
+            "ADDR(.b)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ .a : {{ *(.text) . = ADDR(.a) + 4; }}{B}"),
+            "ADDR(.a)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ .a : {{ *(.text) . = LOADADDR(.a); }}{B}"),
+            "LOADADDR(.a)",
+            "location counter",
+        ),
+        (
+            format!("SECTIONS {{ OVERLAY ADDR(.b) : {{ .a {{ *(.text) }} }}{B}"),
+            "ADDR(.b)",
+            "address expression for section .a",
+        ),
+        (
+            "SECTIONS { OVERLAY : AT(ADDR(.d)) { .c { *(.c) } .d { *(.data) } } }\n".to_string(),
+            "ADDR(.d)",
+            "load base",
+        ),
+        (
+            "SECTIONS { OVERLAY : AT(LOADADDR(.c)) { .c { *(.c) } .d { *(.data) } } }\n"
+                .to_string(),
+            "LOADADDR(.c)",
+            "load base",
+        ),
+        (
+            "SECTIONS { OVERLAY : { .c { . = ADDR(.d); } .d { *(.data) } } }\n".to_string(),
+            "ADDR(.d)",
+            "location counter",
+        ),
+    ] {
+        let (d, found) = only(&text, "unplaced-section");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (Severity::Warning, covered),
+            "{text:?}"
+        );
+        assert!(d.message.contains(ld), "{text:?}: {}", d.message);
+        assert_eq!(codes(&diags(&text)), ["unplaced-section"], "{text:?}");
+    }
+    for text in [
+        format!("SECTIONS {{ .a : {{ *(.text) LONG(ADDR(.b)) }}{B}"),
+        format!("SECTIONS {{ .a : {{ *(.text) }} x = ADDR(.b);{B}"),
+        format!("SECTIONS {{ .a : {{ *(.text) }} ASSERT(ADDR(.b) > 0, \"m\"){B}"),
+        format!("SECTIONS {{ .a : AT(ADDR(.a)) {{ *(.text) }}{B}"),
+        format!("SECTIONS {{ .a : AT(SIZEOF(.b)) {{ *(.text) }}{B}"),
+        format!("SECTIONS {{ . = 1 ? 0 : ADDR(.b); .a : {{ *(.text) }}{B}"),
+        format!("SECTIONS {{ . = DEFINED(x) ? ADDR(.b) : 0; .a : {{ *(.text) }}{B}"),
+        "SECTIONS { .a : { *(.text) } .b ADDR(.a) + 0x100 : AT(LOADADDR(.a) + 0x100) { . += ADDR(.a); *(.data) } . = ADDR(.b); }\n".to_string(),
+        "SECTIONS { .a : { *(.text) } OVERLAY ADDR(.a) + 0x100 : AT(ADDR(.c)) { .c { *(.c) } .d { . = ADDR(.c); } } }\n".to_string(),
+        "SECTIONS { .b : { *(.data) } }\nSECTIONS { . = ADDR(.b); .c : { *(.c) } }\n".to_string(),
+    ] {
+        assert_eq!(diags(&text), [], "{text:?}");
+    }
+    // A section that an `INCLUDE` read before places.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS { INCLUDE b.ld .a ADDR(.b) + 0x100 : { *(.text) } }\n\
+         //- /b.ld\n.b : { *(.data) }\n",
+    );
+    assert_eq!(diagnostics(&an, main), []);
+    // And one that the `INCLUDE` places later.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS { .a ADDR(.b) : { *(.text) } INCLUDE b.ld }\n\
+         //- /b.ld\n.b : { *(.data) }\n",
+    );
+    assert_eq!(codes(&diagnostics(&an, main)), ["unplaced-section"]);
+}
+
 // unknown-constant
 
 /// GNU ld knows two names in `CONSTANT(...)`, and stops with "unknown
@@ -2254,12 +2410,12 @@ fn first_word_of_an_address_is_a_name_for_ld() {
         "{}",
         d.message
     );
-    // A call after the first word: ld reads `base+ADDR` and then a `(`, a
+    // A call after the first word: ld reads `base+ALIGN` and then a `(`, a
     // syntax error.
-    let text = "base = 0x100;\nSECTIONS { .text base+ADDR(.text) : { *(.text) } }\n";
+    let text = "base = 0x100;\nSECTIONS { .text base+ALIGN(16) : { *(.text) } }\n";
     let (d, covered) = only(text, "syntax");
     assert_eq!(covered, "(");
-    assert!(d.message.contains("`base+ADDR`"), "{}", d.message);
+    assert!(d.message.contains("`base+ALIGN`"), "{}", d.message);
     assert_eq!(codes(&diags(text)), ["syntax"]);
     // An operator that is no character of names, spaces, parentheses, and
     // `OVERLAY`, whose address ld reads as an expression from the start.

@@ -97,6 +97,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
     let mut walked = Vec::new();
     let mut numbers = Vec::new();
     let mut exempting = Exempting::default();
+    let mut section_uses = Vec::new();
     for node in root.descendants() {
         if may_divide(node.kind()) && is_whole_expression(&node) {
             constant_divisions(&node, &mut walked);
@@ -104,6 +105,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         match node.kind() {
             SyntaxKind::CALL_EXPR => {
                 call(&node, parse.errors(), &mut walked);
+                section_uses.extend(section_use(&node));
                 exempting.add(node);
             }
             SyntaxKind::COMMAND => exempting.add(node),
@@ -127,6 +129,7 @@ pub fn diagnostics(an: &Analysis, file: FileId) -> Vec<Diagnostic> {
         }
     }
     undefined_names(an, file, &root, &exempting, &mut out);
+    unplaced_sections(an, file, &section_uses, &mut out);
     for root_file in roots(an, file) {
         duplicates(an, file, root_file, &mut out);
         overlaps(an, file, root_file, &mut out);
@@ -1709,6 +1712,183 @@ fn nonconstant_alignment(node: &SyntaxNode) -> Option<Diagnostic> {
              section alignment\""
         ),
     })
+}
+
+/// A use of an output section in `ADDR(...)` or `LOADADDR(...)` where
+/// GNU ld surely evaluates it before it goes on to the next statement (see
+/// [`section_use`]).
+struct SectionUse {
+    /// The call.
+    range: TextRange,
+    /// The name of the section, without quotes.
+    name: String,
+    /// Where ld evaluates it: the sections defined before are placed.
+    at: TextSize,
+    /// What ld says where it stops.
+    stops: String,
+}
+
+/// The use of a section in `call`, if it is an `ADDR(...)` or
+/// `LOADADDR(...)` that GNU ld surely evaluates where it stops unless it
+/// has placed the section: in the address, `SUBALIGN` or `AT(...)` of an
+/// output section, in the address or `AT(...)` of an overlay, or in an
+/// assignment to `.` in `SECTIONS` (checked with GNU ld 2.42). ld places
+/// an output section once it has read what is in it, and works out its
+/// load address after that: so `AT(ADDR(.a))` in `.a` is fine, but
+/// `AT(LOADADDR(.a))` is not; the `AT(...)` of an overlay is that of its
+/// first section.
+fn section_use(call: &SyntaxNode) -> Option<SectionUse> {
+    use SyntaxKind::*;
+    let expr = CallExpr::cast(call.clone())?;
+    let func = expr.func_name();
+    let address = match func.as_str() {
+        "ADDR" => true,
+        "LOADADDR" => false,
+        _ => return None,
+    };
+    let Some(Expr::NameRef(arg)) = expr.args().next() else {
+        return None;
+    };
+    let text = arg.text();
+    let name = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(&text)
+        .to_string();
+    let name_start = |statement: &SyntaxNode| {
+        statement
+            .children()
+            .find(|c| c.kind() == NAME)
+            .map(|n| n.text_range().start())
+    };
+    let section_name = |statement: &SyntaxNode| {
+        statement
+            .children()
+            .find(|c| c.kind() == NAME)
+            .map(|n| n.text().to_string().trim_matches('"').to_string())
+    };
+    let (at, stops) = call.ancestors().skip(1).find_map(|node| {
+        let found = match node.kind() {
+            SECTION_ADDR | SUBALIGN_SPEC | AT_LMA => {
+                let statement = node.parent()?;
+                match (statement.kind(), node.kind()) {
+                    (OUTPUT_SECTION, SECTION_ADDR) => (
+                        name_start(&statement)?,
+                        format!(
+                            "non constant or forward reference address expression for section {}",
+                            section_name(&statement)?
+                        ),
+                    ),
+                    (OUTPUT_SECTION, SUBALIGN_SPEC) => (
+                        name_start(&statement)?,
+                        "nonconstant expression for subsection alignment".to_string(),
+                    ),
+                    (OUTPUT_SECTION, AT_LMA) => {
+                        let start = name_start(&statement)?;
+                        let at = if address {
+                            start + TextSize::from(1)
+                        } else {
+                            start
+                        };
+                        (at, "nonconstant expression for load base".to_string())
+                    }
+                    (OVERLAY_CMD, SECTION_ADDR) => {
+                        let first = statement.children().find(|c| c.kind() == OVERLAY_SECTION)?;
+                        (
+                            statement.text_range().start(),
+                            format!(
+                                "non constant or forward reference address expression for \
+                                 section {}",
+                                section_name(&first)?
+                            ),
+                        )
+                    }
+                    (OVERLAY_CMD, AT_LMA) => {
+                        let first = statement.children().find(|c| c.kind() == OVERLAY_SECTION)?;
+                        let at = if address {
+                            name_start(&first)? + TextSize::from(1)
+                        } else {
+                            statement.text_range().start()
+                        };
+                        (at, "nonconstant expression for load base".to_string())
+                    }
+                    _ => return Some(None),
+                }
+            }
+            ASSIGNMENT => {
+                if !syntax::ast::Assignment::cast(node.clone())?.target_is_dot() {
+                    return Some(None);
+                }
+                let parent = node.parent()?;
+                let at = match parent.kind() {
+                    SECTIONS_CMD => node.text_range().start(),
+                    SECTION_BODY => name_start(&parent.parent()?)?,
+                    _ => return Some(None),
+                };
+                (at, "invalid assignment to location counter".to_string())
+            }
+            SECTION_BODY | SECTIONS_CMD | OUTPUT_SECTION | OVERLAY_CMD | OVERLAY_SECTION
+            | ALIGN_SPEC | FILL_EXPR | FILL_CMD | DATA_CMD | COMMAND | PROVIDE => {
+                return Some(None)
+            }
+            _ => return None,
+        };
+        Some(Some(found))
+    })??;
+    matches!(evaluated(call), Evaluated::Surely).then(|| SectionUse {
+        range: call.text_range(),
+        name,
+        at,
+        stops,
+    })
+}
+
+/// The Warnings for the `uses` of output sections in `file` that GNU ld
+/// has not placed where it evaluates them, in each script that `file` is
+/// part of: it stops there, unless a script that it reads before places
+/// the section (see [`section_use`]). A section that no script defines
+/// has the Warning of that.
+fn unplaced_sections(an: &Analysis, file: FileId, uses: &[SectionUse], out: &mut Vec<Diagnostic>) {
+    if uses.is_empty() {
+        return;
+    }
+    let scripts: Vec<Vec<(FileId, TextSize, String)>> = roots(an, file)
+        .into_iter()
+        .map(|root| {
+            let model = an.model(root);
+            read_order(an, root, &model)
+                .defs
+                .into_iter()
+                .filter(|d| d.kind == DefKind::Section)
+                .map(|d| (d.file, d.name_range.start(), d.name.clone()))
+                .collect()
+        })
+        .collect();
+    for u in uses {
+        let unplaced = |sections: &Vec<(FileId, TextSize, String)>| {
+            let mut placed = sections
+                .iter()
+                .take_while(|&&(f, at, _)| f != file || at < u.at)
+                .map(|(_, _, name)| name);
+            !placed.any(|n| *n == u.name) && sections.iter().any(|(_, _, n)| *n == u.name)
+        };
+        if scripts.is_empty() || !scripts.iter().all(unplaced) {
+            continue;
+        }
+        out.push(Diagnostic {
+            range: u.range,
+            severity: Severity::Warning,
+            code: "unplaced-section",
+            message: format!(
+                "GNU ld has not placed `{name}` here yet, and stops with \"{stops}\"; it places \
+                 an output section once it has read what is in it, and works out its load \
+                 address after that (unless a script that ld reads before this one places \
+                 `{name}`)",
+                name = u.name,
+                stops = u.stops,
+            ),
+        });
+    }
 }
 
 /// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no
