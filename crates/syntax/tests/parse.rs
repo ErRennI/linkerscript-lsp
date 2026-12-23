@@ -2327,6 +2327,20 @@ fn every_kind_of_nesting_has_the_same_limit() {
 }
 
 #[test]
+fn long_glued_names_are_no_loop() {
+    // A name of 30 000 tokens written without spaces, as a pattern in a
+    // body and as a symbol in an expression: each is read in one pass, and
+    // the parser makes progress (in debug builds, its check that it is not
+    // stuck counts each such scan as one step).
+    let pattern = "c?1:".repeat(10_000);
+    assert_no_errors(&format!("SECTIONS {{ .t : {{ {pattern}(.t) }} }}"));
+    let p = parse_fragment(&format!("{pattern}(.t)"), FragmentKind::OutputSectionBody);
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    let symbol = "a/".repeat(15_000);
+    assert_no_errors(&format!("x = ({symbol}b);"));
+}
+
+#[test]
 fn too_deep_nesting_reports_once() {
     on_analysis_stack(|| {
         let text = format!("a = {}1{};", "(".repeat(10_000), ")".repeat(10_000));

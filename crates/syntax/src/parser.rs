@@ -542,6 +542,24 @@ impl<'t> Parser<'t> {
 
     /// Whether the `n`-th token ahead directly follows the token before it,
     /// with no whitespace or comment in between.
+    /// How many tokens from the `n`-th ahead on are of `kinds`, each
+    /// written right after the token before it: the rest of a name whose
+    /// tokens are glued. A scan that only goes forward ends, however long
+    /// the name is, so it counts as one step of lookahead (see
+    /// [`STEP_LIMIT`]).
+    pub(crate) fn joined_run(&self, n: usize, kinds: &[SyntaxKind]) -> usize {
+        self.nth(n);
+        let mut len = 0;
+        while self
+            .token(self.pos + n + len)
+            .is_some_and(|(kind, _)| kinds.contains(&kind))
+            && self.nth_joined(n + len)
+        {
+            len += 1;
+        }
+        len
+    }
+
     pub(crate) fn nth_joined(&self, n: usize) -> bool {
         let i = self.pos + n;
         if i == 0 {

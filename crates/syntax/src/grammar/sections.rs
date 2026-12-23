@@ -1392,11 +1392,7 @@ fn exclude_file(p: &mut Parser) {
 /// The number of tokens of the pattern that starts here, as [`pattern`]
 /// reads it (which a string is not).
 fn pattern_len(p: &Parser) -> usize {
-    let mut n = 1;
-    while PATTERN_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
-        n += 1;
-    }
-    n
+    1 + p.joined_run(1, PATTERN_TOKENS)
 }
 
 /// A pattern as a node of `kind`: a quoted string, or pattern tokens written

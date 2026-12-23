@@ -51,9 +51,7 @@ fn parens_around_a_name(p: &Parser) -> Option<usize> {
         STRING => n += 1,
         IDENT if p.nth(n + 1) != L_PAREN && p.nth_text(n) != "." => {
             n += 1;
-            while EXPRESSION_NAME_TOKENS.contains(&p.nth(n)) && p.nth_joined(n) {
-                n += 1;
-            }
+            n += p.joined_run(n, EXPRESSION_NAME_TOKENS);
         }
         _ => return None,
     }
