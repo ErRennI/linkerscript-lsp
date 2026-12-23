@@ -399,8 +399,34 @@ fn undefined_names(
     let text = an.file_text(file);
     let sections_known = OnceCell::new();
     let mut covering = Covering::new(root);
+    // A compound assignment, as `x += 1`, defines `x` only where something
+    // else does; it reads `x`.
+    let defined = |kind: DefKind, name: &str| {
+        let mut defs = model.defs_named(kind, name).peekable();
+        defs.peek().is_some() && (kind != DefKind::Symbol || defs.any(|d| !d.compound))
+    };
+    for def in model.defs().iter().filter(|d| d.file == file && d.compound) {
+        if defined(DefKind::Symbol, &def.name) || lookup_known(&def.name).is_some() {
+            continue;
+        }
+        let op = covering
+            .node(def.full_range)
+            .and_then(syntax::ast::Assignment::cast)
+            .and_then(|a| a.op())
+            .map_or_else(|| "+=".to_string(), |op| op.text().to_string());
+        out.push(Diagnostic {
+            range: def.name_range,
+            severity: Severity::Warning,
+            code: "undefined-symbol",
+            message: format!(
+                "symbol `{}` is not defined in the script, and `{op}` reads it; it may come \
+                 from an input file",
+                def.name
+            ),
+        });
+    }
     for r in model.refs().iter().filter(|r| r.file == file) {
-        if model.defs_named(r.kind, &r.name).next().is_some() {
+        if defined(r.kind, &r.name) {
             continue;
         }
         let (severity, code, message) = match r.kind {

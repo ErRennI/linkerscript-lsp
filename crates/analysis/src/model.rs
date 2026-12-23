@@ -37,6 +37,10 @@ pub struct Def {
     /// The whole definition, e.g. a memory region line or an assignment
     /// with its `PROVIDE(...)` and `;`.
     pub full_range: TextRange,
+    /// Whether it is a compound assignment, as `x += 1`, which reads the
+    /// symbol it assigns: GNU ld stops there unless something else defines
+    /// the symbol.
+    pub compound: bool,
 }
 
 /// A use of a name.
@@ -263,19 +267,28 @@ impl Collector<'_> {
 
     /// The target of `sym = expr`, `PROVIDE(sym = expr)` and the like.
     fn assignment(&mut self, node: &SyntaxNode) {
-        let Some(target) = Assignment::cast(node.clone()).and_then(|a| a.target()) else {
+        let Some(assignment) = Assignment::cast(node.clone()) else {
+            return;
+        };
+        let Some(target) = assignment.target() else {
             return;
         };
         let full = match node.parent() {
             Some(p) if p.kind() == SyntaxKind::PROVIDE => p,
             _ => node.clone(),
         };
+        let compound = assignment
+            .op()
+            .is_some_and(|op| op.kind() != SyntaxKind::EQ);
         self.push_def(
             DefKind::Symbol,
             target.text(),
             target.syntax().text_range(),
             full.text_range(),
         );
+        if let Some(def) = self.model.defs.last_mut() {
+            def.compound = compound;
+        }
     }
 
     fn def(&mut self, kind: DefKind, name: Option<Name>, full: &SyntaxNode) {
@@ -305,6 +318,7 @@ impl Collector<'_> {
             file: self.file,
             name_range,
             full_range,
+            compound: false,
         });
     }
 

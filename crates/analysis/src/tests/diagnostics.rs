@@ -1340,7 +1340,7 @@ fn assignment_read_as_file_name() {
 #[test]
 fn assignment_read_as_file_name_spaced_is_silent() {
     assert_codes("SECTIONS { .t : { _etext = .; } } x = _etext;", &[]);
-    assert_codes("SECTIONS { .t : { . = ALIGN(4); x += 1; } }", &[]);
+    assert_codes("x = 0; SECTIONS { .t : { . = ALIGN(4); x += 1; } }", &[]);
     // Outside a section body, ld reads an assignment glued to its `=` as
     // one name and stops with a syntax error, not as a file name.
     assert_codes("x=1;", &["syntax"]);
@@ -2052,6 +2052,36 @@ fn byte_order_mark_is_a_warning() {
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "\u{feff}");
     assert!(d.message.contains("byte order mark"), "{}", d.message);
+}
+
+#[test]
+fn compound_assignments_read_their_symbol() {
+    // ld 2.42: `x += 1` reads `x`, "undefined symbol `x' referenced in
+    // expression" where nothing assigns it with `=` or `PROVIDE`, before or
+    // after; an input file may define it.
+    let sections = "SECTIONS { .text : { *(.text) } }\n";
+    for text in ["x += 1;\n", "x |= 1;\nx -= 2;\n", "y = x;\nx += 1;\n"] {
+        let text = format!("{sections}{text}");
+        let d: Vec<_> = diags(&text)
+            .into_iter()
+            .filter(|d| d.code == "undefined-symbol")
+            .collect();
+        assert!(!d.is_empty(), "{text:?}");
+        for d in &d {
+            assert_eq!(d.severity, Severity::Warning);
+            assert_eq!(&text[d.range], "x", "{text:?}");
+        }
+        assert!(d.iter().any(|d| d.message.contains("` reads it")), "{d:?}");
+    }
+    for text in [
+        "x += 1;\nx = 2;\n",
+        "PROVIDE(x = 2);\nx += 1;\n",
+        "x += 1;\nPROVIDE_HIDDEN(x = 2);\n",
+        ". += 4;\n",
+    ] {
+        let text = format!("{sections}{text}");
+        assert_eq!(diags(&text), [], "{text:?}");
+    }
 }
 
 #[test]
