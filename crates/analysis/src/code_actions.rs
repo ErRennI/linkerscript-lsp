@@ -99,7 +99,9 @@ impl Fixes<'_> {
                 return change_to(self, d)
             }
             "glued-comma" => remove_comma(an, file, d),
-            "glued-operator" => space_slashes(an, file, d),
+            "glued-operator" => {
+                parenthesize_address(an, file, d).or_else(|| space_slashes(an, file, d))
+            }
             "assignment-as-file" => space_assignment(an, file, d),
             _ => None,
         };
@@ -550,6 +552,33 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
         "Remove the commas"
     };
     Some((title.to_string(), edit))
+}
+
+/// "Put `base+0x10` in parentheses" for the first word of an output
+/// section's address that GNU ld (2.42) reads as one symbol name, as it
+/// reads names in commands there: in parentheses, ld reads an expression.
+fn parenthesize_address(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
+    let root = an.parse(file).syntax_node();
+    let name = node_covering(&root, d.range)?
+        .ancestors()
+        .find(|n| n.kind() == SyntaxKind::NAME_REF && n.text_range() == d.range)?;
+    let address = name
+        .ancestors()
+        .find(|n| n.kind() == SyntaxKind::SECTION_ADDR)
+        .filter(|a| a.text_range().start() == d.range.start())?;
+    address
+        .parent()
+        .filter(|p| p.kind() == SyntaxKind::OUTPUT_SECTION)?;
+    let written = &an.file_text(file)[d.range];
+    if !crate::diagnostics::glued_as_in_commands(written) {
+        return None;
+    }
+    let edit = FileEdit {
+        file,
+        range: d.range,
+        new_text: format!("({written})"),
+    };
+    Some((format!("Put `{written}` in parentheses"), edit))
 }
 
 /// "Add spaces around `/`" for a name in an expression with a `/` glued

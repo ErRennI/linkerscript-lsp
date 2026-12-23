@@ -215,6 +215,10 @@ pub(crate) struct Parser<'t> {
     /// `OVERLAY`, out of any parentheses in it; see
     /// [`Parser::section_address`].
     in_section_address: bool,
+    /// Where a name of GNU ld's SCRIPT state starts that the expression
+    /// parser reads as one name, and its tokens; see
+    /// [`Parser::script_name_at`].
+    script_name: Option<(usize, usize)>,
     /// Whether the parser is in a section body; see
     /// [`Parser::section_body`].
     in_section_body: bool,
@@ -253,6 +257,7 @@ impl<'t> Parser<'t> {
             eof_error_reported: false,
             section_line_error: None,
             in_section_address: false,
+            script_name: None,
             in_section_body: false,
             last_error: None,
             assignments_read_as_files: Vec::new(),
@@ -417,6 +422,27 @@ impl<'t> Parser<'t> {
     /// [`Parser::section_address`].
     pub(crate) fn in_section_address(&self) -> bool {
         self.in_section_address
+    }
+
+    /// Makes the expression parser read the next `len` tokens as one name,
+    /// if an operand starts with them: GNU ld reads them as one name of its
+    /// SCRIPT state, as it does the first word of an output section's
+    /// address, such as `base+0x10`.
+    pub(crate) fn script_name_at(&mut self, len: usize) {
+        self.script_name = Some((self.pos, len));
+    }
+
+    /// The tokens of the name that [`Parser::script_name_at`] set, if it
+    /// starts here; it is then cleared.
+    pub(crate) fn take_script_name(&mut self) -> Option<usize> {
+        match self.script_name.take() {
+            Some((at, len)) if at == self.pos => Some(len),
+            Some(other) if other.0 > self.pos => {
+                self.script_name = Some(other);
+                None
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn leave(&mut self) {
@@ -665,13 +691,21 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// The text of the next `n` tokens (at least one) and what lies
-    /// between them (empty past the end).
     /// The text at `range`, which must be in the text parsed.
     pub(crate) fn text_at(&self, range: TextRange) -> &'t str {
         &self.text[range]
     }
 
+    /// Reports an error at the `n`-th token ahead.
+    pub(crate) fn error_at_nth(&mut self, n: usize, message: &str) {
+        match self.token(self.pos + n) {
+            Some((_, range)) => self.push_error(message, range),
+            None => self.error(message),
+        }
+    }
+
+    /// The text of the next `n` tokens (at least one) and what lies
+    /// between them (empty past the end).
     pub(crate) fn next_text(&self, n: usize) -> &'t str {
         let last = self.pos + n.max(1) - 1;
         match (self.token(self.pos), self.token(last)) {

@@ -2165,6 +2165,56 @@ fn segments_that_no_section_is_assigned_to() {
 }
 
 #[test]
+fn first_word_of_an_address_is_a_name_for_ld() {
+    // ld 2.42 reads the first word of an output section's address as it
+    // reads names in commands: "non constant or forward reference address
+    // expression for section .text" where no symbol `base+0x10` is defined.
+    for (address, word) in [
+        ("base+0x10", "base+0x10"),
+        ("base-2", "base-2"),
+        (".+4", ".+4"),
+        ("~b-2", "~b-2"),
+        ("$1000-2", "$1000-2"),
+        ("base+0x10 + 4", "base+0x10"),
+    ] {
+        let text = format!("base = 0x100;\nSECTIONS {{ .text {address} : {{ *(.text) }} }}\n");
+        let (d, covered) = only(&text, "glued-operator");
+        assert_eq!(d.severity, Severity::Warning);
+        assert_eq!(covered, word, "{text}");
+        assert!(d.message.contains(&format!("`({word})`")), "{}", d.message);
+        assert_eq!(codes(&diags(&text)), ["glued-operator"], "{text}");
+    }
+    // `~0` is a name in expressions too, and `(~0)` is no address to give.
+    let text = "SECTIONS { .text ~0 : { *(.text) } }\n";
+    let (d, covered) = only(text, "glued-operator");
+    assert_eq!(covered, "~0");
+    assert!(
+        d.message.contains("only a prefix operator"),
+        "{}",
+        d.message
+    );
+    // A call after the first word: ld reads `base+ADDR` and then a `(`, a
+    // syntax error.
+    let text = "base = 0x100;\nSECTIONS { .text base+ADDR(.text) : { *(.text) } }\n";
+    let (d, covered) = only(text, "syntax");
+    assert_eq!(covered, "(");
+    assert!(d.message.contains("`base+ADDR`"), "{}", d.message);
+    assert_eq!(codes(&diags(text)), ["syntax"]);
+    // An operator that is no character of names, spaces, parentheses, and
+    // `OVERLAY`, whose address ld reads as an expression from the start.
+    for text in [
+        "base = 0x100;\nSECTIONS { .text base*2 : { *(.text) } }\n",
+        "SECTIONS { .text 0x1000-2 : { *(.text) } }\n",
+        "base = 0x100;\nSECTIONS { .text !base-2 : { *(.text) } }\n",
+        "base = 0x100;\nSECTIONS { .text base + 0x10 : { *(.text) } }\n",
+        "base = 0x100;\nSECTIONS { .text (base+0x10) : { *(.text) } }\n",
+        "base = 0x100;\nSECTIONS { OVERLAY base+0x10 : { .a { *(.a) } } }\n",
+    ] {
+        assert_eq!(diags(text), [], "{text}");
+    }
+}
+
+#[test]
 fn unary_plus_and_operator_chains_are_fine() {
     // GNU ld 2.42 links all of these.
     let text = format!(

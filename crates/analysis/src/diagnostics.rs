@@ -481,9 +481,21 @@ fn undefined_names(
                 },
             ),
             DefKind::Symbol if !is_exempt_symbol(&mut covering, r, exempting) => {
-                let after = &text[r.range.end().into()..];
-                let comment_after = after.starts_with('*') && after[1..].contains("*/");
-                let (code, message) = undefined_symbol(&text[r.range], &r.name, comment_after);
+                let written = &text[r.range];
+                let (code, message) = if first_word_of_address(&mut covering, r, written) {
+                    (
+                        "glued-operator",
+                        format!(
+                            "ld reads `{written}`, the first word of the address, as one \
+                             symbol name, which is not defined in the script; in parentheses, \
+                             as `({written})`, ld reads an expression"
+                        ),
+                    )
+                } else {
+                    let after = &text[r.range.end().into()..];
+                    let comment_after = after.starts_with('*') && after[1..].contains("*/");
+                    undefined_symbol(written, &r.name, comment_after)
+                };
                 (Severity::Warning, code, message)
             }
             DefKind::Section
@@ -537,6 +549,35 @@ fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Ve
                   script assigns one"
             .to_string(),
     });
+}
+
+/// Whether `written` is a name only where GNU ld reads names as it does in
+/// commands: with a character that an expression goes on past, as `+` in
+/// `base+0x10`. (`/` and `~`, as in `y/2` and `~0`, glue names in
+/// expressions too; see [`undefined_symbol`].)
+pub(crate) fn glued_as_in_commands(written: &str) -> bool {
+    !written.starts_with('"') && written.contains(['+', '-', '=', ',', '[', ']'])
+}
+
+/// Whether the use `r`, `written`, is the first word of an output
+/// section's address that GNU ld reads as one name where an expression
+/// would go on past a name, as `base+0x10` (see the parser's
+/// `first_word_of_address`).
+fn first_word_of_address(covering: &mut Covering, r: &Ref, written: &str) -> bool {
+    if !glued_as_in_commands(written) {
+        return false;
+    }
+    let Some(name) = covering.node(r.range) else {
+        return false;
+    };
+    name.ancestors()
+        .find(|n| n.kind() == SyntaxKind::SECTION_ADDR)
+        .is_some_and(|addr| {
+            addr.text_range().start() == r.range.start()
+                && addr
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::OUTPUT_SECTION)
+        })
 }
 
 /// The message of a use in `ADDR`, `SIZEOF` and the like of the section

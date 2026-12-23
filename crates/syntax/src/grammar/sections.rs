@@ -467,6 +467,7 @@ fn output_section(p: &mut Parser) {
     skip_what_script_skips(p);
     if !at_section_type(p, 0) && !p.at(COLON) && at_expr_start(p) {
         address_glued_to_colon(p);
+        first_word_of_address(p);
         address(p);
     }
     if at_section_type(p, 0) {
@@ -539,6 +540,42 @@ fn address_glued_to_colon(p: &mut Parser) {
         p.next_text(ld)
     );
     p.error_at_next(colon + 1, &message);
+}
+
+/// Makes the parser read the first word of an output section's address
+/// as GNU ld does where it goes on past a name of expressions: ld reads
+/// that word as it reads names in commands, so that `base+0x10` and `.+4`
+/// are symbols there, and `~0` too (it takes a name in its SCRIPT state
+/// to start with a letter, `_`, `.`, `$`, `/`, `\` or `~`; a number is a
+/// number, but for `$1000-2`, a name longer than the number `$1000`). A
+/// word with a `:` in it is an error, and stays as it is (see
+/// [`address_glued_to_colon`]).
+fn first_word_of_address(p: &mut Parser) {
+    let starts_name = match p.current() {
+        IDENT => !p.current_text().starts_with(|c: char| c.is_ascii_digit()),
+        NUMBER => p.current_text().starts_with('$'),
+        TILDE | SLASH => true,
+        _ => false,
+    };
+    if !starts_name {
+        return;
+    }
+    let ld = ld_script_name_len(p, 0);
+    if ld == 1 || (1..ld).any(|n| p.nth(n) == COLON) {
+        return;
+    }
+    if p.nth(ld) == L_PAREN && !at_section_type(p, ld) {
+        // `base+ADDR(.a)`: ld reads `base+ADDR`, and then `(`, a syntax
+        // error. The rest reads as meant.
+        let message = format!(
+            "ld reads `{}` as one name, the start of the address, and stops with a syntax \
+             error at the `(` after it; write spaces around the operators",
+            p.next_text(ld)
+        );
+        p.error_at_nth(ld, &message);
+        return;
+    }
+    p.script_name_at(ld);
 }
 
 /// The address before the `:` as a `SECTION_ADDR`. In `.data addr

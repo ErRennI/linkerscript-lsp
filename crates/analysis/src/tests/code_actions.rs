@@ -1466,6 +1466,16 @@ SECTIONS { .text : { *(.text) } >RAM .data : { *(.data) *(.a) *(.b) } >RAM }
         &[],
     ),
     (
+        "//- /main.ld\nbase = 0x100;\nSECTIONS { .text base+0x10 : { *(.text) } x = ADDR(.text); }\n",
+        &["Put `base+0x10` in parentheses"],
+        &[Symbol("x", 0x110)],
+    ),
+    (
+        "//- /main.ld\nSECTIONS { .text 0x100 : { *(.text) } .data .+4 : { *(.data) } x = ADDR(.data); }\n",
+        &["Put `.+4` in parentheses"],
+        &[Symbol("x", 0x105)],
+    ),
+    (
         "//- /main.ld\nSECTIONS { .text : { *(.text) _etext=.; } }\n",
         &["Add spaces around `=`"],
         &[Symbol("_etext", 1)],

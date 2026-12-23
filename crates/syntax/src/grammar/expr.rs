@@ -398,6 +398,14 @@ fn infix_here(p: &Parser) -> Option<u8> {
 
 /// Prefix operators and an atom; `None` after reporting a missing operand.
 fn operand(p: &mut Parser) -> Option<CompletedMarker> {
+    // A name of ld's SCRIPT state, as the first word of an address.
+    if let Some(len) = p.take_script_name() {
+        let m = p.start();
+        for _ in 0..len {
+            p.bump_any();
+        }
+        return Some(m.complete(p, NAME_REF));
+    }
     // Prefix operators are collected in a loop so that a long run of them
     // costs no stack.
     let mut prefixes = Vec::new();
