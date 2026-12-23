@@ -1719,6 +1719,7 @@ fn statements_in_discard_stop_ld() {
         ("PROVIDE_HIDDEN(y = 1);", "PROVIDE_HIDDEN(y = 1);"),
         ("CREATE_OBJECT_SYMBOLS", "CREATE_OBJECT_SYMBOLS"),
         ("*(.comment) x = 1;", "x = 1;"),
+        ("ASCIZ \"x\"", "ASCIZ \"x\""),
     ] {
         let text = format!("SECTIONS {{ /DISCARD/ : {{ {body} }} .text : {{ *(.text) }} }}\n");
         let (d, found) = only(&text, "discarded-statement");
@@ -1731,6 +1732,10 @@ fn statements_in_discard_stop_ld() {
     }
     let text = "SECTIONS { OVERLAY : { /DISCARD/ { x = 1; } } .text : { *(.text) } }\n";
     assert_eq!(codes(&diags(text)), ["discarded-statement"]);
+    // ld takes the name quoted as the same section.
+    let text = "SECTIONS { .text : { *(.text) } \"/DISCARD/\" : { x = .; } }\n";
+    let (d, _) = only(text, "discarded-statement");
+    assert_eq!(d.severity, Severity::Error, "{text:?}");
     // With a constraint, ld keeps the section or not by its input
     // sections: `ONLY_IF_RW { x = .; }` links, and with a writable input
     // section stops ld; that depends on the inputs.

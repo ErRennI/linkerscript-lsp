@@ -2051,14 +2051,20 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
         NodeOrToken::Node(n) if syntax_kind(n.kind()) == SyntaxKind::NAME => Some(n),
         _ => None,
     })?;
-    if name.text_len() != TextSize::of("/DISCARD/") || name.to_string() != "/DISCARD/" {
+    // ld takes `"/DISCARD/"` for the same section.
+    let discard = match u32::from(name.text_len()) {
+        9 => name.to_string() == "/DISCARD/",
+        11 => name.to_string() == "\"/DISCARD/\"",
+        _ => false,
+    };
+    if !discard {
         return None;
     }
     let what = match node.kind() {
         SyntaxKind::ASSIGNMENT | SyntaxKind::PROVIDE => "an assignment",
         SyntaxKind::ASSERT_CMD => "an `ASSERT`",
         SyntaxKind::FILL_CMD => "a fill",
-        SyntaxKind::DATA_CMD => "data",
+        SyntaxKind::DATA_CMD | SyntaxKind::ASCIZ_CMD => "data",
         _ => "`CREATE_OBJECT_SYMBOLS`",
     };
     // `ONLY_IF_RW` or `ONLY_IF_RO` keeps the section or not by its input
@@ -2193,9 +2199,10 @@ fn statement_errors(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             out.extend(discarded_statement(node));
         }
         SyntaxKind::ALIGN_SPEC => out.extend(nonconstant_alignment(node)),
-        SyntaxKind::ASSIGNMENT | SyntaxKind::DATA_CMD | SyntaxKind::CREATE_OBJECT_SYMBOLS => {
-            out.extend(discarded_statement(node))
-        }
+        SyntaxKind::ASSIGNMENT
+        | SyntaxKind::DATA_CMD
+        | SyntaxKind::ASCIZ_CMD
+        | SyntaxKind::CREATE_OBJECT_SYMBOLS => out.extend(discarded_statement(node)),
         _ => {}
     }
 }
