@@ -1117,6 +1117,9 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         return;
     }
     if (min..=max).contains(&count) {
+        if name == "CONSTANT" {
+            out.extend(unknown_constant(&call));
+        }
         return;
     }
     let expected = match (min, max) {
@@ -1134,6 +1137,92 @@ fn call(node: &SyntaxNode, errors: &[SyntaxError], out: &mut Vec<Diagnostic>) {
         code: "arg-count",
         message: format!("`{name}` takes {expected}, but {given}"),
     });
+}
+
+/// The diagnostic for `CONSTANT(name)`, `call`, where GNU ld knows no
+/// constant `name`: it knows `MAXPAGESIZE` and `COMMONPAGESIZE`, and stops
+/// with "unknown constant" where it evaluates any other. It evaluates it
+/// wherever it is, which is an Error, but in a branch of `?:` or in a
+/// `PROVIDE`, where it may not, which is a Warning (checked with GNU ld
+/// 2.42).
+fn unknown_constant(call: &CallExpr) -> Option<Diagnostic> {
+    let Expr::NameRef(arg) = call.args().next()? else {
+        return None;
+    };
+    let name = arg.text();
+    if crate::completion::CONSTANT_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    let known = "it knows `MAXPAGESIZE` and `COMMONPAGESIZE`";
+    let (severity, message) = match evaluated(call.syntax()) {
+        Evaluated::Never => return None,
+        Evaluated::Maybe => (
+            Severity::Warning,
+            format!(
+                "`{name}` is no constant for GNU ld, which stops with \"unknown constant\" \
+                 if it evaluates this; {known}"
+            ),
+        ),
+        Evaluated::Surely => (
+            Severity::Error,
+            format!("`{name}` is no constant for GNU ld, which stops with \"unknown constant\"; {known}"),
+        ),
+    };
+    Some(Diagnostic {
+        range: arg.syntax().text_range(),
+        severity,
+        code: "unknown-constant",
+        message,
+    })
+}
+
+/// Whether GNU ld evaluates an expression node.
+enum Evaluated {
+    Surely,
+    /// It is in a branch of `?:` whose condition ld works out only as it
+    /// evaluates it, or in a `PROVIDE` or `PROVIDE_HIDDEN`, which ld
+    /// evaluates only if the symbol is used.
+    Maybe,
+    /// It is in a branch of `?:` that a constant condition never takes.
+    Never,
+}
+
+/// Whether GNU ld evaluates the expression node `node`: wherever it is,
+/// but in a branch of `?:` or a `PROVIDE` (checked with GNU ld 2.42).
+fn evaluated(node: &SyntaxNode) -> Evaluated {
+    let mut evaluated = Evaluated::Surely;
+    let mut child = node.clone();
+    for parent in node.ancestors().skip(1) {
+        match parent.kind() {
+            SyntaxKind::TERNARY_EXPR => {
+                let ternary = TernaryExpr::cast(parent.clone());
+                let condition = ternary.as_ref().and_then(TernaryExpr::condition);
+                if condition.as_ref().is_some_and(|c| c.syntax() == &child) {
+                    child = parent;
+                    continue;
+                }
+                let then = ternary.as_ref().and_then(TernaryExpr::then_branch);
+                let in_then = then.is_some_and(|t| t.syntax() == &child);
+                match condition.and_then(|c| constant_value(c.syntax())) {
+                    Some(value) if (value != 0) != in_then => return Evaluated::Never,
+                    Some(_) => {}
+                    None => evaluated = Evaluated::Maybe,
+                }
+            }
+            SyntaxKind::PROVIDE => {
+                let keyword = parent
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .find(|t| !t.kind().is_trivia());
+                if keyword.is_none_or(|k| k.text() != "HIDDEN") {
+                    evaluated = Evaluated::Maybe;
+                }
+            }
+            _ => {}
+        }
+        child = parent;
+    }
+    evaluated
 }
 
 /// The Errors of the expressions of `parse` that `range` touches, beyond
@@ -1212,6 +1301,19 @@ fn is_whole_expression(node: &SyntaxNode) -> bool {
 /// The values are worked out bottom-up in one walk, so that this takes
 /// time in proportion to the size of `expr`, however deep it is.
 fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    fold(expr, out);
+}
+
+/// The value of `expr`, an expression node, if GNU ld works it out as it
+/// parses it (see [`parse_time_value`]).
+fn constant_value(expr: &SyntaxNode) -> Option<u64> {
+    fold(expr, &mut Vec::new())
+}
+
+/// The value of `expr`, an expression node, if GNU ld works it out as it
+/// parses it, and the divisions in it that it stops or crashes at, pushed
+/// to `out`.
+fn fold(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) -> Option<u64> {
     // The values of the operands of the expressions being walked, and for
     // each of them where its operands start.
     let mut values: Vec<Option<u64>> = Vec::new();
@@ -1234,6 +1336,7 @@ fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             }
         }
     }
+    values.pop().flatten()
 }
 
 /// The value of `node`, an expression node whose operands, in order, have

@@ -109,7 +109,7 @@ const BODY_KEYWORDS: &[&str] = &[
 const SECTION_TYPES: &[&str] = &["NOLOAD", "COPY", "INFO", "OVERLAY", "READONLY"];
 
 /// The names `CONSTANT(...)` takes.
-const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
+pub(crate) const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
 
 /// Tokens that can end an item of a block, such as `;` or the `)` of
 /// `KEEP(...)`, as opposed to tokens that something must follow, such as

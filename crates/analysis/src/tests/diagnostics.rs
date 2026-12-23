@@ -1297,6 +1297,49 @@ fn arg_count_is_not_reported_on_syntax_errors() {
     assert_codes("x = MAX(1, );\n", &["syntax"]);
 }
 
+// unknown-constant
+
+/// GNU ld knows two names in `CONSTANT(...)`, and stops with "unknown
+/// constant" where it evaluates any other: wherever it is, but in a branch
+/// of `?:` or a `PROVIDE` it may not (probes linkfail_unknown_constant,
+/// accept_known_constants).
+#[test]
+fn unknown_constants_stop_ld() {
+    for (text, severity) in [
+        ("x = CONSTANT(FOO);\n", Severity::Error),
+        ("x = CONSTANT(\"maxpagesize\");\n", Severity::Error),
+        ("HIDDEN(x = 0 && CONSTANT(FOO));\n", Severity::Error),
+        (
+            "SECTIONS { .t CONSTANT(FOO) : { LONG(1) } }\n",
+            Severity::Error,
+        ),
+        ("x = CONSTANT(FOO) ? 1 : 2;\n", Severity::Error),
+        ("x = DEFINED(y) ? CONSTANT(FOO) : 1;\n", Severity::Warning),
+        ("PROVIDE(x = CONSTANT(FOO));\n", Severity::Warning),
+        (
+            "SECTIONS { PROVIDE_HIDDEN(x = CONSTANT(FOO)); }\n",
+            Severity::Warning,
+        ),
+    ] {
+        let (d, covered) = only(text, "unknown-constant");
+        assert_eq!(d.severity, severity, "{text:?}");
+        assert!(
+            covered.contains("FOO") || covered.contains("maxpagesize"),
+            "{text:?}"
+        );
+    }
+    for text in [
+        "x = CONSTANT(MAXPAGESIZE) + CONSTANT(\"COMMONPAGESIZE\");\n",
+        // Never evaluated.
+        "x = 1 ? 1 : CONSTANT(FOO);\n",
+        "x = (2 - 2) ? (0 ? CONSTANT(FOO) : 1) : 1;\n",
+    ] {
+        assert_codes(text, &[]);
+    }
+    let (d, _) = only("x = 0 ? 1 : (y ? 1 : CONSTANT(FOO));\n", "unknown-constant");
+    assert_eq!(d.severity, Severity::Warning);
+}
+
 // constant-division
 
 /// GNU ld works out an operator whose operands are constant as it reads
