@@ -158,25 +158,74 @@ fn median_time<T>(
     Some(times[runs / 2])
 }
 
+/// The medians of `runs` timings of `f` on an input of size `n / 2` and on
+/// one of size `n`, after `setup` of the size for each; the two are timed
+/// in turn, so that a load on the machine slows both alike, and what `f`
+/// returns is dropped after each timing, so that each run starts with the
+/// same memory free. Nothing is timed in a debug build, where this returns
+/// `None`.
+fn median_times_half_and_full<T, U>(
+    runs: usize,
+    n: usize,
+    mut setup: impl FnMut(usize) -> T,
+    mut f: impl FnMut(T) -> U,
+) -> Option<(Duration, Duration)> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    let mut times = [Vec::new(), Vec::new()];
+    for _ in 0..runs {
+        for (size, times) in [n / 2, n].into_iter().zip(&mut times) {
+            let input = setup(size);
+            let start = Instant::now();
+            let output = black_box(f(input));
+            times.push(start.elapsed());
+            drop(output);
+        }
+    }
+    let [half, full] = times.map(|mut times| {
+        times.sort();
+        times[runs / 2]
+    });
+    Some((half, full))
+}
+
+/// Fails unless `full`, the time of an input of size `n`, is less than 3
+/// times `half`, that of size `n / 2`: work that grows with the size of
+/// the input takes about twice as long, and work that grows faster, which
+/// a fast machine may still do within a budget, takes 4 times as long or
+/// more.
+fn assert_grows_linearly(what: &str, half: Duration, full: Duration) {
+    let ratio = full.as_secs_f64() / half.as_secs_f64();
+    assert!(
+        ratio < 3.0,
+        "{what}: {full:?} for an input twice as large as one of {half:?} (ratio {ratio:.2})"
+    );
+}
+
 /// The diagnostics of the 50 000-line script and its include chain, with no
-/// model cached (as after an edit of it), take less than 400 ms: they look
-/// up the tokens of thousands of definitions, and each lookup costs as much
-/// as the depth of the tree, not as the number of items in the script.
-/// Like [`edit_latency_budget`], it checks nothing in a debug build.
+/// model cached (as after an edit of it), take less than 400 ms, and less
+/// than 3 times those of a 25 000-line script: they look up the tokens of
+/// thousands of definitions, and each lookup costs as much as the depth of
+/// the tree, not as the number of items in the script. Like
+/// [`edit_latency_budget`], it checks nothing in a debug build.
 #[test]
 fn large_script_diagnostics_budget() {
-    let median = median_time(
-        5,
-        || load(50_000, 4),
+    let times = median_times_half_and_full(
+        11,
+        50_000,
+        |lines| load(lines, 4),
         |(an, files)| {
-            black_box(diagnostics(&an, files[0]));
+            let found = diagnostics(&an, files[0]);
+            (an, found)
         },
     );
-    let Some(median) = median else {
+    let Some((half, median)) = times else {
         eprintln!("large_script_diagnostics_budget: skipped in a debug build");
         return;
     };
     assert!(median < Duration::from_millis(400), "median {median:?}");
+    assert_grows_linearly("large script diagnostics", half, median);
 }
 
 /// Completions in the 50 000-line script, whose model is cached (as after
@@ -295,37 +344,28 @@ fn deep_expression_diagnostics_budget() {
 }
 
 /// Parsing parentheses nested 4 900 deep, about as deep as the parser
-/// takes them, takes less than 20 ms: the green tree's cache of nodes
-/// keeps the hash of each, so that it hashes no node again as it grows.
-/// Runs on a thread with the stack the server gives the analysis; checks
-/// nothing but the parse in a debug build.
+/// takes them, takes less than 20 ms, and less than 3 times parsing them
+/// nested 2 450 deep: the green tree's cache of nodes keeps the hash of
+/// each, so that it hashes no node again as it grows. Runs on a thread
+/// with the stack the server gives the analysis; checks nothing but the
+/// parse in a debug build.
 #[test]
 fn deep_parens_parse_budget() {
-    let text = deep_parens(4_900);
-    let median = std::thread::Builder::new()
+    let times = std::thread::Builder::new()
         .stack_size(ANALYSIS_STACK_SIZE)
         .spawn(move || {
-            let parse = syntax::parse(&text);
-            assert!(parse.errors().is_empty());
-            // Dropped after the timing, on the large stack: dropping a tree
-            // recurses as deep as it nests.
-            let mut done = vec![parse];
-            let median = median_time(
-                5,
-                || (),
-                |()| {
-                    done.push(black_box(syntax::parse(&text)));
-                },
-            );
-            drop(done);
-            median
+            assert!(syntax::parse(&deep_parens(4_900)).errors().is_empty());
+            // Each tree is dropped after its timing, on the large stack:
+            // dropping a tree recurses as deep as it nests.
+            median_times_half_and_full(11, 4_900, deep_parens, |text| syntax::parse(&text))
         })
         .expect("spawn")
         .join()
         .expect("the thread ran");
-    let Some(median) = median else {
+    let Some((half, median)) = times else {
         eprintln!("deep_parens_parse_budget: skipped in a debug build");
         return;
     };
     assert!(median < Duration::from_millis(20), "median {median:?}");
+    assert_grows_linearly("deep parentheses parse", half, median);
 }
