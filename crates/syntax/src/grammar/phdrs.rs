@@ -1,9 +1,7 @@
 //! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`,
 //! where a name may be quoted.
 
-use super::{
-    at_command_start, expr, keyword_as_name, script_name, skip_what_script_skips, SCRIPT_KEYWORDS,
-};
+use super::{at_command_start, expr, keyword_as_name, skip_what_script_skips, SCRIPT_KEYWORDS};
 use crate::parser::Parser;
 use crate::SyntaxKind::*;
 
@@ -45,7 +43,10 @@ fn phdr(p: &mut Parser) {
             );
             p.error_at_current(&message);
         }
-        script_name(p);
+        // `text:x` and `a,b` are names too.
+        for _ in 0..=last {
+            p.bump_any();
+        }
     }
     name.complete(p, NAME);
     segment_type(p);

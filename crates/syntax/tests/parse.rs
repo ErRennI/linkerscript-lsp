@@ -1145,6 +1145,28 @@ fn hexadecimal_words_are_numbers_where_ld_reads_them_so() {
     }
 }
 
+/// GNU ld reads the name of a segment as it reads names in commands, on
+/// through `:`, `=` and `,` written right after it: `text:x` is one name
+/// (probe accept_segment_names_glued).
+#[test]
+fn a_segment_name_is_read_as_in_commands() {
+    for (text, names) in [
+        ("PHDRS { text:x PT_LOAD; }", &["text:x"][..]),
+        ("PHDRS { text=x PT_LOAD; a,b PT_NULL; }", &["text=x", "a,b"]),
+        ("PHDRS { text: PT_LOAD; t-1+= 1; }", &["text:", "t-1+="]),
+    ] {
+        assert_eq!(parse(text).errors(), [], "{text:?}\n{}", debug_tree(text));
+        let found: Vec<String> = parse(text)
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::PHDR)
+            .filter_map(|n| n.children().find(|c| c.kind() == SyntaxKind::NAME))
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(found, names, "{text:?}");
+    }
+}
+
 /// GNU ld reads a segment type as an expression, where the `/` of a
 /// comment written right after a name goes on with the name: `PT_LOAD/*
 /// c */` is `PT_LOAD/ * c * /`, a syntax error; so is `FLAGS/` (probes
