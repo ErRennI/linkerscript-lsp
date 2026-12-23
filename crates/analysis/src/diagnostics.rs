@@ -2358,8 +2358,204 @@ fn is_whole_expression(node: &SyntaxNode) -> bool {
 fn constant_divisions(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     // Most expressions have no division that ld works out as it parses;
     // looking at the green tree makes no node handles.
-    if green_constant_division(&expr.green()) {
-        fold(expr, out);
+    let green = expr.green();
+    let mut parse_time = Vec::new();
+    if green_constant_division(&green) {
+        fold(expr, &mut parse_time);
+    }
+    if green_division(&green) {
+        eval_time_divisions(expr, &parse_time, out);
+    }
+    out.append(&mut parse_time);
+}
+
+/// Whether the green expression `node` has a `/` or `%` operator.
+fn green_division(node: &rowan::GreenNodeData) -> bool {
+    node.children().any(|child| match child {
+        NodeOrToken::Token(t) => matches!(
+            syntax_kind(t.kind()),
+            SyntaxKind::SLASH | SyntaxKind::PERCENT
+        ),
+        NodeOrToken::Node(n) => green_division(n),
+    })
+}
+
+/// Whether the green expression `node` names `constant` in a
+/// `CONSTANT(...)`.
+fn green_names_constant(node: &rowan::GreenNodeData, constant: &str) -> bool {
+    node.children().any(|child| match child {
+        NodeOrToken::Token(t) => syntax_kind(t.kind()) == SyntaxKind::IDENT && t.text() == constant,
+        NodeOrToken::Node(n) => green_names_constant(n, constant),
+    })
+}
+
+/// The most expression nodes times page sizes that
+/// [`eval_time_divisions`] works out values for.
+const EVAL_TIME_BUDGET: usize = 1 << 16;
+
+/// The divisions of `expr`, a whole expression, beyond those that GNU ld
+/// works out as it reads the script (`parse_time`, reported there), whose
+/// divisor is 0 whatever the input files and the command line, where ld
+/// evaluates them: it stops there with "/ by zero" (checked with GNU ld
+/// 2.42). Such a divisor is made of numbers, `ABSOLUTE(...)` of them and
+/// `CONSTANT(MAXPAGESIZE)` and `CONSTANT(COMMONPAGESIZE)`, which are 0
+/// for every page size (a power of two, which `-z max-page-size` and `-z
+/// common-page-size` may set); what it divides may be anything, as in
+/// `y / 0`. In a `PROVIDE` or a branch of `?:` that ld may not take, that
+/// is a Warning. ld works out the `AT(...)` and `FLAGS(...)` of a segment
+/// without stopping at a division.
+fn eval_time_divisions(expr: &SyntaxNode, parse_time: &[Diagnostic], out: &mut Vec<Diagnostic>) {
+    let green = expr.green();
+    let pages = |name: &str| -> Vec<u64> {
+        if green_names_constant(&green, name) {
+            (0..64).map(|k| 1 << k).collect()
+        } else {
+            vec![0x1000]
+        }
+    };
+    let (max, common) = (pages("MAXPAGESIZE"), pages("COMMONPAGESIZE"));
+    let nodes = expr.descendants().count();
+    if nodes.saturating_mul(max.len() * common.len()) > EVAL_TIME_BUDGET {
+        return;
+    }
+    // The divisions by 0 for every page size.
+    let mut zero: Option<Vec<(TextRange, SyntaxKind)>> = None;
+    for &max in &max {
+        for &common in &common {
+            let mut found = Vec::new();
+            fold_by(expr, |node, operands| {
+                eval_time_value(node, operands, (max, common), &mut found)
+            });
+            zero = Some(match zero {
+                None => found,
+                Some(before) => before.into_iter().filter(|d| found.contains(d)).collect(),
+            });
+            if zero.as_ref().is_some_and(Vec::is_empty) {
+                return;
+            }
+        }
+    }
+    for (range, op) in zero.unwrap_or_default() {
+        if parse_time.iter().any(|d| d.range.start() == range.start()) {
+            continue;
+        }
+        let Some(division) = covering_node(expr, range) else {
+            continue;
+        };
+        if in_segment_attribute(&division) {
+            continue;
+        }
+        let op = if op == SyntaxKind::PERCENT { "%" } else { "/" };
+        let (severity, message) = match evaluated(&division) {
+            Evaluated::Never => continue,
+            Evaluated::Maybe => (
+                Severity::Warning,
+                format!(
+                    "the divisor is 0 whatever the input files: GNU ld stops with \"{op} by \
+                     zero\" if it evaluates this"
+                ),
+            ),
+            Evaluated::Surely => (
+                Severity::Error,
+                format!(
+                    "the divisor is 0 whatever the input files: GNU ld stops with \"{op} by \
+                     zero\" where it evaluates this"
+                ),
+            ),
+        };
+        out.push(Diagnostic {
+            range,
+            severity,
+            code: "constant-division",
+            message,
+        });
+    }
+}
+
+/// The node of `expr` that covers `range`, the smallest.
+fn covering_node(expr: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
+    match expr.covering_element(range) {
+        NodeOrToken::Node(node) => Some(node),
+        NodeOrToken::Token(token) => token.parent(),
+    }
+}
+
+/// Whether `node` is in the `AT(...)` or `FLAGS(...)` of a segment of
+/// `PHDRS`, which GNU ld works out without stopping at a division by zero
+/// or an `ASSERT` that fails (checked with GNU ld 2.42).
+fn in_segment_attribute(node: &SyntaxNode) -> bool {
+    node.ancestors().any(|n| {
+        n.kind() == SyntaxKind::CALL_EXPR
+            && n.parent().is_some_and(|p| p.kind() == SyntaxKind::PHDR)
+    })
+}
+
+/// The value of `node`, an expression node whose operands, in order, have
+/// the values `operands`, where GNU ld evaluates it, if that is the same
+/// whatever the input files, with `pages` the values of
+/// `CONSTANT(MAXPAGESIZE)` and `CONSTANT(COMMONPAGESIZE)`: as
+/// [`parse_time_value`] has it, and `ABSOLUTE(...)` of such a value,
+/// those constants, and the branch of `?:` that a known condition takes.
+/// The divisions by 0 in it, their operator and divisor, are pushed to
+/// `zero`, with their operator.
+fn eval_time_value(
+    node: &SyntaxNode,
+    operands: &[Option<u64>],
+    pages: (u64, u64),
+    zero: &mut Vec<(TextRange, SyntaxKind)>,
+) -> Option<u64> {
+    use SyntaxKind::*;
+    match (node.kind(), operands) {
+        (TERNARY_EXPR, &[condition, then, other]) => {
+            if condition? != 0 {
+                then
+            } else {
+                other
+            }
+        }
+        (BIN_EXPR, [lhs, rhs @ ..]) => {
+            let bin = BinExpr::cast(node.clone())?;
+            let ops = bin.ops();
+            if ops.len() != rhs.len() {
+                return None;
+            }
+            let mut value = *lhs;
+            for ((op, rhs_node), &divisor) in ops.iter().zip(rhs) {
+                if matches!(op.kind(), SLASH | PERCENT) && divisor == Some(0) {
+                    if let Some(rhs) = rhs_node {
+                        let end = rhs.syntax().text_range().end();
+                        zero.push((TextRange::new(op.text_range().start(), end), op.kind()));
+                    }
+                    value = None;
+                    continue;
+                }
+                value = match (value, divisor) {
+                    (Some(lhs), Some(rhs)) => eval::binary(op.kind(), lhs, rhs),
+                    _ => None,
+                };
+            }
+            value
+        }
+        (CALL_EXPR, args) => {
+            let name = node.first_token()?;
+            match (name.text(), args) {
+                ("ABSOLUTE", &[x]) => x,
+                ("CONSTANT", _) => {
+                    let arg = node
+                        .children()
+                        .find(|c| c.kind() == ARG_LIST)?
+                        .children()
+                        .find(|c| c.kind() == NAME_REF)?;
+                    match arg.text().to_string().as_str() {
+                        "MAXPAGESIZE" => Some(pages.0),
+                        "COMMONPAGESIZE" => Some(pages.1),
+                        _ => None,
+                    }
+                }
+                _ => parse_time_value(node, operands, &mut Vec::new()),
+            }
+        }
+        _ => parse_time_value(node, operands, &mut Vec::new()),
     }
 }
 
@@ -2442,6 +2638,16 @@ fn syntax_kind(kind: rowan::SyntaxKind) -> SyntaxKind {
 /// parses it, and the divisions in it that it stops or crashes at, pushed
 /// to `out`.
 fn fold(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) -> Option<u64> {
+    fold_by(expr, |node, operands| parse_time_value(node, operands, out))
+}
+
+/// The value of `expr`, an expression node, as `value_of` works out the
+/// value of each expression node in it from those of its operands, in
+/// order: bottom-up, in one walk, whatever the depth of `expr`.
+fn fold_by(
+    expr: &SyntaxNode,
+    mut value_of: impl FnMut(&SyntaxNode, &[Option<u64>]) -> Option<u64>,
+) -> Option<u64> {
     // The values of the operands of the expressions being walked, and for
     // each of them where its operands start.
     let mut values: Vec<Option<u64>> = Vec::new();
@@ -2458,7 +2664,7 @@ fn fold(expr: &SyntaxNode, out: &mut Vec<Diagnostic>) -> Option<u64> {
                     continue;
                 }
                 let start = starts.pop().unwrap_or(0);
-                let value = parse_time_value(&node, &values[start..], out);
+                let value = value_of(&node, &values[start..]);
                 values.truncate(start);
                 values.push(value);
             }

@@ -2120,6 +2120,81 @@ fn constant_divisions_ld_stops_at() {
     }
 }
 
+/// GNU ld stops with "/ by zero" where it evaluates a division whose
+/// divisor is 0 whatever the input files and the command line, though ld
+/// does not work it out as it reads the script: `ABSOLUTE(0)`,
+/// `CONSTANT(MAXPAGESIZE) - CONSTANT(MAXPAGESIZE)` (for any page size), or
+/// 0 after a symbol, as in `y / 0`. Where ld may not evaluate it, in a
+/// `PROVIDE` or a branch of `?:`, that is a Warning; in the `AT(...)` and
+/// `FLAGS(...)` of a segment, which ld works out without stopping at
+/// it, nothing (probes reject_division_by_zero_as_ld_evaluates,
+/// accept_divisions_ld_does_not_stop_at).
+#[test]
+fn divisions_by_zero_that_ld_meets_as_it_evaluates() {
+    for (text, covered, severity) in [
+        ("x = 1 / ABSOLUTE(0);\n", "/ ABSOLUTE(0)", Severity::Error),
+        (
+            "x = 1 / (CONSTANT(MAXPAGESIZE) - CONSTANT(MAXPAGESIZE));\n",
+            "/ (CONSTANT(MAXPAGESIZE) - CONSTANT(MAXPAGESIZE))",
+            Severity::Error,
+        ),
+        (
+            "x = 1 % (CONSTANT(COMMONPAGESIZE) & ~CONSTANT(COMMONPAGESIZE));\n",
+            "% (CONSTANT(COMMONPAGESIZE) & ~CONSTANT(COMMONPAGESIZE))",
+            Severity::Error,
+        ),
+        ("x = y / 0;\ny = 1;\n", "/ 0", Severity::Error),
+        (
+            "x = 1 / (0 + ABSOLUTE(1 - 1));\n",
+            "/ (0 + ABSOLUTE(1 - 1))",
+            Severity::Error,
+        ),
+        (
+            "SECTIONS { .t : { LONG(SIZEOF_HEADERS % ABSOLUTE(0)) } }\n",
+            "% ABSOLUTE(0)",
+            Severity::Error,
+        ),
+        (
+            "MEMORY { R : ORIGIN = 0, LENGTH = 1 / ABSOLUTE(0) }\n",
+            "/ ABSOLUTE(0)",
+            Severity::Error,
+        ),
+        (
+            "PROVIDE(x = 1 / ABSOLUTE(0));\n",
+            "/ ABSOLUTE(0)",
+            Severity::Warning,
+        ),
+        ("x = DEFINED(z) ? y / 0 : 1;\n", "/ 0", Severity::Warning),
+    ] {
+        let (d, found) = only(text, "constant-division");
+        assert_eq!(
+            (d.severity, found.as_str()),
+            (severity, covered),
+            "{text:?}"
+        );
+        assert!(
+            d.message.contains("/ by zero") || d.message.contains("% by zero"),
+            "{}",
+            d.message
+        );
+    }
+    for text in [
+        "x = 0 ? 1 / ABSOLUTE(0) : 1;\n",
+        "x = 1 / CONSTANT(MAXPAGESIZE);\n",
+        // 0 only for a page size below 0x1000, which `-z max-page-size`
+        // may set.
+        "x = 1 / (CONSTANT(MAXPAGESIZE) / 0x1000);\n",
+        "x = 1 / DEFINED(y);\n",
+        "PHDRS { p PT_LOAD FLAGS(1 / ABSOLUTE(0)) AT(y / 0); }\nSECTIONS { .t : { *(.t) } :p }\n",
+    ] {
+        assert!(
+            !diags(text).iter().any(|d| d.code == "constant-division"),
+            "{text:?}: {:?}",
+            diags(text)
+        );
+    }
+}
+
 // invalid-number
 
 #[test]
