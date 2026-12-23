@@ -2597,9 +2597,17 @@ fn segments_that_no_section_is_assigned_to() {
         "PHDRS { text PT_LOAD; }\nSECTIONS { .text : { *(.text) } :text }\n",
         "PHDRS { text PT_LOAD; }\nSECTIONS { OVERLAY : { .a { *(.a) } } :text }\n",
         "PHDRS { }\nSECTIONS { .text : { *(.text) } }\n",
+        // `:NONE` assigns a section to no segment: ld links with "not in
+        // segment" warnings (probe accept_phdrs_none_only).
+        "PHDRS { text PT_LOAD; }\nSECTIONS { .text : { *(.text) } :NONE }\n",
     ] {
         assert_eq!(diags(text), [], "{text:?}");
     }
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nPHDRS { text PT_LOAD; }\nINCLUDE s.ld\n\
+         //- /s.ld\nSECTIONS { .text : { *(.text) } :NONE }\n",
+    );
+    assert_eq!(diagnostics(&an, main), []);
 }
 
 #[test]

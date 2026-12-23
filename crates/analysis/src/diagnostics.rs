@@ -471,7 +471,7 @@ fn undefined_names(
     out: &mut Vec<Diagnostic>,
 ) {
     let model = an.model(file);
-    unassigned_phdrs(&model, file, root, out);
+    unassigned_phdrs(an, &model, file, root, out);
     let (severity, maybe) = match unseen_definitions(an, file) {
         Some(reason) => (Severity::Warning, reason),
         None => (Severity::Error, String::new()),
@@ -573,8 +573,14 @@ fn undefined_names(
 /// The warning for the `PHDRS` of `file` where it declares segments and
 /// no output section of the include closure is assigned to one: GNU ld
 /// 2.42 stops with "no sections assigned to phdrs", unless another script
-/// given with `-T` assigns one.
-fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+/// given with `-T` assigns one. `:NONE` counts as one.
+fn unassigned_phdrs(
+    an: &Analysis,
+    model: &Model,
+    file: FileId,
+    root: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
     let Some(phdrs) = root.children().find(|n| n.kind() == SyntaxKind::PHDRS_CMD) else {
         return;
     };
@@ -585,7 +591,19 @@ fn unassigned_phdrs(model: &Model, file: FileId, root: &SyntaxNode, out: &mut Ve
             .any(|d| d.kind == DefKind::Phdr && d.file == file)
     };
     let assigned = || model.refs().iter().any(|r| r.kind == DefKind::Phdr);
-    if !declared() || assigned() {
+    // `:NONE`, which names no segment, is an assignment too: ld then
+    // places the sections after it in no segment.
+    let none = || {
+        an.include_closure(file).into_iter().any(|f| {
+            an.parse(f).syntax_node().descendants().any(|n| {
+                n.kind() == SyntaxKind::PHDR_REF
+                    && n.children()
+                        .find_map(syntax::ast::NameRef::cast)
+                        .is_some_and(|name| name.text() == "NONE")
+            })
+        })
+    };
+    if !declared() || assigned() || none() {
         return;
     }
     let Some(keyword) = phdrs.first_token() else {
