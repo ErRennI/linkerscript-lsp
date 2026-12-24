@@ -8,6 +8,7 @@ use crate::docs::{self, DocKind};
 use crate::eval::symbol_value;
 use crate::known_symbols::lookup_known;
 use crate::model::{assignment_of, defining_node};
+use crate::tree::{left_token_at, right_token_at};
 use crate::{eval, region_bounds, Analysis, Def, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -31,15 +32,16 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
         return None;
     }
     let token = token_at(&root, offset)?;
-    let range = token.text_range();
 
     if let Some(result) = include_hover(an, file, &token) {
         return Some(result);
     }
+    let glued = glued_name_range(&token);
+    let range = glued.unwrap_or_else(|| token.text_range());
     let model = an.model(file);
     let markdown = if let Some(def) = model.def_at(file, range.start()) {
         name_hover(an, file, def.kind, &def.name)
-    } else if let Some(doc) = keyword_doc(&token) {
+    } else if let Some(doc) = keyword_doc(&token).filter(|_| glued.is_none()) {
         Some(format!("```ld\n{}\n```\n\n{}", doc.signature, doc.doc))
     } else if let Some(r) = model.ref_at(file, range.start()) {
         name_hover(an, file, r.kind, &r.name)
@@ -52,10 +54,7 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
 /// The token to hover at `offset`: a word next to it, else any token that
 /// is no trivia.
 pub(crate) fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
-    let (left, right) = (
-        root.token_at_offset(offset).left_biased(),
-        root.token_at_offset(offset).right_biased(),
-    );
+    let (left, right) = (left_token_at(root, offset), right_token_at(root, offset));
     let candidates = [right, left]
         .into_iter()
         .flatten()
@@ -87,12 +86,28 @@ fn include_hover(an: &Analysis, file: FileId, token: &SyntaxToken) -> Option<Hov
     let markdown = match an
         .resolved_includes(file)
         .into_iter()
-        .find(|&(start, _)| start == range.start())
+        .find(|&(at, _)| at.start() == range.start())
     {
         Some((_, target)) => format!("Included file: `{}`", an.file_path(target).display()),
         None => "Included file: not found".to_string(),
     };
     Some(HoverResult { range, markdown })
+}
+
+/// The range of the name `token` is a piece of, if GNU ld reads it on
+/// through other tokens written right after it, as `SIZEOF_HEADERS/2`,
+/// a symbol, or `RAM:text`, a memory region.
+fn glued_name_range(token: &SyntaxToken) -> Option<TextRange> {
+    let name = token
+        .parent()
+        .filter(|n| matches!(n.kind(), NAME | NAME_REF))?;
+    let mut pieces = name
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia());
+    let first = pieces.next()?.text_range();
+    let last = pieces.last()?.text_range();
+    Some(first.cover(last))
 }
 
 fn keyword_doc(token: &SyntaxToken) -> Option<&'static docs::KeywordDoc> {

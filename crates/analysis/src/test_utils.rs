@@ -1,6 +1,10 @@
 //! Fixtures for tests: script texts with an optional `$0` cursor marker.
 
+use std::cell::Cell;
+use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use crate::{Analysis, FileId, TextSize};
 
@@ -102,4 +106,146 @@ pub(crate) fn corpus() -> Vec<(String, String)> {
             (name, text)
         })
         .collect()
+}
+
+/// GNU ld with an object to link scripts with, in a directory of its own
+/// that is removed when dropped, and `nm` and `size` to read the links.
+pub(crate) struct Ld {
+    dir: PathBuf,
+    /// The links made so far, each in a directory of its own.
+    links: Cell<usize>,
+}
+
+impl Ld {
+    /// GNU ld with the object that `as` assembles from `source`, for the
+    /// test `test`; `None`, after a note, if `ld` is not GNU ld, `nm` or
+    /// `size` does not run, or `as` cannot assemble the object.
+    pub(crate) fn new(test: &str, source: &str) -> Option<Ld> {
+        let version = |program: &str| {
+            Command::new(program)
+                .arg("--version")
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        if !version("ld").is_some_and(|v| v.contains("GNU ld")) {
+            eprintln!("skipped: GNU ld is not on the PATH");
+            return None;
+        }
+        if version("nm").is_none() || version("size").is_none() {
+            eprintln!("skipped: `nm` or `size` is not on the PATH");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("analysis-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a temporary directory");
+        let ld = Ld {
+            dir,
+            links: Cell::new(0),
+        };
+        let assembled = Command::new("as")
+            .arg("-o")
+            .arg(ld.dir.join("t.o"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok_and(|mut child| {
+                let written = child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut stdin| stdin.write_all(source.as_bytes()).is_ok());
+                child.wait().is_ok_and(|status| status.success()) && written
+            });
+        if !assembled {
+            eprintln!("skipped: `as` cannot assemble a test object");
+            return None;
+        }
+        Some(ld)
+    }
+
+    /// Links the object with the script that is the first of `files`
+    /// (paths relative to a new directory, and texts), written there; ld
+    /// runs in that directory, so that `INCLUDE`s find the files. Returns
+    /// what ld printed if the link fails.
+    pub(crate) fn link(&self, files: &[(String, String)]) -> Result<Linked, String> {
+        let n = self.links.get();
+        self.links.set(n + 1);
+        let dir = self.dir.join(n.to_string());
+        for (path, text) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().expect("a file in the directory")).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let out = Command::new("ld")
+            .current_dir(&dir)
+            .arg("-T")
+            .arg(&files[0].0)
+            .arg(self.dir.join("t.o"))
+            .arg("-o")
+            .arg(dir.join("a.out"))
+            .output()
+            .expect("ld runs");
+        if out.status.success() {
+            Ok(Linked {
+                out: dir.join("a.out"),
+            })
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+/// The output file of a link that [`Ld::link`] made.
+pub(crate) struct Linked {
+    out: PathBuf,
+}
+
+impl Linked {
+    /// The value of the symbol `name`, as `nm` lists it.
+    pub(crate) fn symbol(&self, name: &str) -> Option<u64> {
+        self.listed("nm", &[], |fields| {
+            let [value, _, symbol] = fields else {
+                return None;
+            };
+            (*symbol == name).then(|| u64::from_str_radix(value, 16).ok())?
+        })
+    }
+
+    /// The size of the output section `name`, as `size -A` lists it.
+    pub(crate) fn section_size(&self, name: &str) -> Option<u64> {
+        self.listed("size", &["-A", "-d"], |fields| match fields {
+            [section, size, _] if *section == name => size.parse().ok(),
+            _ => None,
+        })
+    }
+
+    /// The first value that `find` gives for the fields of a line that
+    /// `program` with `args` prints for the output file.
+    fn listed(
+        &self,
+        program: &str,
+        args: &[&str],
+        find: impl Fn(&[&str]) -> Option<u64>,
+    ) -> Option<u64> {
+        let out = Command::new(program)
+            .args(args)
+            .arg(&self.out)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                find(&fields)
+            })
+    }
+}
+
+impl Drop for Ld {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }

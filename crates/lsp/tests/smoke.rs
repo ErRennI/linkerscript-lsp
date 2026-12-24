@@ -34,8 +34,42 @@ struct Client {
 impl Client {
     /// A server started with the arguments `args`.
     fn spawn(args: &[&str]) -> Client {
-        let mut child = Command::new(BIN)
-            .args(args)
+        let mut command = Command::new(BIN);
+        command.args(args);
+        Client::spawn_command(command)
+    }
+
+    /// A server whose main thread has a 1 MiB stack, as on Windows: on
+    /// Unix, a shell lowers the stack limit before it runs the server.
+    /// `None`, after saying why, if no shell can be run; where the shell
+    /// cannot lower the limit, a server started as usual, after a note.
+    fn spawn_with_small_main_stack() -> Option<Client> {
+        const LIMIT: &str = "ulimit -s 1024";
+        if !cfg!(unix) {
+            return Some(Client::spawn(&[]));
+        }
+        match Command::new("sh").args(["-c", LIMIT]).output() {
+            Err(error) => {
+                eprintln!("skipped: `sh` cannot be run to lower the stack limit: {error}");
+                return None;
+            }
+            Ok(output) if !output.status.success() => {
+                eprintln!(
+                    "note: `{LIMIT}` failed ({}); the server runs with the main stack it gets",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return Some(Client::spawn(&[]));
+            }
+            Ok(_) => {}
+        }
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{LIMIT} && exec \"$0\""), BIN]);
+        Some(Client::spawn_command(command))
+    }
+
+    /// A server started with `command`.
+    fn spawn_command(mut command: Command) -> Client {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -58,11 +92,22 @@ impl Client {
     /// A server initialized with the client `capabilities`, and the result
     /// of `initialize`.
     fn start(capabilities: Value) -> (Client, Value) {
-        let mut client = Client::spawn(&[]);
-        let result = client.request(
-            "initialize",
+        Client::initialize(Client::spawn(&[]), capabilities)
+    }
+
+    /// `client` initialized with the client `capabilities`, and the result
+    /// of `initialize`.
+    fn initialize(client: Client, capabilities: Value) -> (Client, Value) {
+        Client::initialize_with(
+            client,
             json!({ "processId": null, "rootUri": null, "capabilities": capabilities }),
-        );
+        )
+    }
+
+    /// `client` initialized with the parameters `params`, and the result of
+    /// `initialize`.
+    fn initialize_with(mut client: Client, params: Value) -> (Client, Value) {
+        let result = client.request("initialize", params);
         client.notify("initialized", json!({}));
         (client, result)
     }
@@ -486,6 +531,103 @@ fn changes_to_an_open_included_file_update_its_includers() {
 }
 
 #[test]
+fn code_actions_follow_changes_to_an_included_file() {
+    let memory_uri = "file:///project/memory.ld";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(
+        memory_uri,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    client.open(
+        URI,
+        "INCLUDE memory.ld\nSECTIONS { .text : { *(.text) } > RAN }\n",
+    );
+    assert_eq!(client.diagnostics(URI).len(), 1);
+    // The titles of the actions at `RAN`.
+    let actions = |client: &mut Client| -> Vec<Value> {
+        let cursor = json!({ "start": position(1, 35), "end": position(1, 35) });
+        let found = client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": URI },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        );
+        let found = found.as_array().unwrap();
+        found.iter().map(|action| action["title"].clone()).collect()
+    };
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+    // Defined in the included file, `RAN` needs no fix.
+    client.change(
+        memory_uri,
+        2,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K\n RAN : ORIGIN = 1K, LENGTH = 1K }\n",
+    );
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    assert_eq!(actions(&mut client), Vec::<Value>::new());
+    client.change(
+        memory_uri,
+        3,
+        "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    assert_eq!(client.diagnostics(URI).len(), 1);
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+}
+
+#[test]
+fn code_actions_of_a_closed_included_file_follow_its_includer() {
+    let dir = test_dir("code_actions_of_a_closed_included_file_follow_its_includer");
+    let (main, memory) = (dir.join("main.ld"), dir.join("memory.ld"));
+    let memory_text = "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\nREGION_ALIAS(\"X\", RAN)\n";
+    fs::write(&main, "INCLUDE memory.ld\n").unwrap();
+    fs::write(&memory, memory_text).unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let (mut client, _) = Client::start(json!({}));
+    client.open(&main_uri, "INCLUDE memory.ld\n");
+    client.open(&memory_uri, memory_text);
+    assert_eq!(client.diagnostics(&memory_uri).len(), 1);
+    // The titles of the actions at `RAN`.
+    let actions = |client: &mut Client| -> Vec<Value> {
+        let cursor = json!({ "start": position(1, 19), "end": position(1, 19) });
+        let found = client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": memory_uri },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        );
+        let found = found.as_array().unwrap();
+        found.iter().map(|action| action["title"].clone()).collect()
+    };
+    assert_eq!(
+        actions(&mut client),
+        [json!("Change to `RAM`"), json!("Add `RAN` to MEMORY")]
+    );
+    // Closed, it is read from disk again; then the file that includes it
+    // defines `RAN`, which needs no fix any more.
+    client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": memory_uri } }),
+    );
+    assert_eq!(client.diagnostics(&memory_uri), Vec::<Value>::new());
+    client.change(
+        &main_uri,
+        2,
+        "MEMORY { RAN : ORIGIN = 1K, LENGTH = 1K }\nINCLUDE memory.ld\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+    assert_eq!(actions(&mut client), Vec::<Value>::new());
+}
+
+#[test]
 fn position_encoding_is_negotiated() {
     // Comments with `ğ` (2 bytes, 1 UTF-16 unit) and `🙂` (4 bytes, 2 units)
     // before a region and a diagnostic on the same lines.
@@ -537,6 +679,173 @@ SECTIONS
     .data : { *(.data) } >
 }
 ";
+
+#[test]
+fn code_action_round_trip() {
+    // A CRLF file with non-ASCII text before the misspelled name, on its
+    // line.
+    let text =
+        "MEMORY { RAM : o = 0, l = 1 }\r\nSECTIONS\r\n{\r\n    /* ğ🙂 */ .t : {} >RAN\r\n}\r\n";
+    // The width of `/* ğ🙂 */ ` in each encoding.
+    for (encodings, comment) in [(json!(null), 10), (json!(["utf-8"]), 13)] {
+        let (mut client, result) = Client::start(json!({
+            "general": { "positionEncodings": encodings }
+        }));
+        assert_eq!(
+            result["capabilities"]["codeActionProvider"],
+            json!({ "codeActionKinds": ["quickfix"] })
+        );
+        client.open(URI, text);
+        let diagnostics = client.diagnostics(URI);
+        let start = 4 + comment + ".t : {} >".len() as u32;
+        let range = json!({ "start": position(3, start), "end": position(3, start + 3) });
+        let params = |only: Value| {
+            json!({
+                "textDocument": { "uri": URI },
+                "range": { "start": position(3, start), "end": position(3, start) },
+                "context": { "diagnostics": [], "only": only }
+            })
+        };
+        let actions = client.request("textDocument/codeAction", params(json!(null)));
+        // The space before the `}` of MEMORY.
+        let before_brace = json!({ "start": position(0, 27), "end": position(0, 28) });
+        assert_eq!(
+            actions,
+            json!([
+                {
+                    "title": "Change to `RAM`",
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostics[0]],
+                    "edit": { "changes": { URI: [{ "range": range, "newText": "RAM" }] } }
+                },
+                {
+                    "title": "Add `RAN` to MEMORY",
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostics[0]],
+                    "edit": { "changes": { URI: [{
+                        "range": before_brace,
+                        "newText": "\r\n    RAN : ORIGIN = 0, LENGTH = 0\r\n"
+                    }] } }
+                }
+            ])
+        );
+        // A client that asks for other kinds of action gets none.
+        let actions = client.request("textDocument/codeAction", params(json!(["refactor"])));
+        assert_eq!(actions, json!([]));
+    }
+}
+
+#[test]
+fn code_action_adds_a_region_to_the_memory_file_in_the_workspace() {
+    let dir = test_dir("code_action_adds_a_region_to_the_memory_file_in_the_workspace");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let main = project.join("main.ld");
+    let memory = project.join("memory.ld");
+    // A CRLF file, read from disk.
+    fs::write(
+        &memory,
+        "MEMORY\r\n{\r\n    RAM : ORIGIN = 0, LENGTH = 1K\r\n}\r\n",
+    )
+    .unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let text = "INCLUDE memory.ld\nSECTIONS\n{\n    .t : { *(.t) } >CCM\n}\n";
+    let actions = |workspace: Value| {
+        let mut params = json!({ "processId": null, "capabilities": {} });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(workspace.as_object().unwrap().clone());
+        let (mut client, _) = Client::initialize_with(Client::spawn(&[]), params);
+        client.open(&main_uri, text);
+        client.diagnostics(&main_uri);
+        let cursor = json!({ "start": position(3, 20), "end": position(3, 20) });
+        client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        )
+    };
+    let folder = |path: &Path| json!([{ "uri": file_uri(path), "name": "project" }]);
+    // The edit is keyed by the URI of the file it edits.
+    let found = actions(json!({ "rootUri": null, "workspaceFolders": folder(&project) }));
+    let [action] = found.as_array().unwrap().as_slice() else {
+        panic!("one action expected: {found}");
+    };
+    assert_eq!(action["title"], "Add `CCM` to MEMORY");
+    let at = json!({ "start": position(3, 0), "end": position(3, 0) });
+    assert_eq!(
+        action["edit"],
+        json!({ "changes": {
+            memory_uri: [{ "range": at, "newText": "    CCM : ORIGIN = 0, LENGTH = 0\r\n" }]
+        } })
+    );
+    // A root given by a client without workspace folders counts too.
+    let found = actions(json!({ "rootUri": file_uri(&project) }));
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    // The memory file is outside the workspace.
+    let found = actions(json!({ "rootUri": file_uri(&dir.join("other")) }));
+    assert_eq!(found, json!([]));
+    let found = actions(json!({ "workspaceFolders": folder(&dir.join("other")) }));
+    assert_eq!(found, json!([]));
+}
+
+#[test]
+fn document_link_and_highlight() {
+    let dir = test_dir("document_link_and_highlight");
+    let memory = dir.join("memory map.ld");
+    let text = "INCLUDE \"memory map.ld\"\r\nINCLUDE missing.ld\r\n\
+        SECTIONS\r\n{\r\n    /* ğ */ .t : {} >RAM\r\n}\r\nx = ORIGIN(RAM);\r\n";
+    fs::write(&memory, "MEMORY { RAM : o = 0, l = 1 }\r\n").unwrap();
+    let uri = file_uri(&dir.join("main.ld"));
+    let (mut client, result) = Client::start(json!({}));
+    let capabilities = &result["capabilities"];
+    assert_eq!(
+        capabilities["documentLinkProvider"],
+        json!({ "resolveProvider": false })
+    );
+    assert_eq!(capabilities["documentHighlightProvider"], json!(true));
+    client.open(&uri, text);
+
+    let span =
+        |line, start, end| json!({ "start": position(line, start), "end": position(line, end) });
+    let links = client.request(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": uri } }),
+    );
+    // The path inside the quotes, and no link for the file not found.
+    // The server writes the space of the file name as `%20`.
+    assert_eq!(
+        links,
+        json!([{
+            "range": span(0, 9, 22),
+            "target": file_uri(&memory).replace(' ', "%20")
+        }])
+    );
+
+    // `/* ğ */ .t : {} >` is 17 UTF-16 units after the indentation.
+    let highlights = client.request("textDocument/documentHighlight", at(&uri, 4, 22));
+    assert_eq!(
+        highlights,
+        json!([
+            { "range": span(4, 21, 24), "kind": 2 },
+            { "range": span(6, 11, 14), "kind": 2 },
+        ])
+    );
+    // In the file that defines the name, it is a write. The included file
+    // is answered for without being opened.
+    let highlights = client.request(
+        "textDocument/documentHighlight",
+        at(&file_uri(&memory).replace(' ', "%20"), 0, 10),
+    );
+    assert_eq!(highlights, json!([{ "range": span(0, 9, 12), "kind": 3 }]));
+    // On a keyword there is nothing.
+    let highlights = client.request("textDocument/documentHighlight", at(&uri, 2, 2));
+    assert_eq!(highlights, json!([]));
+}
 
 #[test]
 fn completion_roundtrip() {
@@ -613,6 +922,35 @@ fn completion_replaces_the_dot_typed_so_far() {
 }
 
 #[test]
+fn completion_replaces_the_name_as_ld_reads_it() {
+    // `ğ` is one UTF-16 unit and `🙂` two, both before the cursor on its
+    // line; the lines end in CRLF.
+    let text = "MEMORY { RAM-2 : ORIGIN = 0, LENGTH = 1 }\r\n\
+                SECTIONS {\r\n\
+                /* ğ🙂 */ .t : { } >RAM-\r\n\
+                .u : { build/ }\r\n\
+                }\r\n";
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, text);
+    for (line, typed, end, label) in [(2, 20, 24, "RAM-2"), (3, 7, 13, "KEEP")] {
+        let completion = client.request("textDocument/completion", at(URI, line, end));
+        let items = completion.get("items").unwrap_or(&completion);
+        let items = items.as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["label"] == label),
+            "no {label:?} in {completion}"
+        );
+        for item in items {
+            assert_eq!(
+                item["textEdit"]["range"],
+                json!({ "start": position(line, typed), "end": position(line, end) }),
+                "{item}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hover_roundtrip() {
     let text = "SECTIONS\n{\n    .vectors : { KEEP(*(.vectors)) }\n}\n";
     let (mut client, _) = Client::start(json!({}));
@@ -632,7 +970,7 @@ fn hover_roundtrip() {
 
 #[test]
 fn formatting_roundtrip() {
-    let text = "SECTIONS{\n.text:{*(.text)}\n}\n";
+    let text = "SECTIONS{\n.text :{*(.text)}\n}\n";
     let (mut client, _) = Client::start(json!({}));
     client.open(URI, text);
     let options = json!({ "tabSize": 4, "insertSpaces": true });
@@ -644,7 +982,7 @@ fn formatting_roundtrip() {
         edits,
         json!([{
             "range": { "start": position(0, 0), "end": position(3, 0) },
-            "newText": "SECTIONS {\n    .text: {\n        *(.text)\n    }\n}\n"
+            "newText": "SECTIONS {\n    .text : {\n        *(.text)\n    }\n}\n"
         }])
     );
     // Formatted text needs no edits.
@@ -834,6 +1172,48 @@ fn long_operator_chain_on_the_server_thread() {
     let references = client.request("textDocument/references", params);
     assert_eq!(references.as_array().unwrap().len(), 2);
     assert_eq!(client.logged_errors(), Vec::<Value>::new());
+}
+
+#[test]
+fn deep_nesting_on_the_analysis_thread() {
+    // 5 000 levels of parentheses, the deepest nesting the parser takes
+    // (GNU ld 2.42 links it). The tree nests as deep, and the parser and
+    // the features recurse through it on the thread the server runs them
+    // on, whose stack must take that in this (debug) build, whatever the
+    // stack of the main thread.
+    let Some(client) = Client::spawn_with_small_main_stack() else {
+        return;
+    };
+    let (mut client, _) = Client::initialize(client, json!({}));
+    let depth = 5_000;
+    let text = format!(
+        "x = {}1{};\ny = x;\nSECTIONS {{\n    .text : {{\n        *(.text)\n    }}\n}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    client.open(URI, &text);
+    assert_eq!(client.diagnostics(URI), Vec::<Value>::new());
+    let document = json!({ "textDocument": { "uri": URI } });
+    // The value of `x`, and the innermost number.
+    let hover = client.request("textDocument/hover", at(URI, 1, 4));
+    let value = hover["contents"]["value"].as_str().unwrap();
+    assert!(value.contains("= 0x1"), "{value}");
+    let innermost = 4 + depth as u32;
+    let hover = client.request("textDocument/hover", at(URI, 0, innermost));
+    assert_eq!(hover["contents"]["value"], "= 0x1", "{hover}");
+    let tokens = client.request("textDocument/semanticTokens/full", document.clone());
+    assert!(!tokens["data"].as_array().unwrap().is_empty());
+    let edits = client.request("textDocument/formatting", {
+        let mut params = document.clone();
+        params["options"] = json!({ "tabSize": 4, "insertSpaces": true });
+        params
+    });
+    assert_eq!(edits, json!([]));
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
+    let response = client.response("shutdown", Value::Null);
+    assert!(response.get("error").is_none(), "{response}");
+    client.notify("exit", Value::Null);
+    assert_eq!(client.wait_for_exit().code(), Some(0));
 }
 
 #[test]

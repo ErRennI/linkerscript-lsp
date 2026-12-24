@@ -15,6 +15,8 @@
 //! `variable` (symbols), `number`, `string`, `comment` and `operator`, and
 //! the custom types `region`, `section` and `phdr`.
 
+use std::collections::HashMap;
+
 use analysis::{CompletionKind, Severity, SymbolKind, TextRange, TokenType};
 use tower_lsp_server::ls_types as lsp;
 
@@ -35,6 +37,51 @@ pub fn diagnostic(index: &LineIndex, diagnostic: analysis::Diagnostic) -> lsp::D
         source: Some(DIAGNOSTIC_SOURCE.to_string()),
         message: diagnostic.message,
         ..lsp::Diagnostic::default()
+    }
+}
+
+/// The quick fix `action`, which fixes `diagnostic`, with its edits as
+/// `changes`.
+pub fn code_action(
+    action: analysis::CodeAction,
+    diagnostic: lsp::Diagnostic,
+    changes: HashMap<lsp::Uri, Vec<lsp::TextEdit>>,
+) -> lsp::CodeAction {
+    lsp::CodeAction {
+        title: action.title,
+        kind: Some(lsp::CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diagnostic]),
+        edit: Some(lsp::WorkspaceEdit {
+            changes: Some(changes),
+            ..lsp::WorkspaceEdit::default()
+        }),
+        ..lsp::CodeAction::default()
+    }
+}
+
+/// A link over `range` to the file at `target`.
+pub fn document_link(index: &LineIndex, range: TextRange, target: lsp::Uri) -> lsp::DocumentLink {
+    lsp::DocumentLink {
+        range: index.range(range),
+        target: Some(target),
+        tooltip: None,
+        data: None,
+    }
+}
+
+/// A highlight over `range`: of a definition if `write`, else of a use.
+pub fn document_highlight(
+    index: &LineIndex,
+    range: TextRange,
+    write: bool,
+) -> lsp::DocumentHighlight {
+    lsp::DocumentHighlight {
+        range: index.range(range),
+        kind: Some(if write {
+            lsp::DocumentHighlightKind::WRITE
+        } else {
+            lsp::DocumentHighlightKind::READ
+        }),
     }
 }
 

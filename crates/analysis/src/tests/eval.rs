@@ -42,13 +42,21 @@ fn numbers() {
     assert_eq!(parse_number("0"), Some(0));
     assert_eq!(parse_number("00"), Some(0));
     assert_eq!(parse_number("123"), Some(123));
+    // Forms GNU ld 2.42 reads as numbers in expressions (checked with nm).
+    assert_eq!(parse_number("Fh"), Some(15));
+    assert_eq!(parse_number("ABh"), Some(0xab));
+    assert_eq!(parse_number("ABX"), Some(0xab));
+    assert_eq!(parse_number("Dh"), Some(13));
+    assert_eq!(parse_number("$1f"), Some(0x1f));
+    assert_eq!(parse_number("$1fK"), Some(0x7c00));
+    assert_eq!(parse_number("$AB"), Some(0xab));
 }
 
 #[test]
 fn invalid_numbers() {
     for text in [
-        "", "0x", "08", "09", "0b101", "1_000", "8o", "2b", "1Fhk", "Fh", "K", "0xGG", "10hK",
-        "-1", "1.5", "0x1h", "0x1x", "1FxK",
+        "", "0x", "08", "09", "0b101", "1_000", "8o", "2b", "1Fhk", "K", "0xGG", "10hK", "-1",
+        "1.5", "0x1h", "0x1x", "1FxK", "$", "$g", "$1fh", "bad", "Gh", "h",
     ] {
         assert_eq!(parse_number(text), None, "{text:?}");
     }
@@ -111,6 +119,18 @@ fn glued_names_and_command_keywords() {
 }
 
 #[test]
+fn glued_slash_and_tilde_are_part_of_names() {
+    // GNU ld 2.42 reads `y/2` and `a~b` as symbols: undefined, or with the
+    // values nm lists for `__r` when they are defined.
+    assert_eq!(ev("y = 8;", "y/2"), None);
+    assert_eq!(ev("y = 8;", "y / 2"), Some(4));
+    assert_eq!(ev("y = 8; \"y/2\" = 4;", "y/2"), Some(4));
+    assert_eq!(ev("y/2 = 6;", "y/2 + 1"), Some(7));
+    assert_eq!(ev("a = 1; b = 2; \"a~b\" = 5;", "a~b"), Some(5));
+    assert_eq!(ev("\"./2\" = 3;", "./2"), Some(3));
+}
+
+#[test]
 fn origin_plus_length() {
     assert_eq!(ev(RAM, "ORIGIN(RAM) + LENGTH(RAM)"), Some(0x2002_0000));
 }
@@ -166,19 +186,43 @@ fn region_bounds_from_other_symbols() {
 }
 
 #[test]
-fn overflow_is_none() {
+fn eval_wraps_like_ld() {
+    // The values GNU ld 2.42 assigns (checked with nm on a linked probe):
+    // 64-bit arithmetic that wraps, shift counts masked to their low six
+    // bits (the x86-64 `shl`/`shr` behaviour).
+    let neg = |v: i64| Some(v as u64);
+    assert_eq!(ev("", "-1 + 5"), Some(4));
+    assert_eq!(ev("", "(0-1)/2"), Some(0));
+    assert_eq!(ev("", "0 - 1"), Some(u64::MAX));
+    assert_eq!(ev("", "3 - 5"), neg(-2));
+    assert_eq!(ev("", "-7/2"), neg(-3));
+    assert_eq!(ev("", "-7 % 3"), neg(-1));
+    assert_eq!(ev("", "~0"), Some(u64::MAX));
+    assert_eq!(ev("", "0xffffffffffffffff + 1"), Some(0));
+    assert_eq!(ev("", "0x8000000000000000 * 2"), Some(0));
+    assert_eq!(ev("", "0xFFFFFFFFFFFFFFFF * 2"), neg(-2));
+    assert_eq!(ev("", "0x8000000000000000 << 1"), Some(0));
+    assert_eq!(ev("", "3 << 62"), Some(0xc000_0000_0000_0000));
+    assert_eq!(ev("", "1 << 64"), Some(1));
+    assert_eq!(ev("", "1 << 65"), Some(2));
+    assert_eq!(ev("", "1 << 100"), Some(1 << 36));
+    assert_eq!(ev("", "1 << 0x100000000"), Some(1));
+    assert_eq!(ev("", "0x8000000000000000 >> 63"), Some(1));
+    assert_eq!(ev("", "0x8000000000000000 >> 64"), Some(1 << 63));
+    assert_eq!(ev("", "0x8000000000000000 >> 65"), Some(1 << 62));
+    assert_eq!(ev("", "1 >> 64"), Some(1));
+    assert_eq!(ev("", "-1 >> 1"), Some(i64::MAX as u64));
+    assert_eq!(
+        ev("", "0x8000000000000000 / 2"),
+        Some(0xc000_0000_0000_0000)
+    );
+    // Comparisons are unsigned.
+    assert_eq!(ev("", "-1 > 0"), Some(1));
+    assert_eq!(ev("", "-1 < 0"), Some(0));
+    assert_eq!(ev("", "-1 >= 0"), Some(1));
+    assert_eq!(ev("", "-1 <= 0"), Some(0));
     let src = "MEMORY { R : ORIGIN = 0xFFFFFFFFFFFFFFFF, LENGTH = 1 }\n";
-    assert_eq!(ev(src, "ORIGIN(R) + LENGTH(R)"), None);
-    assert_eq!(ev("", "0xFFFFFFFFFFFFFFFF * 2"), None);
-    assert_eq!(ev("", "1 << 64"), None);
-    assert_eq!(ev("", "0x8000000000000000 << 1"), None);
-    assert_eq!(ev("", "1 >> 64"), None);
-}
-
-#[test]
-fn subtraction_underflow_is_none() {
-    assert_eq!(ev("", "5 - 3"), Some(2));
-    assert_eq!(ev("", "3 - 5"), None);
+    assert_eq!(ev(src, "ORIGIN(R) + LENGTH(R)"), Some(0));
 }
 
 #[test]
@@ -202,8 +246,10 @@ fn division_is_signed() {
     assert_eq!(ev("", "-7 % -3"), neg(-1));
     assert_eq!(ev("", "-8 >> 1"), Some(0x7fff_ffff_ffff_fffc));
     assert_eq!(ev("", "-1 < 1"), Some(0));
-    // ld crashes on this one.
-    assert_eq!(ev("", "0x8000000000000000 / -1"), None);
+    // ld itself crashes on these (SIGFPE); the wrapped values keep the
+    // evaluator from panicking.
+    assert_eq!(ev("", "-0x8000000000000000 / -1"), Some(1 << 63));
+    assert_eq!(ev("", "-0x8000000000000000 % -1"), Some(0));
 }
 
 #[test]
@@ -292,9 +338,10 @@ fn functions() {
     assert_eq!(ev("", "LOG2CEIL(0)"), Some(0));
     assert_eq!(ev("", "ALIGN(0x1001, 0x1000)"), Some(0x2000));
     assert_eq!(ev("", "ALIGN(0x1000, 0x1000)"), Some(0x1000));
-    assert_eq!(ev("", "ALIGN(5, 0)"), None);
+    // nm on ld 2.42: ALIGN(5, 0) is 5 and the sum wraps.
+    assert_eq!(ev("", "ALIGN(5, 0)"), Some(5));
     assert_eq!(ev("", "ALIGN(0x1000)"), None);
-    assert_eq!(ev("", "ALIGN(0xFFFFFFFFFFFFFFFF, 16)"), None);
+    assert_eq!(ev("", "ALIGN(0xFFFFFFFFFFFFFFFF, 16)"), Some(0));
 }
 
 #[test]

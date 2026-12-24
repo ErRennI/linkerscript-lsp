@@ -1,6 +1,10 @@
 //! `MEMORY { name (attrs) : ORIGIN = expr, LENGTH = expr ... }`.
 
-use super::{at_command_start, expr, include_cmd, script_name};
+use super::{
+    at_command_start, expr, glued_name_error, include_cmd, keyword_as_name, ld_script_name_len,
+    number_as_name, script_name, script_name_len, skip_what_script_skips, SCRIPT_KEYWORDS,
+};
+use crate::lexer::LexMode;
 use crate::parser::Parser;
 use crate::SyntaxKind::{self, *};
 
@@ -23,6 +27,11 @@ pub(super) fn block(p: &mut Parser) {
 pub(super) fn items(p: &mut Parser) {
     let mut after_item = false;
     loop {
+        let before = p.progress();
+        if skip_what_script_skips(p) {
+            p.ensure_progress(before);
+            continue;
+        }
         after_item = match p.current() {
             R_CURLY | EOF => break,
             COMMA if after_item => {
@@ -30,7 +39,7 @@ pub(super) fn items(p: &mut Parser) {
                 false
             }
             IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => {
-                include_cmd(p);
+                include_cmd(p, LexMode::Script);
                 true
             }
             IDENT if p.nth(1) == COLON || !at_command_start(p) => {
@@ -41,29 +50,54 @@ pub(super) fn items(p: &mut Parser) {
                 region(p);
                 true
             }
+            NUMBER if number_as_name(p) => {
+                region(p);
+                true
+            }
             IDENT => break,
             _ => {
                 p.err_and_bump("expected a memory region");
                 false
             }
         };
+        p.ensure_progress(before);
     }
 }
 
+/// `name [(attrs)] : ORIGIN = expr [,] LENGTH = expr`. GNU ld reads the
+/// name on through `:` and `=` (see [`super::LD_SCRIPT_NAME_TOKENS`]), so
+/// that `R1: : ...` is the region `R1:`; where no `:` or attributes follow
+/// that name, as in `R1: ORIGIN = 0`, it stops with a syntax error, which
+/// is reported, and the region is read as meant.
 fn region(p: &mut Parser) {
     let m = p.start();
     let name = p.start();
+    let mut glued = false;
+    keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
-        script_name(p);
+        let ld = ld_script_name_len(p, 0);
+        let short = script_name_len(p, 0);
+        if ld > short && !matches!(p.nth(ld), COLON | L_PAREN) {
+            glued_name_error(p, ld, short, "a memory region");
+            glued = true;
+            script_name(p);
+        } else {
+            for _ in 0..ld {
+                p.bump_any();
+            }
+        }
     }
     name.complete(p, NAME);
+    skip_what_script_skips(p);
     if p.at(L_PAREN) {
         attrs(p);
+        skip_what_script_skips(p);
     }
     p.expect(COLON);
-    spec(p, ORIGIN_KW, LENGTH_KW, ORIGIN_SPEC, "`ORIGIN`");
+    // The specs are part of the name ld read in `R1:o=0,l=1`: one error.
+    spec(p, ORIGIN_KW, LENGTH_KW, ORIGIN_SPEC, "`ORIGIN`", !glued);
     p.eat(COMMA);
-    spec(p, LENGTH_KW, ORIGIN_KW, LENGTH_SPEC, "`LENGTH`");
+    spec(p, LENGTH_KW, ORIGIN_KW, LENGTH_SPEC, "`LENGTH`", !glued);
     m.complete(p, MEMORY_REGION);
 }
 
@@ -73,6 +107,9 @@ fn attrs(p: &mut Parser) {
     p.bump(L_PAREN);
     let mut any = false;
     loop {
+        if skip_what_script_skips(p) {
+            continue;
+        }
         match p.current() {
             R_PAREN | EOF | R_CURLY | L_CURLY | SEMICOLON | COLON => break,
             BANG => p.bump(BANG),
@@ -92,12 +129,32 @@ fn attrs(p: &mut Parser) {
 
 /// `keyword = expr`, where the keyword is one of `names`. A missing keyword
 /// is reported; a wrong one (not in `other`) is consumed with an error when
-/// an `=` follows.
-fn spec(p: &mut Parser, names: &[&str], other: &[&str], kind: SyntaxKind, what: &str) {
+/// an `=` follows. GNU ld reads `ORIGIN=0` as one name and stops with a
+/// syntax error; that is reported if `glued_errors`.
+fn spec(
+    p: &mut Parser,
+    names: &[&str],
+    other: &[&str],
+    kind: SyntaxKind,
+    what: &str,
+    glued_errors: bool,
+) {
     let is_kw = |p: &Parser, names: &[&str]| p.at(IDENT) && names.contains(&p.current_text());
     if !is_kw(p, names) && (is_kw(p, other) || p.nth(1) != EQ || !p.at(IDENT)) {
         p.error(&format!("expected {what}"));
         return;
+    }
+    if glued_errors && p.nth(1) == EQ && p.nth_joined(1) {
+        let len = ld_script_name_len(p, 0);
+        let name = p.next_text(len);
+        let keyword = p.current_text();
+        p.error_at_next(
+            len,
+            &format!(
+                "ld reads `{name}` as one name, not as `{keyword} =`, and stops with a syntax \
+                 error; write spaces around `=`"
+            ),
+        );
     }
     let m = p.start();
     if is_kw(p, names) {

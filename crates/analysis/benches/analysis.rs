@@ -1,23 +1,26 @@
-//! Benchmarks of the analysis of a large script and of edits in typical
-//! ones.
+//! Benchmarks of the analysis of a large script, of edits in typical ones,
+//! and of inputs that nest deep or chain long.
 //!
-//! Run with `cargo bench -p analysis`; pass a name to run one, as in
-//! `cargo bench -p analysis -- edit/stm32f4`.
+//! Run with `cargo bench -p analysis --bench analysis`; pass a name to run
+//! one, as in `cargo bench -p analysis --bench analysis -- edit/stm32f4`.
 
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use analysis::{completions, diagnostics, Analysis, FileId, TextSize};
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use analysis::{
+    code_actions, completions, diagnostics, format, Analysis, FileId, TextRange, TextSize,
+    ANALYSIS_STACK_SIZE,
+};
+use criterion::{criterion_group, BatchSize, Criterion};
 
 #[path = "../tests/perf_inputs/mod.rs"]
 #[allow(dead_code)]
 mod perf_inputs;
 
 use perf_inputs::{
-    chain_file_name, cortex_m_rt_edit, generate_include_chain, generate_large_script, stm32f4_edit,
-    TypingEdit, CORTEX_M_MEMORY,
+    chain_file_name, cortex_m_rt_edit, deep_parens, defined_chain, generate_include_chain,
+    generate_large_script, plus_chain, stm32f4_edit, ternary_chain, TypingEdit, CORTEX_M_MEMORY,
 };
 
 /// Sets `generate_large_script(lines)` as `/bench/main.ld` and an include
@@ -132,13 +135,72 @@ fn unrelated_edit(c: &mut Criterion) {
     });
 }
 
+/// Formatting the 50 000-line script (1.4 MB).
+fn format_large(c: &mut Criterion) {
+    let mut an = Analysis::default();
+    let main = load_generated(&mut an, 50_000, 4)[0];
+    c.bench_function("format/50k_lines", |b| {
+        b.iter(|| black_box(format(&an, main).map_or(0, |text| text.len())))
+    });
+}
+
+/// The quick fixes at a misspelled memory region in the middle of the
+/// 50 000-line script, as a server finds them: the diagnostics of the file
+/// and the fixes of those at the cursor, each checked by parsing the text
+/// it makes.
+fn code_actions_large(c: &mut Criterion) {
+    let mut text = generate_large_script(50_000);
+    let middle = text.len() / 2;
+    let at = middle + text[middle..].find(">FLASH").expect("a region use");
+    text.replace_range(at..at + ">FLASH".len(), ">FLASj");
+    let mut an = Analysis::default();
+    let main = an.set_file("/bench/main.ld".into(), text);
+    for (name, text) in generate_include_chain(4) {
+        an.set_file(PathBuf::from("/bench").join(name), text);
+    }
+    let cursor = TextRange::empty(TextSize::try_from(at + 2).expect("offset fits"));
+    assert!(!code_actions(&an, main, cursor).is_empty());
+    c.bench_function("code_actions/50k_lines", |b| {
+        b.iter(|| black_box(code_actions(&an, main, cursor).len()))
+    });
+}
+
+/// Inputs that nest as deep as the parser takes or chain long, each within
+/// what GNU ld 2.42 parses (it takes up to 2 497 `?:` links). Each is
+/// edited: `set_file`, then the diagnostics, with `format` too where the
+/// third field says so (an editor that formats on save).
+fn pathological(c: &mut Criterion) {
+    let inputs = [
+        ("deep_parens_4900", deep_parens(4_900), false),
+        ("ternary_chain_2000", ternary_chain(2_000), true),
+        ("defined_chain_1000", defined_chain(1_000), false),
+        ("plus_chain_5000", plus_chain(5_000), false),
+    ];
+    let mut group = c.benchmark_group("pathological");
+    for (name, text, formats) in inputs {
+        let mut an = Analysis::default();
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let file = an.set_file("/bench/long.ld".into(), text.clone());
+                let formatted = if formats {
+                    format(&an, file).map_or(0, |text| text.len())
+                } else {
+                    0
+                };
+                black_box(diagnostics(&an, file).len() + formatted)
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = large;
     config = Criterion::default()
         .sample_size(10)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3));
-    targets = diagnostics_large, unrelated_edit
+    targets = diagnostics_large, unrelated_edit, format_large, code_actions_large, pathological
 }
 criterion_group! {
     name = edits;
@@ -147,4 +209,18 @@ criterion_group! {
         .measurement_time(Duration::from_secs(3));
     targets = edit_typical, chain_edit
 }
-criterion_main!(large, edits);
+
+/// The benchmarks, on a thread with the stack the server gives the
+/// analysis: the deepest inputs need more than a main thread has.
+fn main() {
+    std::thread::Builder::new()
+        .stack_size(ANALYSIS_STACK_SIZE)
+        .spawn(|| {
+            large();
+            edits();
+            Criterion::default().configure_from_args().final_summary();
+        })
+        .expect("spawn the benchmark thread")
+        .join()
+        .expect("the benchmarks ran");
+}

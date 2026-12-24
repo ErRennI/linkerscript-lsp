@@ -21,9 +21,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use syntax::ast::{AstNode, IncludeCmd, Name};
-use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
+use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange};
 
 use crate::model::command_args;
+use crate::tree::{first_token_text, kind_of, nodes_where};
 use crate::FileId;
 
 #[derive(Default)]
@@ -111,18 +112,10 @@ impl File {
     /// that block by a script that is not open; a half-typed script such as
     /// `SECTIONS` or `SE` is not.
     fn standalone_kind(&mut self) -> FragmentKind {
-        use FragmentKind::*;
-        let script = self.parse_as(Script);
-        if script.errors().is_empty() || starts_with_command(&script.syntax_node()) {
-            return Script;
-        }
-        [MemoryBody, SectionsBody, OutputSectionBody]
+        STANDALONE_KINDS
             .into_iter()
-            .find(|&kind| {
-                let parse = self.parse_as(kind);
-                parse.errors().is_empty() && holds_block_content(&parse.syntax_node(), kind)
-            })
-            .unwrap_or(Script)
+            .find(|&kind| read_standalone_as(self.parse_as(kind), kind))
+            .unwrap_or(FragmentKind::Script)
     }
 
     /// The tree of the file parsed as `kind`; one other than `self.kind`
@@ -142,7 +135,7 @@ impl File {
         let dir = parent_dir(path);
         self.includes.clear();
         self.search_dirs.clear();
-        for node in self.parse.syntax_node().descendants() {
+        for node in include_and_search_dir_commands(&self.parse.syntax_node()) {
             if let Some(cmd) = IncludeCmd::cast(node.clone()) {
                 if let Some(name) = cmd.syntax().children().find_map(Name::cast) {
                     self.includes.push(Include {
@@ -158,6 +151,54 @@ impl File {
             }
         }
     }
+}
+
+/// The kinds a file that no `INCLUDE` names may be parsed as, in the order
+/// they are tried (see `File::standalone_kind`).
+const STANDALONE_KINDS: [FragmentKind; 4] = [
+    FragmentKind::Script,
+    FragmentKind::MemoryBody,
+    FragmentKind::SectionsBody,
+    FragmentKind::OutputSectionBody,
+];
+
+/// Whether a file that no `INCLUDE` names, whose tree as `kind` is
+/// `parse`, is parsed as `kind`, the kinds before it in
+/// [`STANDALONE_KINDS`] aside: as a script, if it has no syntax errors as
+/// one or starts with a top-level command; as the inside of a block, if it
+/// has none so and holds something found only there.
+fn read_standalone_as(parse: &Parse, kind: FragmentKind) -> bool {
+    if kind == FragmentKind::Script {
+        parse.errors().is_empty() || starts_with_command(&parse.syntax_node())
+    } else {
+        parse.errors().is_empty() && holds_block_content(parse, kind)
+    }
+}
+
+/// The tree of `text` as a file that no `INCLUDE` names is parsed (see
+/// `File::standalone_kind`).
+pub(crate) fn standalone_parse(text: &str) -> Parse {
+    let script = syntax::parse_fragment(text, FragmentKind::Script);
+    if read_standalone_as(&script, FragmentKind::Script) {
+        return script;
+    }
+    STANDALONE_KINDS[1..]
+        .iter()
+        .map(|&kind| (kind, syntax::parse_fragment(text, kind)))
+        .find(|(kind, parse)| read_standalone_as(parse, *kind))
+        .map_or(script, |(_, parse)| parse)
+}
+
+/// The `INCLUDE` commands and the `SEARCH_DIR` commands (`COMMAND` nodes
+/// whose first token is `SEARCH_DIR`) of the tree `root`, in preorder,
+/// `root` included, found in the green tree (see [`nodes_where`]). Both
+/// hold their keyword, so none is empty.
+pub(crate) fn include_and_search_dir_commands(root: &SyntaxNode) -> Vec<SyntaxNode> {
+    nodes_where(root, |node| match kind_of(node.kind()) {
+        SyntaxKind::INCLUDE_CMD => true,
+        SyntaxKind::COMMAND => first_token_text(node) == Some("SEARCH_DIR"),
+        _ => false,
+    })
 }
 
 /// Statements written the same at the top level, directly in `SECTIONS`
@@ -179,19 +220,28 @@ fn starts_with_command(root: &SyntaxNode) -> bool {
         })
 }
 
-/// Whether `root`, a file parsed as the inside of a block of `kind`, holds
+/// Whether `parse`, a file parsed as the inside of a block of `kind`, holds
 /// something found only there: a memory region; an output section or an
 /// `OVERLAY`; an input section description with its sections, `KEEP`, a
 /// data or `FILL` command, or a sorting keyword. A file name alone does
-/// not count, as any half-typed word reads as one.
-fn holds_block_content(root: &SyntaxNode, kind: FragmentKind) -> bool {
+/// not count, as any half-typed word reads as one, nor do the file names
+/// that GNU ld reads where an assignment such as `x=ALIGN(4);` was meant.
+fn holds_block_content(parse: &Parse, kind: FragmentKind) -> bool {
     use SyntaxKind::*;
-    root.descendants().any(|node| match kind {
+    let misread = |node: &SyntaxNode| {
+        parse
+            .assignments_read_as_files()
+            .iter()
+            .any(|run| run.contains_range(node.text_range()))
+    };
+    parse.syntax_node().descendants().any(|node| match kind {
         FragmentKind::Script => true,
         FragmentKind::MemoryBody => node.kind() == MEMORY_REGION,
         FragmentKind::SectionsBody => matches!(node.kind(), OUTPUT_SECTION | OVERLAY_CMD),
         FragmentKind::OutputSectionBody => match node.kind() {
-            INPUT_SECTION => node.children().any(|c| c.kind() == SECTION_PATTERN_LIST),
+            INPUT_SECTION => {
+                node.children().any(|c| c.kind() == SECTION_PATTERN_LIST) && !misread(&node)
+            }
             KEEP | DATA_CMD | FILL_CMD | SORT_SPEC => true,
             _ => false,
         },
@@ -370,12 +420,12 @@ impl Workspace {
     }
 
     /// The `INCLUDE`s of `id` that name a file found, in document order:
-    /// where the path of each starts, and the file.
-    pub(crate) fn resolved_includes(&self, id: FileId) -> Vec<(TextSize, FileId)> {
+    /// the range of the path of each, and the file.
+    pub(crate) fn resolved_includes(&self, id: FileId) -> Vec<(TextRange, FileId)> {
         self.file(id)
             .into_iter()
             .flat_map(|f| &f.includes)
-            .filter_map(|i| Some((i.range.start(), i.target?)))
+            .filter_map(|i| Some((i.range, i.target?)))
             .collect()
     }
 

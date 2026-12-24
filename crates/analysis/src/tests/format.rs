@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use expect_test::{expect, Expect};
 use syntax::{lex, parse_fragment, FragmentKind, NodeOrToken, SyntaxKind, WalkEvent};
 
-use crate::test_utils::{corpus, fixture, multi_fixture};
+use crate::test_utils::{corpus, fixture, multi_fixture, Ld};
 use crate::{format, Analysis, FileId};
+
+/// The object that scripts are linked with, where GNU ld runs.
+const OBJECT: &str = ".text\n.globl _start\n_start: nop\n.data\n.long 1\n";
 
 /// The kind and text of each token of `text` that is not trivia.
 fn tokens(text: &str) -> Vec<(SyntaxKind, &str)> {
@@ -187,11 +190,11 @@ fn format_keeps_hash_comments_ending_their_lines() {
                 3;
             SECTIONS # sections
                 {
-                .text : {
-                    *(.te #xt
-                        )
-                } # end
-            }
+                    .text : {
+                        *(.te #xt
+                            )
+                    } # end
+                }
         "#]],
     );
 }
@@ -327,11 +330,13 @@ fn format_expressions_and_attributes() {
 #[test]
 fn format_keeps_globs_apart_from_comments() {
     // `/*` written right after a name, `*`, `?` or `]` is part of a file
-    // name pattern; after anything else it opens a comment.
+    // name pattern; in an expression, after a number or a bracket, it opens
+    // a comment. (Right after a name in an expression, GNU ld 2.42 reads
+    // the `/` as part of the name and rejects `x = a/* c */;`.)
     check(
         "SECTIONS {\n\
          \x20 .text : { foo.o/*c*/ *(.text) bar/*.o(.data) dir/*/x.o }\n\
-         \x20 x = a/* c */;\n\
+         \x20 x = 2/* c */;\n\
          \x20 y = (b)/*d*/;\n\
          }\n",
         expect![[r#"
@@ -342,8 +347,231 @@ fn format_keeps_globs_apart_from_comments() {
                     bar/*.o(.data)
                     dir/*/x.o
                 }
-                x = a /* c */;
+                x = 2 /* c */;
                 y = (b) /*d*/;
+            }
+        "#]],
+    );
+}
+
+/// Scripts with a comment written right after a name, formatted, and
+/// symbols whose values GNU ld 2.42 must give alike. ld reads the `/` of
+/// such a `/*` as part of the name: in a section body (its WILD state)
+/// the comment too, so that `x-1/*c*/` is a symbol there, and elsewhere a
+/// name ending in `/` and the invalid character `*`, a syntax error. With
+/// a space before the comment, ld reads a comment and links `x-1`; so the
+/// comment stays glued to the name, and so does a name after it.
+const COMMENTS_GLUED_TO_NAMES: &[(&str, &str, &[&str])] = &[
+    (
+        "SECTIONS { .t : { x-1/*c*/ = 1; *(.text) } }",
+        "SECTIONS {\n    .t : {\n        x-1/*c*/ = 1;\n        *(.text)\n    }\n}\n",
+        &["x-1/*c*/", "x-1"],
+    ),
+    (
+        "SECTIONS { .t : { x-1/*c*/y = 1; *(.text) } }",
+        "SECTIONS {\n    .t : {\n        x-1/*c*/y = 1;\n        *(.text)\n    }\n}\n",
+        &["x-1/*c*/y", "y"],
+    ),
+    ("x-1/*c*/ = 1;", "x-1/*c*/ = 1;\n", &["x-1"]),
+    (
+        "PROVIDE(x-1/*c*/ = 1);",
+        "PROVIDE(x-1/*c*/ = 1);\n",
+        &["x-1"],
+    ),
+    (
+        "SECTIONS { .text : { *(.text) } .data : { *(.data) } }\nNOCROSSREFS(.text/**/ .data)",
+        "SECTIONS {\n    .text : {\n        *(.text)\n    }\n    .data : {\n        *(.data)\n    }\n}\nNOCROSSREFS(.text/**/ .data)\n",
+        &[],
+    ),
+    (
+        "MEMORY { RAM-1/*c*/ : ORIGIN = 0x1000, LENGTH = 1M }",
+        "MEMORY {\n    RAM-1/*c*/ : ORIGIN = 0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "MEMORY { R1 (rwx/**/) : ORIGIN = 0x1000, LENGTH = 1M }",
+        "MEMORY {\n    R1 (rwx/**/) : ORIGIN = 0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "MEMORY { R1 : ORIGIN/**/=0x1000, LENGTH = 1M }",
+        "MEMORY {\n    R1 : ORIGIN/**/=0x1000, LENGTH = 1M\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .te-1/*c*/ : { *(.text) } }",
+        "SECTIONS {\n    .te-1/*c*/ : {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .te-1/*c*/x : { *(.text) } }",
+        "SECTIONS {\n    .te-1/*c*/x : {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { /DISCARD//*c*/ : { *(.data) } }",
+        "SECTIONS {\n    /DISCARD//*c*/ : {\n        *(.data)\n    }\n}\n",
+        &[],
+    ),
+    (
+        "SECTIONS { .t : AT/**/(0x100) { *(.text) } }",
+        "SECTIONS {\n    .t : AT/**/ (0x100) {\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    // In a section body the comment goes on with the name: `LONG/**/` is
+    // a file pattern there, not the keyword (and `KEEP/**/(*(.text))` a
+    // syntax error).
+    (
+        "SECTIONS { .t : { LONG/**/(1) *(.text) } }",
+        "SECTIONS {\n    .t : {\n        LONG/**/(1)\n        *(.text)\n    }\n}\n",
+        &[],
+    ),
+    // (`PT_LOAD/**/` and `FLAGS/**/(5)` are syntax errors for ld; after a
+    // quoted name or a `)` a comment opens.)
+    (
+        "PHDRS { text \"PT_LOAD\"/**/; }",
+        "PHDRS {\n    text \"PT_LOAD\" /**/;\n}\n",
+        &[],
+    ),
+    (
+        "PHDRS { text (PT_LOAD)/**/ FLAGS(5)/**/; }",
+        "PHDRS {\n    text (PT_LOAD) /**/ FLAGS(5) /**/;\n}\n",
+        &[],
+    ),
+    // After an expression's number or `)`, and after a section's `)`,
+    // ld reads a comment.
+    ("x = 1/*c*/;", "x = 1 /*c*/;\n", &["x"]),
+    (
+        "SECTIONS { .t : { *(.text)/*c*/ } } x = ADDR(.t)/*c*/;",
+        "SECTIONS {\n    .t : {\n        *(.text) /*c*/\n    }\n}\nx = ADDR(.t) /*c*/;\n",
+        &["x"],
+    ),
+];
+
+/// Formats each of `scripts` (the script, its formatted text, symbols),
+/// checking the formatted text, and links both with GNU ld where it runs:
+/// ld must reject both, or link both and give the symbols the same values.
+fn check_ld_reads_alike(test: &str, scripts: &[(&str, &str, &[&str])]) {
+    let ld = Ld::new(test, OBJECT);
+    for &(text, formatted, symbols) in scripts {
+        let (mut an, file, _) = fixture(text);
+        assert_eq!(format_checked(&mut an, file), formatted, "{text:?}");
+        let Some(ld) = &ld else { continue };
+        let script = |text: &str| [("s.ld".to_string(), text.to_string())];
+        match (ld.link(&script(text)), ld.link(&script(formatted))) {
+            (Ok(before), Ok(after)) => {
+                for &name in symbols {
+                    assert_eq!(
+                        before.symbol(name),
+                        after.symbol(name),
+                        "{text:?}: `{name}`"
+                    );
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (before, after) => panic!(
+                "{text:?}: ld links {} as written, {} formatted",
+                if before.is_ok() { "it" } else { "nothing" },
+                if after.is_ok() { "it" } else { "nothing" },
+            ),
+        }
+    }
+}
+
+#[test]
+fn format_keeps_comments_glued_to_names() {
+    check_ld_reads_alike("format-glued-comments", COMMENTS_GLUED_TO_NAMES);
+}
+
+#[test]
+fn format_keeps_spacing_ld_reads_in_section_addresses() {
+    // GNU ld reads the first word of the address of an output section
+    // before the rest, which it reads as an expression (as the lookahead
+    // of its parser), with the rules of names: `base-2`, `~b-2` and
+    // `$1000-2` are symbols there (and `base:` is a name, after which `:`
+    // is missing: a syntax error, which is reported, and no file with one is
+    // formatted). The address and `:` of `.t`, as written and formatted:
+    let addresses = [
+        ("base-2 :", "base-2 :"),
+        ("base+2 :", "base+2 :"),
+        ("~b-2 :", "~b-2 :"),
+        ("$1000-2 :", "$1000-2 :"),
+        ("base -2 :", "base - 2 :"),
+        // A number or an operator first is read alike either way.
+        ("0x1000-2 :", "0x1000 - 2 :"),
+        ("!base-2 :", "!base - 2 :"),
+        ("+0x10:", "+0x10 :"),
+    ];
+    const SYMBOLS: &str =
+        "\"base-2\" = 0x1000;\n\"base+2\" = 0x2000;\n\"~b-2\" = 0x2800;\nbase = 0x3000;\n";
+    let scripts: Vec<(String, String)> = addresses
+        .iter()
+        .map(|(address, formatted)| {
+            (
+                format!("{SYMBOLS}SECTIONS {{ .t {address} {{ s = .; }} }}"),
+                format!(
+                    "{SYMBOLS}SECTIONS {{\n    .t {formatted} {{\n        s = .;\n    }}\n}}\n"
+                ),
+            )
+        })
+        .collect();
+    let scripts: Vec<(&str, &str, &[&str])> = scripts
+        .iter()
+        .map(|(text, formatted)| (text.as_str(), formatted.as_str(), &["s"][..]))
+        .collect();
+    check_ld_reads_alike("format-section-addresses", &scripts);
+}
+
+#[test]
+fn format_keeps_what_follows_a_pattern_ending_in_slash_star() {
+    // A `/*` that ends a pattern opens no comment, as in `CONSTRUCTORS/*`,
+    // which GNU ld reads as a pattern before the `#` comment. With a space
+    // or a line break after it, `/*` would open a comment.
+    check(
+        "SECTIONS { .t : { *(.t) CONSTRUCTORS/*#c\nc*/ } }",
+        expect![[r#"
+            SECTIONS {
+                .t : {
+                    *(.t)
+                    CONSTRUCTORS/*#c
+                    c*/
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_keeps_quoted_names_glued_to_colons() {
+    // In a section body, GNU ld reads `"q":KEEP` as the file `q` and the
+    // pattern `:KEEP`, and `*(.a "q":x)` as the sections `.a`, `q` and
+    // `:x`, with or without a space or a line break before the `:`
+    // (checked with ld 2.42: the same map). A quoted name followed by a
+    // `:` that is not glued to it starts the next output section where a
+    // body or a list was left unclosed, so the `:` stays glued to the name.
+    check(
+        "SECTIONS {\n\
+         \x20 .t : { *(.text) \"q\":KEEP \"q\": \"r\":*(.k) *(.a \"q\":x) }\n\
+         \x20 OVERLAY : { .o { \"q\":KEEP } }\n\
+         \x20 \"s\": { *(.s) }\n\
+         }\n",
+        expect![[r#"
+            SECTIONS {
+                .t : {
+                    *(.text)
+                    "q":KEEP
+                    "q":
+                    "r":*(.k)
+                    *(.a "q":x)
+                }
+                OVERLAY : {
+                    .o {
+                        "q":KEEP
+                    }
+                }
+                "s": {
+                    *(.s)
+                }
             }
         "#]],
     );
@@ -367,8 +595,8 @@ fn format_keeps_spacing_ld_reads_in_section_patterns() {
          \x20   *(EXCLUDE_FILE(bb.o , c.o) .text)\n\
          \x20   *(EXCLUDE_FILE(bb.o,c.o) .text)\n\
          \x20   EXCLUDE_FILE(bb.o , c.o) *(.data)\n\
-         \x20   *(SORT_BY_NAME(.a , .b) .c)\n\
-         \x20   SORT(*.o , b.o)(.text)\n\
+         \x20   *(SORT_BY_NAME(.a) , .c)\n\
+         \x20   SORT(*.o)(.text , .b)\n\
          \x20   *( .x , .y )\n\
          \x20 }\n\
          }\n",
@@ -381,11 +609,25 @@ fn format_keeps_spacing_ld_reads_in_section_patterns() {
                     *(EXCLUDE_FILE(bb.o , c.o) .text)
                     *(EXCLUDE_FILE(bb.o,c.o) .text)
                     EXCLUDE_FILE(bb.o , c.o) *(.data)
-                    *(SORT_BY_NAME(.a , .b) .c)
-                    SORT(*.o , b.o)(.text)
+                    *(SORT_BY_NAME(.a), .c)
+                    SORT(*.o)(.text , .b)
                     *(.x , .y)
                 }
             }
+        "#]],
+    );
+}
+
+/// GNU ld reads the segment name of `SEGMENT_START` as it reads names in
+/// commands, where `text,` is one name: the space before its `,` stays.
+#[test]
+fn format_keeps_the_space_after_a_segment_name() {
+    check(
+        "x = SEGMENT_START(text-segment , 0) + SEGMENT_START( \"a\" , 1);\n\
+         y = SEGMENT_START(b:c ,2) + SIZEOF( .text );\n",
+        expect![[r#"
+            x = SEGMENT_START(text-segment , 0) + SEGMENT_START("a", 1);
+            y = SEGMENT_START(b:c , 2) + SIZEOF(.text);
         "#]],
     );
 }
@@ -398,32 +640,26 @@ fn format_keeps_spacing_ld_reads_in_command_arguments() {
          GROUP(b.o , b.o)\n\
          INPUT(AS_NEEDED(b.o , b.o))\n\
          REGION_ALIAS(R2 , R1)\n\
-         REGION_ALIAS(R2,R1)\n\
-         OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)\n\
+         REGION_ALIAS(R2 ,R1)\n\
+         OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64 ,elf64-x86-64)\n\
          OUTPUT_ARCH(i386:x86-64 )\n\
-         TARGET(binary , elf)\n\
-         SEARCH_DIR(/a , /b)\n\
-         OUTPUT(a.out , b)\n\
-         STARTUP(crt0.o , x)\n\
-         MAP(a.map , b)\n\
+         NOCROSSREFS(.a , .b)\n\
+         NOCROSSREFS(.a, .b)\n\
          ENTRY( main )\n\
-         OUTPUT_FORMAT( \"a\" ,\"b\" )\n",
+         OUTPUT_FORMAT( \"a\" ,\"b\",\"c\" )\n",
         expect![[r#"
             INPUT(b.o , c.o)
             INPUT(b.o,c.o)
             GROUP(b.o , b.o)
             INPUT(AS_NEEDED(b.o , b.o))
             REGION_ALIAS(R2 , R1)
-            REGION_ALIAS(R2,R1)
-            OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64)
+            REGION_ALIAS(R2 ,R1)
+            OUTPUT_FORMAT(elf64-x86-64 , elf64-x86-64 ,elf64-x86-64)
             OUTPUT_ARCH(i386:x86-64)
-            TARGET(binary , elf)
-            SEARCH_DIR(/a , /b)
-            OUTPUT(a.out , b)
-            STARTUP(crt0.o , x)
-            MAP(a.map , b)
+            NOCROSSREFS(.a , .b)
+            NOCROSSREFS(.a, .b)
             ENTRY(main)
-            OUTPUT_FORMAT("a", "b")
+            OUTPUT_FORMAT("a", "b", "c")
         "#]],
     );
 }
@@ -436,7 +672,7 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
         "MEMORY { R1 : ORIGIN = 0, LENGTH = 4K }\n\
          PHDRS { text PT_LOAD ; }\n\
          SECTIONS {\n\
-         \x20 .a: { *(.a) }\n\
+         \x20 .a: : { *(.a) }\n\
          \x20 .b :{ *(.b) } >R1:text\n\
          \x20 .c : { *(.c) } > R1 AT > R1 : text = 0x90\n\
          \x20 .d : { *(.d) } >R1 :text=0x90\n\
@@ -450,7 +686,7 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
                 text PT_LOAD;
             }
             SECTIONS {
-                .a: {
+                .a: : {
                     *(.a)
                 }
                 .b : {
@@ -472,17 +708,18 @@ fn format_keeps_spacing_ld_reads_in_section_headers_and_tails() {
 
 #[test]
 fn format_keeps_spacing_ld_reads_in_memory() {
-    // `=` before a value and `,` after one read the same either way.
+    // `=` before a value and `,` after one read the same either way; the
+    // `:` of `R1:` is part of the name.
     check(
         "MEMORY {\n\
-         \x20 R1: ORIGIN = 0, LENGTH = 1K\n\
-         \x20 R2 : ORIGIN= 0, LENGTH= 1K\n\
+         \x20 R1: : ORIGIN = 0, LENGTH = 1K\n\
+         \x20 R2 : ORIGIN =0, LENGTH =1K\n\
          \x20 R3 (rw !x) : ORIGIN =0x1000,LENGTH =1K,R4 (rw!x) : ORIGIN = 0, LENGTH = 1K\n\
          }\n",
         expect![[r#"
             MEMORY {
-                R1: ORIGIN = 0, LENGTH = 1K
-                R2 : ORIGIN= 0, LENGTH= 1K
+                R1: : ORIGIN = 0, LENGTH = 1K
+                R2 : ORIGIN = 0, LENGTH = 1K
                 R3 (rw !x) : ORIGIN = 0x1000, LENGTH = 1K,
                 R4 (rw!x) : ORIGIN = 0, LENGTH = 1K
             }
@@ -492,43 +729,46 @@ fn format_keeps_spacing_ld_reads_in_memory() {
 
 #[test]
 fn format_keeps_spacing_ld_reads_in_assignments() {
-    // An assignment's target and operator are read as names; its value is
-    // an expression, where `x-1` and `8/2` are operations but `x/y` and
-    // `./2` are symbols.
+    // An assignment's target and operator are read as names, so that
+    // `x= = 1` assigns `x=`, and in a section body `z=.` and `z =.` are
+    // file names for ld; its value is an expression, where `x-1` and `8/2`
+    // are operations but `x/y` and `./2` are symbols, and `x/-y` is the
+    // symbol `x/` minus `y`.
     check(
-        "x=1;\n\
-         x =1;\n\
-         x= 1;\n\
-         x+= 1;\n\
-         PROVIDE(y=2);\n\
+        "x =1;\n\
+         x= = 1;\n\
+         x+ = 1;\n\
+         y:z = 2;\n\
+         PROVIDE(y =2);\n\
          SECTIONS {\n\
-         \x20 .=0x1000;\n\
-         \x20 .text : { z=.; *(.text) }\n\
+         \x20 . =0x1000;\n\
+         \x20 .text : { z=.; z =.; *(.text) }\n\
          }\n\
          a = 1 ;\n\
          b = x/y;\n\
-         c = x/ y;\n\
+         c = x/-y;\n\
          d = x /y;\n\
          e = 8/2;\n\
          f = x-1;\n\
          g = MAX(x , y);\n\
          h = ./2;\n",
         expect![[r#"
-            x=1;
             x =1;
-            x= 1;
-            x+= 1;
-            PROVIDE(y=2);
+            x= = 1;
+            x+ = 1;
+            y:z = 2;
+            PROVIDE(y =2);
             SECTIONS {
-                .=0x1000;
+                . =0x1000;
                 .text : {
                     z=.;
+                    z =.;
                     *(.text)
                 }
             }
             a = 1;
             b = x/y;
-            c = x/ y;
+            c = x/ - y;
             d = x / y;
             e = 8 / 2;
             f = x - 1;
@@ -603,13 +843,13 @@ fn format_comments_around_braces() {
             SECTIONS
                 /* before the brace */
                 {
-                .a : { /* only a comment */
+                    .a : { /* only a comment */
+                    }
+                    .b : {
+                        /* alone */
+                    }
+                    .c : /* between */ {} /* after */ >RAM
                 }
-                .b : {
-                    /* alone */
-                }
-                .c : /* between */ {} /* after */ >RAM
-            }
         "#]],
     );
 }
@@ -655,9 +895,178 @@ fn format_line_endings() {
         format_checked(&mut an, file),
         "MEMORY {\r\n    RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\r\n}\r\n"
     );
-    let mixed = "ENTRY(a)\r\nENTRY(b)\n";
-    let (mut an, file, _) = fixture(mixed);
-    assert_eq!(format_checked(&mut an, file), "ENTRY(a)\nENTRY(b)\n");
+}
+
+/// How many line breaks between the tokens of `text` (not in comments or
+/// strings) are `\r\n`, and how many a lone `\n`.
+fn line_endings_between_tokens(text: &str) -> (usize, usize) {
+    let mut offset = 0;
+    let (mut crlf, mut lf) = (0, 0);
+    for token in lex(text) {
+        let start = offset;
+        offset += usize::from(token.len);
+        if token.kind == SyntaxKind::WHITESPACE {
+            let space = &text[start..offset];
+            let both = space.matches("\r\n").count();
+            crlf += both;
+            lf += space.matches('\n').count() - both;
+        }
+    }
+    (crlf, lf)
+}
+
+#[test]
+fn format_uses_dominant_line_ending() {
+    for (text, formatted) in [
+        // Two CRLF lines and one LF line give CRLF throughout, the final
+        // line break included.
+        (
+            "ENTRY(a)\r\nENTRY(b)\r\nENTRY(c)\n",
+            "ENTRY(a)\r\nENTRY(b)\r\nENTRY(c)\r\n",
+        ),
+        (
+            "ENTRY(a)\nENTRY(b)\r\nENTRY(c)\n",
+            "ENTRY(a)\nENTRY(b)\nENTRY(c)\n",
+        ),
+        // A tie goes to the first line ending of the file.
+        ("ENTRY(a)\r\nENTRY(b)\n", "ENTRY(a)\r\nENTRY(b)\r\n"),
+        ("ENTRY(a)\nENTRY(b)\r\n", "ENTRY(a)\nENTRY(b)\n"),
+        // A file with none gets `\n`.
+        ("ENTRY(a) ENTRY(b)", "ENTRY(a)\nENTRY(b)\n"),
+        // A `\r` alone ends no line, for GNU ld as for the lexer.
+        ("ENTRY(a)\rENTRY(b)\r\n", "ENTRY(a)\r\nENTRY(b)\r\n"),
+        ("ENTRY(a)\r\rENTRY(b)\r", "ENTRY(a)\nENTRY(b)\n"),
+        // The separators between items and inside blocks.
+        (
+            "SECTIONS {\r\n.text : { *(.text) }\r\n\r\n\r\n.data : { *(.data) } }",
+            "SECTIONS {\r\n    .text : {\r\n        *(.text)\r\n    }\r\n\r\n    \
+             .data : {\r\n        *(.data)\r\n    }\r\n}\r\n",
+        ),
+    ] {
+        let (mut an, file, _) = fixture(text);
+        assert_eq!(format_checked(&mut an, file), formatted, "{text:?}");
+    }
+}
+
+#[test]
+fn format_keeps_comment_line_endings() {
+    // A comment keeps its own line endings, whatever the file's are.
+    check(
+        "/* a\nb */\r\nENTRY(a)\r\nx = 1 + /* c\n d */ 2;\r\n",
+        expect!["/* a\nb */\r\nENTRY(a)\r\nx = 1 + /* c\n d */ 2;\r\n"],
+    );
+    check(
+        "MEMORY\n{\n  RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\n}\n",
+        expect!["MEMORY {\n    RAM : ORIGIN = 0, LENGTH = 1K /* a\r\n  b */\n}\n"],
+    );
+    // Only line breaks between tokens count: those in comments are the
+    // comments' own, and would make the output's dominant line ending
+    // differ from the input's where blank lines are dropped.
+    check(
+        "/* a\r\nb\r\nc\r\n*/\n\n\n\nENTRY(a)\n",
+        expect!["/* a\r\nb\r\nc\r\n*/\n\nENTRY(a)\n"],
+    );
+    // The text of a `#` comment is kept, up to the end of its line.
+    check(
+        "# 1 \"a.ld\"\r\n#\tb \r\nENTRY(a) # c\nENTRY(b)\r\n",
+        expect!["# 1 \"a.ld\"\r\n#\tb \r\nENTRY(a) # c\r\nENTRY(b)\r\n"],
+    );
+}
+
+#[test]
+fn format_mixed_endings_idempotent() {
+    for text in [
+        "ENTRY(a)\r\nENTRY(b)\nENTRY(c)\r\n",
+        "ENTRY(a)\nENTRY(b)\r\nENTRY(c)\n\r\n",
+        "/*\r\n\r\n\r\n*/\n\n\n\n\nENTRY(a)\n",
+        "/* a\r\nb */",
+        "/* a\nb */\r\n\r\n\r\nENTRY(a)\n",
+        "SECTIONS {\r\n  .text : {\n    *(.text) /* a\nb */\r\n  }\n}\r\n",
+        "MEMORY\r\n/* a\nb */\n{\r\n  RAM : ORIGIN = 0, LENGTH = 1K\n}\r\n",
+        "ENTRY(a)\rENTRY(b)\n\r\n",
+        "ENTRY(a) /* \r */\r\r\nENTRY(b)\r\n",
+        // `\r`s that end a `#` comment, before the line's `\r\n` or `\n`.
+        "# a\r\r\nENTRY(a)\n",
+        "# a\r\r\r\nENTRY(a)\nENTRY(b)\n\n\n\n",
+        "ENTRY(a) # a\r",
+        "x = 1 + # a\r\r\n 2;\n",
+    ] {
+        let (mut an, file, _) = fixture(text);
+        let formatted = format_checked(&mut an, file);
+        let (crlf, lf) = line_endings_between_tokens(&formatted);
+        assert!(crlf == 0 || lf == 0, "{text:?}: {formatted:?}");
+        assert!(
+            formatted.ends_with(if crlf > 0 { "\r\n" } else { "\n" }),
+            "{text:?}: {formatted:?}"
+        );
+    }
+}
+
+#[test]
+fn format_indents_after_comment_before_brace() {
+    // Where a comment on a line of its own puts `{` on a line of its own,
+    // the items go one level deeper than that `{`, and `}` under it.
+    check(
+        ".t :\n/* c */\n{\n*(.t)\n}",
+        expect![[r#"
+            .t :
+                /* c */
+                {
+                    *(.t)
+                }
+        "#]],
+    );
+    check(
+        "SECTIONS\n/* c */\n{\n.t : { *(.t) }\n}\n\
+         MEMORY\n# c\n{\nRAM : ORIGIN = 0, LENGTH = 1K\n}\n\
+         SECTIONS {\n\
+         .u : /* a */\n/* b */\n{\n*(.u)\n} >RAM\n\
+         .v :\n/* c */ {\n*(.v)\n/* d */\n}\n\
+         .w : /* e */\n{\n.x = 1; /* f */\n}\n\
+         .y :\n/* g */\n{}\n\
+         OVERLAY : # h\n{\n.o1 /* i */\n{\n*(.o1)\n}\n}\n\
+         }\n",
+        expect![[r#"
+            SECTIONS
+                /* c */
+                {
+                    .t : {
+                        *(.t)
+                    }
+                }
+            MEMORY
+                # c
+                {
+                    RAM : ORIGIN = 0, LENGTH = 1K
+                }
+            SECTIONS {
+                .u : /* a */
+                    /* b */
+                    {
+                        *(.u)
+                    } >RAM
+                .v :
+                    /* c */ {
+                        *(.v)
+                        /* d */
+                    }
+                .w : /* e */
+                    {
+                        .x = 1; /* f */
+                    }
+                .y :
+                    /* g */
+                    {}
+                OVERLAY : # h
+                    {
+                        .o1 /* i */
+                            {
+                                *(.o1)
+                            }
+                    }
+            }
+        "#]],
+    );
 }
 
 #[test]
@@ -715,4 +1124,25 @@ fn format_semantics_preserved() {
             assert!(!line.contains('\t'), "{name}: tab in {line:?}");
         }
     }
+}
+
+#[test]
+fn format_keeps_assert_messages_as_written() {
+    // GNU ld reads `/DISCARD/` and `a/2` as one name where it wants the
+    // message of `ASSERT`; `/ DISCARD/` is a syntax error for it.
+    check_ld_reads_alike(
+        "format-assert-messages",
+        &[
+            (
+                "ASSERT(1, /DISCARD/);\nSECTIONS { .t : { s = .; ASSERT(1, /DISCARD/); } }",
+                "ASSERT(1, /DISCARD/);\nSECTIONS {\n    .t : {\n        s = .;\n        ASSERT(1, /DISCARD/);\n    }\n}\n",
+                &["s"],
+            ),
+            (
+                "ASSERT(1, a/2);\nSECTIONS { .t : { s = .; } }",
+                "ASSERT(1, a/2);\nSECTIONS {\n    .t : {\n        s = .;\n    }\n}\n",
+                &["s"],
+            ),
+        ],
+    );
 }

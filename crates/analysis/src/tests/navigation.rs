@@ -2,8 +2,8 @@
 
 use crate::test_utils::{fixture, multi_fixture, multi_fixture_with_cursor};
 use crate::{
-    goto_definition, prepare_rename, references, rename, Analysis, FileId, FileRange, TextRange,
-    TextSize,
+    code_actions, diagnostics, document_highlights, document_links, goto_definition,
+    prepare_rename, references, rename, Analysis, FileId, FileRange, TextRange, TextSize,
 };
 
 /// `(file name, text)` of each range.
@@ -112,6 +112,19 @@ fn references_region_all_kinds() {
     let without = references(&an, file, at, false);
     assert_eq!(without.len(), 4);
     assert!(without.iter().all(|r| r.range.start() != 9.into()));
+}
+
+#[test]
+fn references_to_a_region_named_in_a_section_type() {
+    let text = "MEMORY { $0RAM : ORIGIN = 0, LENGTH = 1K }\nSECTIONS {\n  \
+                .data (TYPE = ORIGIN(RAM) ? 1 : 1) : { *(.data) } >RAM\n}\n";
+    let (an, file, at) = fixture(text);
+    let ranges: Vec<TextRange> = references(&an, file, at, true)
+        .iter()
+        .map(|r| r.range)
+        .collect();
+    let range = |start: u32, end: u32| TextRange::new(start.into(), end.into());
+    assert_eq!(ranges, [range(9, 12), range(75, 78), range(105, 108)]);
 }
 
 #[test]
@@ -404,6 +417,32 @@ fn rename_rejects_names_the_context_reserves() {
 }
 
 #[test]
+fn rename_rejects_names_ld_reads_as_numbers() {
+    // In expressions, and where a region is declared after another one, ld
+    // reads hex digits and a radix letter as a number; `$` and hex digits
+    // it reads as one anywhere.
+    let (an, file, at) = fixture("$0x = 1;\ny = x;\n");
+    for name in ["BBB", "ABH", "ad", "$AB", "$abk"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    for name in ["B", "BBBQ", "Ob", "$x", "$ABG"] {
+        assert!(rename(&an, file, at, name).is_ok(), "{name}");
+    }
+    let (an, file, at) = fixture("MEMORY { ROM : o = 0, l = 1 $0RAM : o = 1, l = 1 }\n");
+    assert!(rename(&an, file, at, "BBB").is_err());
+    assert!(rename(&an, file, at, "RAMB").is_ok());
+    // A bare name with `-` is refused as any other with it is.
+    assert_eq!(
+        rename(&an, file, at, "FD-CAN").unwrap_err(),
+        "`FD-CAN` is not a valid name"
+    );
+    // ld reads section names whole.
+    let (an, file, at) = fixture("SECTIONS { $0.a : { } }\nx = SIZEOF(.a);\n");
+    assert!(rename(&an, file, at, "BBB").is_ok());
+    assert!(rename(&an, file, at, "$AB").is_err());
+}
+
+#[test]
 fn memory_attribute_letters_are_not_keywords_when_renaming() {
     let (an, file, at) = fixture("a$0 /*c*/ = 1;\n");
     assert_eq!(rename(&an, file, at, "b").map(|e| e.len()), Ok(1));
@@ -415,4 +454,228 @@ fn memory_attribute_letters_are_not_keywords_when_renaming() {
         rename(&an, file, at, "q").unwrap_err(),
         "nothing to rename here"
     );
+}
+
+/// `(path as covered, name of the target file)` of each link of `file`.
+fn links(an: &Analysis, file: FileId) -> Vec<(String, String)> {
+    document_links(an, file)
+        .into_iter()
+        .map(|(range, target)| {
+            let name = an.file_path(target).file_name().unwrap();
+            (
+                an.file_text(file)[range].to_string(),
+                name.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
+const LINKS: &str = "//- /main.ld\nINCLUDE sym.ld\nSECTIONS {\n  INCLUDE \"out sec.ld\"\n}\n\
+    //- /sym.ld\nshared = 4;\n//- /out sec.ld\n.text : { *(.text) }\n";
+
+#[test]
+fn links_for_resolved_includes() {
+    let (an, main) = multi_fixture(LINKS);
+    // A link covers the path, not the quotes around it.
+    assert_eq!(
+        links(&an, main),
+        [pair("sym.ld", "sym.ld"), pair("out sec.ld", "out sec.ld")]
+    );
+}
+
+#[test]
+fn no_link_for_unresolved_include() {
+    let (an, main) =
+        multi_fixture("//- /main.ld\nINCLUDE missing.ld\nINCLUDE sym.ld\n//- /sym.ld\na = 1;\n");
+    assert_eq!(links(&an, main), [pair("sym.ld", "sym.ld")]);
+}
+
+/// `(start, text, is a definition)` of each highlight at the `$0` of `text`.
+fn highlights(text: &str) -> Vec<(usize, String, bool)> {
+    let (an, file, at) = if text.starts_with("//- ") {
+        multi_fixture_with_cursor(text)
+    } else {
+        fixture(text)
+    };
+    document_highlights(&an, file, at)
+        .into_iter()
+        .map(|(range, write)| {
+            let start = usize::from(range.start());
+            (start, an.file_text(file)[range].to_string(), write)
+        })
+        .collect()
+}
+
+/// The texts and kinds of [`highlights`], `W` for a definition and `R` for
+/// a use.
+fn kinds(text: &str) -> Vec<String> {
+    highlights(text)
+        .into_iter()
+        .map(|(_, name, write)| format!("{} {name}", if write { 'W' } else { 'R' }))
+        .collect()
+}
+
+const HIGHLIGHT: &str = "MEMORY { RAM : ORIGIN = 0, LENGTH = 4K }\n\
+    SECTIONS {\n  .data : { *(.data) } >$0RAM\n}\nx = ORIGIN(RAM);\n";
+
+#[test]
+fn highlight_def_and_uses() {
+    let found = highlights(HIGHLIGHT);
+    let text = HIGHLIGHT.replace("$0", "");
+    let starts: Vec<usize> = text.match_indices("RAM").map(|(at, _)| at).collect();
+    assert_eq!(
+        found,
+        [
+            (starts[0], "RAM".to_string(), true),
+            (starts[1], "RAM".to_string(), false),
+            (starts[2], "RAM".to_string(), false),
+        ]
+    );
+}
+
+#[test]
+fn highlight_every_kind_of_name() {
+    // A region, used by `>`, `AT>` and `ORIGIN()`, and as an alias target.
+    assert_eq!(
+        kinds(
+            "MEMORY { R$0 : ORIGIN = 0, LENGTH = 1K }\nREGION_ALIAS(\"A\", R);\n\
+             SECTIONS { .d : { } >R AT>R }\nx = ORIGIN(R);\n"
+        ),
+        ["W R", "R R", "R R", "R R", "R R"]
+    );
+    // An alias.
+    assert_eq!(
+        kinds(
+            "MEMORY { R : ORIGIN = 0, LENGTH = 1K }\nREGION_ALIAS(\"A\", R);\n\
+             SECTIONS { .d : { } >$0A }\n"
+        ),
+        ["W \"A\"", "R A"]
+    );
+    // A program header.
+    assert_eq!(
+        kinds("PHDRS { text PT_LOAD; }\nSECTIONS { .t : { *(.t) } :te$0xt }\n"),
+        ["W text", "R text"]
+    );
+    // An output section, not the input sections of its name.
+    assert_eq!(
+        kinds("SECTIONS { .t : { *(.t) } }\na = ADDR(.t$0);\nb = SIZEOF(.t);\n"),
+        ["W .t", "R .t", "R .t"]
+    );
+    // A symbol: assignments and `PROVIDE` define it.
+    assert_eq!(
+        kinds("s = 1;\nPROVIDE(s = 2);\nx = s$0 + 1;\ns += s;\n"),
+        ["W s", "W s", "R s", "W s", "R s"]
+    );
+    // A name with no definition in sight.
+    assert_eq!(kinds("x = gone$0 + gone;\n"), ["R gone", "R gone"]);
+}
+
+#[test]
+fn highlight_only_in_the_current_file() {
+    let files = "//- /main.ld\nINCLUDE sym.ld\nx = $0shared;\ny = shared;\n\
+        //- /sym.ld\nshared = 4;\nz = shared;\n";
+    assert_eq!(kinds(files), ["R shared", "R shared"]);
+    // A file included twice is highlighted once for each of its own names.
+    let twice = "//- /main.ld\nINCLUDE sym.ld\nINCLUDE sym.ld\nx = shared;\n\
+        //- /sym.ld\nshared = 4;\nz = sha$0red;\n";
+    assert_eq!(kinds(twice), ["W shared", "R shared"]);
+}
+
+#[test]
+fn no_highlight_off_a_name() {
+    for text in [
+        "SEC$0TIONS { }\na = 1;",
+        "a = 10$000;",
+        "/* a$0 */\na = 1;",
+        "a = 1;\n\n$0\nb = a;",
+        "a =$0 1;",
+        "INCLUDE mis$0sing.ld\n",
+        "a = 1; $0",
+        "",
+    ] {
+        assert_eq!(kinds(text), Vec::<String>::new(), "{text:?}");
+    }
+}
+
+/// `text` with CRLF line endings.
+fn crlf(text: &str) -> String {
+    text.replace('\n', "\r\n")
+}
+
+/// Where `range` of `lf` is in [`crlf`] of `lf`: one byte further for each
+/// line break before.
+fn shifted(lf: &str, range: TextRange) -> TextRange {
+    let at = |offset: TextSize| {
+        let breaks = lf[..usize::from(offset)].matches('\n').count();
+        offset + TextSize::try_from(breaks).unwrap()
+    };
+    TextRange::new(at(range.start()), at(range.end()))
+}
+
+#[test]
+fn crlf_ranges_for_new_features() {
+    // Links.
+    let (an, main) = multi_fixture(LINKS);
+    let (crlf_an, crlf_main) = multi_fixture(&crlf(LINKS));
+    assert_eq!(links(&crlf_an, crlf_main), links(&an, main));
+    let expected: Vec<(TextRange, FileId)> = document_links(&an, main)
+        .into_iter()
+        .map(|(range, target)| (shifted(an.file_text(main), range), target))
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(document_links(&crlf_an, crlf_main), expected);
+
+    // Highlights.
+    let (an, file, at) = fixture(HIGHLIGHT);
+    let (crlf_an, crlf_file, crlf_at) = fixture(&crlf(HIGHLIGHT));
+    let expected: Vec<(TextRange, bool)> = document_highlights(&an, file, at)
+        .into_iter()
+        .map(|(range, write)| (shifted(an.file_text(file), range), write))
+        .collect();
+    assert_eq!(expected.len(), 3);
+    assert_eq!(document_highlights(&crlf_an, crlf_file, crlf_at), expected);
+
+    // Warnings.
+    for (lf, code, covered) in [
+        ("y = 8;\n\nx = y/2;\n", "glued-operator", "y/2"),
+        (
+            "SECTIONS\n{\n  .o : {\n    *(.a, .b)\n  }\n}\n",
+            "glued-comma",
+            ".a,",
+        ),
+        (
+            "SECTIONS\n{\n  .t : {\n    _etext=.;\n  }\n}\n",
+            "assignment-as-file",
+            "_etext=.",
+        ),
+    ] {
+        let (an, file, _) = fixture(lf);
+        let (crlf_an, crlf_file, _) = fixture(&crlf(lf));
+        let found = diagnostics(&crlf_an, crlf_file);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, code);
+        assert_eq!(&crlf_an.file_text(crlf_file)[found[0].range], covered);
+        assert_eq!(found[0].range, shifted(lf, diagnostics(&an, file)[0].range));
+    }
+
+    // A quick fix that inserts lines.
+    let lf = "MEMORY\n{\n  RAM : ORIGIN = 0, LENGTH = 1\n}\nSECTIONS\n{\n  .t : {} >FLASH\n}\n";
+    let fixed = |text: &str| {
+        let (an, file, _) = fixture(text);
+        let all = TextRange::up_to(TextSize::of(text));
+        let action = code_actions(&an, file, all)
+            .into_iter()
+            .find(|a| a.title == "Add `FLASH` to MEMORY")
+            .expect("the fix");
+        let [edit] = action.edits.as_slice() else {
+            panic!("{:?}", action.edits);
+        };
+        let mut text = text.to_string();
+        text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
+        (edit.range, text)
+    };
+    let (range, result) = fixed(lf);
+    let (crlf_range, crlf_result) = fixed(&crlf(lf));
+    assert_eq!(crlf_range, shifted(lf, range));
+    assert_eq!(crlf_result, crlf(&result));
 }

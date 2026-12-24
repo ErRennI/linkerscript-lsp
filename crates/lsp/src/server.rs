@@ -6,6 +6,7 @@
 //! the server.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -13,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use analysis::{Analysis, FileId, FileRange, TextRange, TextSize};
-use syntax::SyntaxKind;
 use tokio::sync::RwLock;
 use tower_lsp_server::jsonrpc::{self, ErrorCode};
 use tower_lsp_server::ls_types as lsp;
@@ -103,6 +103,11 @@ struct State {
     analysis: Analysis,
     /// The documents the client has open.
     docs: HashMap<lsp::Uri, Doc>,
+    /// The diagnostics last published for open documents, as the analysis
+    /// found them, until a change may have changed them (see
+    /// [`Analysis::take_changed`]). Code actions, which editors ask for at
+    /// each move of the cursor, take them from here.
+    published: HashMap<FileId, Vec<analysis::Diagnostic>>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -146,7 +151,7 @@ impl State {
     /// The diagnostics of the open documents of `files`, or of every open
     /// document with `None`, with their versions.
     fn diagnostics(
-        &self,
+        &mut self,
         encoding: PositionEncoding,
         files: Option<&HashSet<FileId>>,
     ) -> Vec<Published> {
@@ -154,30 +159,49 @@ impl State {
     }
 
     /// The diagnostics of the open documents of `files` (all with `None`)
-    /// as `compute` finds them, with their versions. Each document's are
-    /// computed apart, so that a panic for one of them is the error of
-    /// that document only.
+    /// as `compute` finds them, with their versions, kept in
+    /// [`State::published`]. Each document's are computed apart, so that a
+    /// panic for one of them is the error of that document only.
     fn diagnostics_with(
-        &self,
+        &mut self,
         encoding: PositionEncoding,
         files: Option<&HashSet<FileId>>,
         compute: impl Fn(&Analysis, FileId) -> Vec<analysis::Diagnostic>,
     ) -> Vec<Published> {
+        let (analysis, published) = (&self.analysis, &mut self.published);
         self.docs
             .iter()
             .filter(|(_, doc)| files.is_none_or(|files| files.contains(&doc.file)))
-            .map(|(uri, doc)| Published {
-                uri: uri.clone(),
-                version: doc.version,
-                diagnostics: catch(|| {
-                    let index = LineIndex::new(self.analysis.file_text(doc.file), encoding);
-                    compute(&self.analysis, doc.file)
-                        .into_iter()
-                        .map(|d| convert::diagnostic(&index, d))
-                        .collect()
-                }),
+            .map(|(uri, doc)| {
+                let diagnostics = catch(|| {
+                    let index = LineIndex::new(analysis.file_text(doc.file), encoding);
+                    let found = compute(analysis, doc.file);
+                    let converted = found
+                        .iter()
+                        .map(|d| convert::diagnostic(&index, d.clone()))
+                        .collect();
+                    (found, converted)
+                })
+                .map(|(found, converted)| {
+                    published.insert(doc.file, found);
+                    converted
+                });
+                Published {
+                    uri: uri.clone(),
+                    version: doc.version,
+                    diagnostics,
+                }
             })
             .collect()
+    }
+
+    /// The diagnostics of `file`: those last published, if a change may
+    /// not have changed them since, else computed now.
+    fn file_diagnostics(&self, file: FileId) -> Cow<'_, [analysis::Diagnostic]> {
+        match self.published.get(&file) {
+            Some(found) => Cow::Borrowed(found),
+            None => Cow::Owned(analysis::diagnostics(&self.analysis, file)),
+        }
     }
 
     /// Reads again the files that changed on disk, unless the client has
@@ -215,6 +239,18 @@ fn uri_to_path(uri: &lsp::Uri) -> PathBuf {
     PathBuf::from(uri.as_str())
 }
 
+/// The directories of the workspace folders that the client opened, or else
+/// of its root.
+fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+    let uris: Vec<&lsp::Uri> = match &params.workspace_folders {
+        Some(folders) if !folders.is_empty() => folders.iter().map(|f| &f.uri).collect(),
+        // Clients without workspace folders send the root.
+        #[allow(deprecated)]
+        _ => params.root_uri.iter().collect(),
+    };
+    uris.into_iter().map(uri_to_path).collect()
+}
+
 /// What a request on one file is answered from.
 struct FileQuery<'a> {
     state: &'a State,
@@ -244,69 +280,44 @@ impl FileQuery<'_> {
     }
 }
 
-/// The range a name completed at `offset` replaces: all of the
-/// identifier or quoted name that holds the character before `offset`, so
-/// that no part of it or of its quotes is left over, within the line of
-/// `offset` (as LSP asks of a completion edit); empty at `offset` without
-/// one. See also [`item_range`].
-fn word_range(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
-    let root = an.parse(file).syntax_node();
-    let Some(word) = root
-        .token_at_offset(offset)
-        .left_biased()
-        .filter(|t| matches!(t.kind(), SyntaxKind::IDENT | SyntaxKind::STRING))
-        .map(|t| t.text_range())
-        .filter(|range| range.start() < offset)
-    else {
-        return TextRange::empty(offset);
-    };
-    let text = an.file_text(file);
-    let at = usize::from(offset);
-    let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
-    let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
-    // Offsets of the text fit in `u32`, as those of the token do.
-    let (line_start, line_end) = (
-        TextSize::from(line_start as u32),
-        TextSize::from(line_end as u32),
+/// The LSP quick fixes of the diagnostics of the document of `q` in
+/// `range`. An edit of a file without a URI is left out, and an action with
+/// no edit left.
+fn code_actions(q: &FileQuery, range: lsp::Range) -> Vec<lsp::CodeActionOrCommand> {
+    let range = TextRange::new(
+        q.offset(range.start),
+        q.offset(range.end).max(q.offset(range.start)),
     );
-    TextRange::new(
-        word.start().max(line_start),
-        word.end().min(line_end).max(offset),
-    )
-}
-
-/// The range that `item`, completed at `offset`, replaces: the `word` of
-/// [`word_range`], and for an unquoted item also the characters written
-/// right before it that start its label, such as the `/` of `/DISCARD/`
-/// or the `RAM-` of `RAM-2`, which are no part of an identifier.
-fn item_range(
-    text: &str,
-    word: TextRange,
-    offset: TextSize,
-    item: &analysis::CompletionItem,
-) -> TextRange {
-    if item
-        .insert_snippet
-        .as_deref()
-        .is_some_and(|s| s.starts_with('"'))
-    {
-        return word;
-    }
-    let end = usize::from(offset);
-    let mut start = usize::from(word.start());
-    let mut at = start;
-    // The longest run of such characters, at most as long as the label.
-    while let Some(c) = text[..at].chars().next_back() {
-        at -= c.len_utf8();
-        if c.is_whitespace() || end - at > item.label.len() {
-            break;
-        }
-        if item.label.starts_with(&text[at..end]) {
-            start = at;
-        }
-    }
-    // Offsets of the text fit in `u32`, as those of `word` do.
-    TextRange::new(TextSize::from(start as u32), word.end())
+    let diagnostics = q.state.file_diagnostics(q.file);
+    let actions = analysis::code_actions_for(q.an, q.file, range, &diagnostics);
+    let mut locator = q.locator();
+    actions
+        .into_iter()
+        .filter_map(|action| {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|d| d.code == action.diagnostic_code && d.range == action.diagnostic_range)?;
+            let diagnostic = convert::diagnostic(&q.index, diagnostic.clone());
+            let mut changes: HashMap<lsp::Uri, Vec<lsp::TextEdit>> = HashMap::new();
+            for edit in &action.edits {
+                let range = FileRange {
+                    file: edit.file,
+                    range: edit.range,
+                };
+                if let Some(location) = locator.location(range) {
+                    changes
+                        .entry(location.uri)
+                        .or_default()
+                        .push(lsp::TextEdit::new(location.range, edit.new_text.clone()));
+                }
+            }
+            (!changes.is_empty()).then(|| {
+                lsp::CodeActionOrCommand::CodeAction(convert::code_action(
+                    action, diagnostic, changes,
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Turns ranges in any file into LSP locations, with one line index for
@@ -430,6 +441,12 @@ impl Backend {
         let encoding = self.config().encoding;
         let changed = catch(|| f(&mut state));
         let files = state.analysis.take_changed();
+        // The diagnostics of the other files stay as they were; after a
+        // panic in `f`, none is known to.
+        match &changed {
+            Ok(()) => state.published.retain(|file, _| !files.contains(file)),
+            Err(_) => state.published.clear(),
+        }
         let published = state.diagnostics(encoding, changed.is_ok().then_some(&files));
         // Published before a later change can publish newer diagnostics.
         let state = state.downgrade();
@@ -490,9 +507,20 @@ fn capabilities(config: Config) -> lsp::ServerCapabilities {
             retrigger_characters: None,
             work_done_progress_options: Default::default(),
         }),
+        code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+            lsp::CodeActionOptions {
+                code_action_kinds: Some(vec![lsp::CodeActionKind::QUICKFIX]),
+                ..Default::default()
+            },
+        )),
         definition_provider: Some(lsp::OneOf::Left(true)),
         references_provider: Some(lsp::OneOf::Left(true)),
         rename_provider: Some(rename),
+        document_link_provider: Some(lsp::DocumentLinkOptions {
+            resolve_provider: Some(false),
+            work_done_progress_options: Default::default(),
+        }),
+        document_highlight_provider: Some(lsp::OneOf::Left(true)),
         document_symbol_provider: Some(lsp::OneOf::Left(true)),
         workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
         folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
@@ -520,6 +548,13 @@ impl LanguageServer for Backend {
         let config = Config::new(&params.capabilities);
         // The service answers a second `initialize` itself, with an error.
         let _ = self.config.set(config);
+        let roots = workspace_roots(&params);
+        let mut state = self.state.write().await;
+        state.analysis.set_workspace_roots(roots);
+        // The roots may change what the analysis finds: nothing found
+        // before is kept.
+        state.published.clear();
+        drop(state);
         Ok(lsp::InitializeResult {
             capabilities: capabilities(config),
             server_info: Some(lsp::ServerInfo {
@@ -618,14 +653,13 @@ impl LanguageServer for Backend {
         let at = params.text_document_position;
         self.query_file("textDocument/completion", &at.text_document.uri, |q| {
             let offset = q.offset(at.position);
-            let word = word_range(q.an, q.file, offset);
-            let text = q.an.file_text(q.file);
+            // Every item replaces the name being typed.
+            let word = q
+                .index
+                .range(analysis::completion_word(q.an, q.file, offset));
             let items = analysis::completions(q.an, q.file, offset)
                 .into_iter()
-                .map(|item| {
-                    let range = q.index.range(item_range(text, word, offset, &item));
-                    convert::completion_item(item, range, q.config.snippets)
-                })
+                .map(|item| convert::completion_item(item, word, q.config.snippets))
                 .collect();
             Some(lsp::CompletionResponse::Array(items))
         })
@@ -649,6 +683,26 @@ impl LanguageServer for Backend {
         self.query_file("textDocument/signatureHelp", &at.text_document.uri, |q| {
             analysis::signature_help(q.an, q.file, q.offset(at.position))
                 .map(convert::signature_help)
+        })
+        .await
+    }
+
+    async fn code_action(
+        &self,
+        params: lsp::CodeActionParams,
+    ) -> jsonrpc::Result<Option<lsp::CodeActionResponse>> {
+        // A kind asked for includes its sub-kinds; the empty one is all.
+        let quickfix = lsp::CodeActionKind::QUICKFIX;
+        let wanted = params.context.only.as_ref().is_none_or(|only| {
+            only.iter()
+                .any(|kind| kind.as_str().is_empty() || *kind == quickfix)
+        });
+        self.query_file("textDocument/codeAction", &params.text_document.uri, |q| {
+            Some(if wanted {
+                code_actions(q, params.range)
+            } else {
+                Vec::new()
+            })
         })
         .await
     }
@@ -677,6 +731,50 @@ impl LanguageServer for Backend {
             let found = analysis::references(q.an, q.file, offset, include_declaration);
             Some(q.locations(found))
         })
+        .await
+    }
+
+    async fn document_highlight(
+        &self,
+        params: lsp::DocumentHighlightParams,
+    ) -> jsonrpc::Result<Option<Vec<lsp::DocumentHighlight>>> {
+        let at = params.text_document_position_params;
+        self.query_file(
+            "textDocument/documentHighlight",
+            &at.text_document.uri,
+            |q| {
+                let found = analysis::document_highlights(q.an, q.file, q.offset(at.position));
+                Some(
+                    found
+                        .into_iter()
+                        .map(|(range, write)| convert::document_highlight(&q.index, range, write))
+                        .collect(),
+                )
+            },
+        )
+        .await
+    }
+
+    async fn document_link(
+        &self,
+        params: lsp::DocumentLinkParams,
+    ) -> jsonrpc::Result<Option<Vec<lsp::DocumentLink>>> {
+        self.query_file(
+            "textDocument/documentLink",
+            &params.text_document.uri,
+            |q| {
+                Some(
+                    analysis::document_links(q.an, q.file)
+                        .into_iter()
+                        // A file without a URI cannot be linked to.
+                        .filter_map(|(range, target)| {
+                            let target = q.state.uri(target)?;
+                            Some(convert::document_link(&q.index, range, target))
+                        })
+                        .collect(),
+                )
+            },
+        )
         .await
     }
 
@@ -847,75 +945,6 @@ mod tests {
 
     use super::*;
 
-    /// The text of the word range at `$0` in `text`.
-    fn word_at(text: &str) -> String {
-        let offset = TextSize::try_from(text.find("$0").unwrap()).unwrap();
-        let text = text.replace("$0", "");
-        let mut an = Analysis::default();
-        let file = an.set_file(PathBuf::from("/project/main.ld"), text.clone());
-        let range = word_range(&an, file, offset);
-        assert!(
-            range.contains_inclusive(offset),
-            "{range:?} misses {offset:?}"
-        );
-        text[range].to_string()
-    }
-
-    #[test]
-    fn word_range_is_the_whole_name_at_the_cursor() {
-        assert_eq!(word_at("SECTIONS { .data : { } >CC$0X }"), "CCX");
-        assert_eq!(word_at("SECTIONS { .data : { } >CC$0 }"), "CC");
-        assert_eq!(word_at("SECTIONS { .data : { } >CC$0) }"), "CC");
-        assert_eq!(
-            word_at("SECTIONS { .data : { } >\"CC RAM\"$0 }"),
-            "\"CC RAM\""
-        );
-        assert_eq!(word_at("SECTIONS { .data : { } > $0 }"), "");
-        assert_eq!(word_at("$0"), "");
-        // The cursor before a name is not in it.
-        assert_eq!(word_at("$0CC"), "");
-    }
-
-    /// The text that an item labeled `label` replaces when completed at
-    /// `$0` in `text`.
-    fn replaced(text: &str, label: &str) -> String {
-        let offset = TextSize::try_from(text.find("$0").unwrap()).unwrap();
-        let text = text.replace("$0", "");
-        let mut an = Analysis::default();
-        let file = an.set_file(PathBuf::from("/project/main.ld"), text.clone());
-        let item = analysis::CompletionItem {
-            label: label.to_string(),
-            kind: analysis::CompletionKind::Section,
-            detail: None,
-            insert_snippet: None,
-        };
-        let range = item_range(&text, word_range(&an, file, offset), offset, &item);
-        text[range].to_string()
-    }
-
-    #[test]
-    fn an_item_replaces_the_start_of_its_label_typed_so_far() {
-        assert_eq!(replaced("x = SIZEOF(.$0", ".text"), ".");
-        assert_eq!(replaced("x = SIZEOF(.te$0)", ".text"), ".te");
-        assert_eq!(replaced("x = SIZEOF($0)", ".text"), "");
-        assert_eq!(replaced("SECTIONS { /$0 }", "/DISCARD/"), "/");
-        assert_eq!(replaced("SECTIONS { /DIS$0 }", "/DISCARD/"), "/DIS");
-        assert_eq!(replaced("SECTIONS { .t : { } >RAM-$0 }", "RAM-2"), "RAM-");
-        // Only what the label starts with, and not across spaces.
-        assert_eq!(replaced("SECTIONS { .t : { } >RAM-$0 }", "ROM"), "");
-        assert_eq!(replaced("x = a - $0", "- b"), "");
-        // The rest of the word at the cursor too.
-        assert_eq!(replaced("x = SIZEOF(.te$0xt)", ".text"), ".text");
-    }
-
-    #[test]
-    fn word_range_stays_on_the_line_of_the_cursor() {
-        assert_eq!(word_at("x = \"ab\ncd\"$0;"), "cd\"");
-        assert_eq!(word_at("x = \"ab\r\ncd\"$0;"), "cd\"");
-        assert_eq!(word_at("x = \"a$0b\ncd\";"), "\"ab");
-        assert_eq!(word_at("x = \"a$0b\r\ncd\";"), "\"ab");
-    }
-
     #[test]
     fn a_panic_in_the_diagnostics_of_one_document_spares_the_others() {
         let mut state = State::default();
@@ -961,6 +990,33 @@ mod tests {
             catch(|| panic!("index {index} out of range")),
             Err::<(), _>("index 3 out of range".to_string())
         );
+    }
+
+    #[test]
+    fn workspace_roots_are_the_folders_else_the_root() {
+        let params = |value: serde_json::Value| -> lsp::InitializeParams {
+            serde_json::from_value(value).unwrap()
+        };
+        let folder = |uri: &str| serde_json::json!({ "uri": uri, "name": "f" });
+        let roots = workspace_roots(&params(serde_json::json!({
+            "capabilities": {},
+            "rootUri": "file:///root",
+            "workspaceFolders": [folder("file:///a"), folder("file:///b%20c")],
+        })));
+        assert_eq!(roots, [PathBuf::from("/a"), PathBuf::from("/b c")]);
+        for folders in [serde_json::json!(null), serde_json::json!([])] {
+            let roots = workspace_roots(&params(serde_json::json!({
+                "capabilities": {},
+                "rootUri": "file:///root",
+                "workspaceFolders": folders,
+            })));
+            assert_eq!(roots, [PathBuf::from("/root")]);
+        }
+        let roots = workspace_roots(&params(serde_json::json!({
+            "capabilities": {},
+            "rootUri": null,
+        })));
+        assert_eq!(roots, Vec::<PathBuf>::new());
     }
 
     #[test]

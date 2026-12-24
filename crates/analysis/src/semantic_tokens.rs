@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 
-use syntax::{NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken, WalkEvent};
+use syntax::{NodeOrToken, SyntaxKind};
 
 use crate::docs;
+use crate::tree::kind_of;
 use crate::{Analysis, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -38,40 +39,84 @@ pub enum TokenType {
 /// File and section name patterns are left out: their parts are no names.
 pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType)> {
     let model = an.model(file);
-    // What the name at each range of `file` is, as the model knows it.
-    let names: HashMap<TextRange, DefKind> = model
-        .defs()
-        .iter()
-        .filter(|d| d.file == file)
-        .map(|d| (d.name_range, d.kind))
-        .chain(
-            model
-                .refs()
-                .iter()
-                .filter(|r| r.file == file)
-                .map(|r| (r.range, r.kind)),
-        )
-        .collect();
+    // What the name at each range of `file` is, as the model knows it;
+    // made as large as it gets at once, rather than grown step by step.
+    let mut names: HashMap<TextRange, DefKind> =
+        HashMap::with_capacity(model.defs().len() + model.refs().len());
+    names.extend(
+        model
+            .defs()
+            .iter()
+            .filter(|d| d.file == file)
+            .map(|d| (d.name_range, d.kind))
+            .chain(
+                model
+                    .refs()
+                    .iter()
+                    .filter(|r| r.file == file)
+                    .map(|r| (r.range, r.kind)),
+            ),
+    );
+    let text = an.file_text(file);
+    let root = an.parse(file).syntax_node();
     let mut tokens = Vec::new();
-    let mut preorder = an.parse(file).syntax_node().preorder_with_tokens();
-    while let Some(event) = preorder.next() {
-        let WalkEvent::Enter(element) = event else {
+    // Whether to walk into a node of `kind` at `range`, whose first token
+    // is of the kind `first` gives: not into patterns, names and name
+    // references, which give a token for the name, if any.
+    let walk_into = |tokens: &mut Vec<(TextRange, TokenType)>,
+                     kind: SyntaxKind,
+                     range: TextRange,
+                     first: &dyn Fn() -> Option<SyntaxKind>| match kind {
+        FILE_PATTERN | SECTION_PATTERN | VERSION_PATTERN => false,
+        NAME | NAME_REF => {
+            if let Some(ty) = name_type(kind, first(), range, &names) {
+                push_lines(tokens, range, &text[range], ty);
+            }
+            false
+        }
+        _ => true,
+    };
+    // A walk over the elements in preorder, as `preorder_with_tokens` goes,
+    // but over the green tree, which makes no handle for each element: the
+    // children left to walk of each node, with where the next of them
+    // starts and the kind of the node.
+    let green = root.green();
+    let mut stack = Vec::new();
+    if walk_into(&mut tokens, root.kind(), root.text_range(), &|| {
+        root.first_token().map(|t| t.kind())
+    }) {
+        stack.push((green.children(), root.text_range().start(), root.kind()));
+    }
+    while let Some((children, start, parent)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
             continue;
         };
-        match element {
-            NodeOrToken::Node(node) => match node.kind() {
-                FILE_PATTERN | SECTION_PATTERN | VERSION_PATTERN => preorder.skip_subtree(),
-                NAME | NAME_REF => {
-                    if let Some(ty) = name_type(&node, &names) {
-                        push_lines(&mut tokens, node.text_range(), &node.text().to_string(), ty);
+        let range = TextRange::at(*start, child.text_len());
+        *start = range.end();
+        let parent = *parent;
+        match child {
+            NodeOrToken::Node(node) => {
+                let kind = kind_of(node.kind());
+                // The kind of the first token, as `SyntaxNode::first_token`
+                // finds it.
+                let first = || {
+                    let mut first = node;
+                    loop {
+                        match first.children().next()? {
+                            NodeOrToken::Node(child) => first = child,
+                            NodeOrToken::Token(token) => return Some(kind_of(token.kind())),
+                        }
                     }
-                    preorder.skip_subtree();
+                };
+                if walk_into(&mut tokens, kind, range, &first) {
+                    stack.push((node.children(), range.start(), kind));
                 }
-                _ => {}
-            },
+            }
             NodeOrToken::Token(token) => {
-                if let Some(ty) = token_type(&token) {
-                    push_lines(&mut tokens, token.text_range(), token.text(), ty);
+                let kind = kind_of(token.kind());
+                if let Some(ty) = token_type(kind, token.text(), parent) {
+                    push_lines(&mut tokens, range, token.text(), ty);
                 }
             }
         }
@@ -96,20 +141,29 @@ fn def_type(kind: DefKind) -> Option<TokenType> {
 /// `NAME_REF` the model does not know, such as `MAXPAGESIZE` in
 /// `CONSTANT(...)`, `SIZEOF_HEADERS` or `NONE` in `:NONE`, is a keyword;
 /// an unquoted `NAME` is nothing.
-fn name_type(node: &SyntaxNode, names: &HashMap<TextRange, DefKind>) -> Option<TokenType> {
-    if let Some(&kind) = names.get(&node.text_range()) {
+///
+/// The node is of `kind`, at `range`, and its first token, if any, of
+/// `first`.
+fn name_type(
+    kind: SyntaxKind,
+    first: Option<SyntaxKind>,
+    range: TextRange,
+    names: &HashMap<TextRange, DefKind>,
+) -> Option<TokenType> {
+    if let Some(&kind) = names.get(&range) {
         return def_type(kind);
     }
-    if node.first_token().is_some_and(|t| t.kind() == STRING) {
+    if first == Some(STRING) {
         return Some(TokenType::String);
     }
-    (node.kind() == NAME_REF).then_some(TokenType::Keyword)
+    (kind == NAME_REF).then_some(TokenType::Keyword)
 }
 
-/// The type of a token outside names and patterns.
-fn token_type(token: &SyntaxToken) -> Option<TokenType> {
-    let parent = token.parent().map(|p| p.kind());
-    let ty = match token.kind() {
+/// The type of a token outside names and patterns: one of `kind` and
+/// `text`, in a node of the kind `parent`.
+fn token_type(kind: SyntaxKind, text: &str, parent: SyntaxKind) -> Option<TokenType> {
+    let parent = Some(parent);
+    let ty = match kind {
         COMMENT => TokenType::Comment,
         NUMBER => TokenType::Number,
         // Quoted names are `NAME`s and `NAME_REF`s; this is other text,
@@ -120,7 +174,7 @@ fn token_type(token: &SyntaxToken) -> Option<TokenType> {
             Some(DOT_EXPR) => TokenType::Symbol,
             // Words skipped by error recovery.
             Some(ERROR_NODE | SCRIPT) | None => {
-                return docs::lookup(token.text()).map(|_| TokenType::Keyword)
+                return docs::lookup(text).map(|_| TokenType::Keyword)
             }
             // Outside names, patterns and literals, every word is a keyword.
             Some(_) => TokenType::Keyword,

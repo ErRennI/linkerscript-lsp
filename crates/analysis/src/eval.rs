@@ -29,13 +29,31 @@ const MAX_ALIAS_HOPS: u32 = 8;
 ///   followed by `K`/`M`;
 /// - decimal digits (not starting with `0`), optionally followed by `K`/`M`;
 /// - digits and a base suffix: `h` or `x` hexadecimal (`1Fh`, `1Fx`), `o`
-///   octal, `b` binary, `d` decimal; no `K`/`M` after it.
+///   octal, `b` binary, `d` decimal; no `K`/`M` after it. In expressions
+///   the digits may start with a hexadecimal letter (`ABh`);
+/// - `$` and hexadecimal digits, optionally followed by `K`/`M` (`$1f`).
 ///
 /// Nothing else is accepted: no sign, `_`, `0b` prefix or fractions.
 pub fn parse_number(text: &str) -> Option<u64> {
+    if let Some(hex) = text.strip_prefix('$') {
+        let (digits, scale) = split_scale(hex);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(digits, 16).ok()?.checked_mul(scale);
+    }
     let bytes = text.as_bytes();
     if !bytes.first()?.is_ascii_digit() {
-        return None;
+        // Hexadecimal digits and a base suffix, as `ABh`.
+        let radix = suffix_radix(*bytes.last()?).filter(|_| bytes.len() > 1)?;
+        let body = &text[..text.len() - 1];
+        if !body
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && char::from(b).is_digit(radix))
+        {
+            return None;
+        }
+        return u64::from_str_radix(body, radix).ok();
     }
     let last = *bytes.last()?;
     let (body, radix, scale) =
@@ -58,6 +76,12 @@ pub fn parse_number(text: &str) -> Option<u64> {
     }
     let value = u64::from_str_radix(body, radix).ok()?;
     value.checked_mul(scale)
+}
+
+/// A shift count as the low bits the hardware uses; the mask makes the
+/// conversion lossless.
+fn shift_count(count: u64) -> u32 {
+    (count & 63) as u32
 }
 
 /// `value` read as a signed number, as ld reads both sides of `/` and
@@ -190,33 +214,7 @@ impl<'a> Evaluator<'a> {
         }
         let lhs = lhs?;
         let rhs = self.eval(rhs)?;
-        match op {
-            PLUS => lhs.checked_add(rhs),
-            MINUS => lhs.checked_sub(rhs),
-            STAR => lhs.checked_mul(rhs),
-            // Signed, as in ld; the quotient of the smallest value by -1
-            // does not fit (ld itself crashes on it).
-            SLASH => signed(lhs).checked_div(signed(rhs)).map(unsigned),
-            PERCENT => signed(lhs).checked_rem(signed(rhs)).map(unsigned),
-            SHL => {
-                let shifted = lhs.checked_shl(u32::try_from(rhs).ok()?)?;
-                // Bits shifted out would be a silent overflow.
-                (shifted >> rhs == lhs).then_some(shifted)
-            }
-            SHR => lhs.checked_shr(u32::try_from(rhs).ok()?),
-            AMP => Some(lhs & rhs),
-            PIPE => Some(lhs | rhs),
-            CARET => Some(lhs ^ rhs),
-            AMP2 => Some(u64::from(rhs != 0)),
-            PIPE2 => Some(u64::from(rhs != 0)),
-            EQ2 => Some(u64::from(lhs == rhs)),
-            NEQ => Some(u64::from(lhs != rhs)),
-            LT => Some(u64::from(lhs < rhs)),
-            GT => Some(u64::from(lhs > rhs)),
-            LTEQ => Some(u64::from(lhs <= rhs)),
-            GTEQ => Some(u64::from(lhs >= rhs)),
-            _ => None,
-        }
+        binary(op, lhs, rhs)
     }
 
     fn call(&mut self, call: &CallExpr) -> Option<u64> {
@@ -224,6 +222,9 @@ impl<'a> Evaluator<'a> {
         match (call.func_name().as_str(), args.as_slice()) {
             ("ORIGIN", [arg]) => self.region_value(&region_name(arg)?, Bound::Origin),
             ("LENGTH", [arg]) => self.region_value(&region_name(arg)?, Bound::Length),
+            // The address of an output section in the syntax of SunOS's
+            // linker, `.text BIND(0x4000) : {`.
+            ("BIND", [addr]) => self.eval(addr),
             ("MIN", [a, b]) => Some(self.eval(a)?.min(self.eval(b)?)),
             ("MAX", [a, b]) => Some(self.eval(a)?.max(self.eval(b)?)),
             ("LOG2CEIL", [x]) => {
@@ -236,9 +237,15 @@ impl<'a> Evaluator<'a> {
             }
             ("ALIGN", [x, align]) => {
                 let (x, align) = (self.eval(x)?, self.eval(align)?);
-                x.checked_add(align.checked_sub(1)?)?
-                    .checked_div(align)?
-                    .checked_mul(align)
+                // ld returns `x` unchanged for a zero alignment.
+                if align == 0 {
+                    return Some(x);
+                }
+                Some(
+                    x.wrapping_add(align - 1)
+                        .wrapping_div(align)
+                        .wrapping_mul(align),
+                )
             }
             _ => None,
         }
@@ -307,6 +314,38 @@ impl<'a> Evaluator<'a> {
         let value = f(self);
         self.depth -= 1;
         value
+    }
+}
+
+/// `lhs op rhs` for a binary operator `op` of GNU ld, both sides known;
+/// `None` for a division by zero.
+pub(crate) fn binary(op: SyntaxKind, lhs: u64, rhs: u64) -> Option<u64> {
+    use SyntaxKind::*;
+    match op {
+        PLUS => Some(lhs.wrapping_add(rhs)),
+        MINUS => Some(lhs.wrapping_sub(rhs)),
+        STAR => Some(lhs.wrapping_mul(rhs)),
+        // Signed, as in ld. ld itself crashes on a zero divisor and on
+        // the quotient of the smallest value by -1; here only the
+        // zero divisor is unknown.
+        SLASH => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_div(signed(rhs)))),
+        PERCENT => (rhs != 0).then(|| unsigned(signed(lhs).wrapping_rem(signed(rhs)))),
+        // ld shifts at run time on a 64-bit value, so the hardware
+        // masks the count to its low six bits.
+        SHL => Some(lhs.wrapping_shl(shift_count(rhs))),
+        SHR => Some(lhs.wrapping_shr(shift_count(rhs))),
+        AMP => Some(lhs & rhs),
+        PIPE => Some(lhs | rhs),
+        CARET => Some(lhs ^ rhs),
+        AMP2 => Some(u64::from(lhs != 0 && rhs != 0)),
+        PIPE2 => Some(u64::from(lhs != 0 || rhs != 0)),
+        EQ2 => Some(u64::from(lhs == rhs)),
+        NEQ => Some(u64::from(lhs != rhs)),
+        LT => Some(u64::from(lhs < rhs)),
+        GT => Some(u64::from(lhs > rhs)),
+        LTEQ => Some(u64::from(lhs <= rhs)),
+        GTEQ => Some(u64::from(lhs >= rhs)),
+        _ => None,
     }
 }
 

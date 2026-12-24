@@ -9,6 +9,7 @@ use syntax::ast::{
 };
 use syntax::{Parse, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
+use crate::tree::right_token_at;
 use crate::{Analysis, FileId};
 
 /// What a name stands for.
@@ -36,6 +37,10 @@ pub struct Def {
     /// The whole definition, e.g. a memory region line or an assignment
     /// with its `PROVIDE(...)` and `;`.
     pub full_range: TextRange,
+    /// Whether it is a compound assignment, as `x += 1`, which reads the
+    /// symbol it assigns: GNU ld stops there unless something else defines
+    /// the symbol.
+    pub compound: bool,
 }
 
 /// A use of a name.
@@ -81,6 +86,7 @@ impl Model {
             Collector {
                 file,
                 model: &mut model,
+                section_type: None,
             }
             .collect(&parse.syntax_node());
         }
@@ -162,9 +168,7 @@ pub(crate) fn command_args(node: &SyntaxNode, keyword: &str) -> Vec<Name> {
 pub(crate) fn defining_node(an: &Analysis, def: &Def) -> Option<SyntaxNode> {
     use SyntaxKind::*;
     let root = an.parse(def.file).syntax_node();
-    let token = root
-        .token_at_offset(def.name_range.start())
-        .right_biased()?;
+    let token = right_token_at(&root, def.name_range.start())?;
     token.parent_ancestors().find(|n| {
         matches!(
             n.kind(),
@@ -187,6 +191,11 @@ pub(crate) fn assignment_of(an: &Analysis, def: &Def) -> Option<Assignment> {
 struct Collector<'a> {
     file: FileId,
     model: &'a mut Model,
+    /// The last section type met, as in `(TYPE = SHT_PROGBITS)`. They do
+    /// not nest, and the names in one come after it in the walk, so this
+    /// tells whether a name is in one without walking up from the name
+    /// through an expression of any depth.
+    section_type: Option<TextRange>,
 }
 
 impl Collector<'_> {
@@ -241,8 +250,12 @@ impl Collector<'_> {
                         self.reference(DefKind::Section, name.text(), name.syntax());
                     }
                 }
+                SECTION_TYPE => self.section_type = Some(node.text_range()),
                 NAME_REF => {
-                    if let Some(kind) = name_ref_kind(&node) {
+                    let in_section_type = self
+                        .section_type
+                        .is_some_and(|r| r.contains_range(node.text_range()));
+                    if let Some(kind) = name_ref_kind(&node, in_section_type) {
                         let name = NameRef::cast(node.clone()).map(|n| n.text());
                         self.reference(kind, name.unwrap_or_default(), &node);
                     }
@@ -254,19 +267,28 @@ impl Collector<'_> {
 
     /// The target of `sym = expr`, `PROVIDE(sym = expr)` and the like.
     fn assignment(&mut self, node: &SyntaxNode) {
-        let Some(target) = Assignment::cast(node.clone()).and_then(|a| a.target()) else {
+        let Some(assignment) = Assignment::cast(node.clone()) else {
+            return;
+        };
+        let Some(target) = assignment.target() else {
             return;
         };
         let full = match node.parent() {
             Some(p) if p.kind() == SyntaxKind::PROVIDE => p,
             _ => node.clone(),
         };
+        let compound = assignment
+            .op()
+            .is_some_and(|op| op.kind() != SyntaxKind::EQ);
         self.push_def(
             DefKind::Symbol,
             target.text(),
             target.syntax().text_range(),
             full.text_range(),
         );
+        if let Some(def) = self.model.defs.last_mut() {
+            def.compound = compound;
+        }
     }
 
     fn def(&mut self, kind: DefKind, name: Option<Name>, full: &SyntaxNode) {
@@ -296,6 +318,7 @@ impl Collector<'_> {
             file: self.file,
             name_range,
             full_range,
+            compound: false,
         });
     }
 
@@ -325,8 +348,9 @@ pub(crate) fn name_arg_kind(func: &str) -> Option<DefKind> {
 
 /// What a `NAME_REF` refers to, from where it is; `None` if it is no use
 /// of a defined name (an assignment target, a keyword argument such as
-/// `MAXPAGESIZE` in `CONSTANT(...)`, a section type such as `SHT_PROGBITS`).
-fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
+/// `MAXPAGESIZE` in `CONSTANT(...)`, a section type such as `SHT_PROGBITS`
+/// when `in_section_type`, as the [`Collector`] tells).
+fn name_ref_kind(name_ref: &SyntaxNode, in_section_type: bool) -> Option<DefKind> {
     use SyntaxKind::*;
     let parent = name_ref.parent()?;
     match parent.kind() {
@@ -351,7 +375,7 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
                 }
                 match func.as_str() {
                     "CONSTANT" => return None,
-                    // The segment name, as in `SEGMENT_START(text, 0x400000)`.
+                    // The segment name, as in `SEGMENT_START(text , 0x400000)`.
                     "SEGMENT_START"
                         if parent
                             .children()
@@ -368,10 +392,7 @@ fn name_ref_kind(name_ref: &SyntaxNode) -> Option<DefKind> {
     }
     // `.` alone is a `DOT_EXPR`, no `NAME_REF`.
     let text = name_ref.text();
-    if text == "SIZEOF_HEADERS" || text == "sizeof_headers" {
-        return None;
-    }
-    if name_ref.ancestors().any(|n| n.kind() == SECTION_TYPE) {
+    if text == "SIZEOF_HEADERS" || in_section_type {
         return None;
     }
     Some(DefKind::Symbol)

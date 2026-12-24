@@ -47,7 +47,7 @@ fn include_target(an: &Analysis, file: FileId, offset: TextSize) -> Option<FileI
     })?;
     an.resolved_includes(file)
         .into_iter()
-        .find(|&(start, _)| start == name.text_range().start())
+        .find(|&(at, _)| at.start() == name.text_range().start())
         .map(|(_, target)| target)
 }
 
@@ -137,6 +137,41 @@ fn occurrences(
     (defs, found)
 }
 
+/// The path of each `INCLUDE` of `file` whose file was found, and that
+/// file, in document order. A link covers the path only, not the quotes of
+/// a quoted one, so that an editor underlines just the file name.
+pub fn document_links(an: &Analysis, file: FileId) -> Vec<(TextRange, FileId)> {
+    an.resolved_includes(file)
+        .into_iter()
+        .map(|(range, target)| (inner_range(an, file, range), target))
+        .collect()
+}
+
+/// The ranges in `file` of what [`references`] finds for the name at
+/// `offset`, its definitions included, in document order; with each,
+/// whether it is a definition (a write) and not a use (a read). Empty off
+/// a name.
+pub fn document_highlights(
+    an: &Analysis,
+    file: FileId,
+    offset: TextSize,
+) -> Vec<(TextRange, bool)> {
+    let Some(at) = name_at(an, file, offset) else {
+        return Vec::new();
+    };
+    let (defs, found) = occurrences(an, file, &at, true);
+    let defined: HashSet<TextRange> = defs
+        .iter()
+        .filter(|d| d.file == file)
+        .map(|d| d.name_range)
+        .collect();
+    found
+        .into_iter()
+        .filter(|r| r.file == file)
+        .map(|r| (r.range, defined.contains(&r.range)))
+        .collect()
+}
+
 /// Why the name at `offset` cannot be renamed.
 fn renameable(an: &Analysis, file: FileId, offset: TextSize) -> Result<NameAt, String> {
     let root = an.parse(file).syntax_node();
@@ -169,7 +204,7 @@ pub fn prepare_rename(an: &Analysis, file: FileId, offset: TextSize) -> Option<T
 }
 
 /// `range` without the quotes around the name, if it has any.
-fn inner_range(an: &Analysis, file: FileId, range: TextRange) -> TextRange {
+pub(crate) fn inner_range(an: &Analysis, file: FileId, range: TextRange) -> TextRange {
     let text = &an.file_text(file)[range];
     if !text.starts_with('"') {
         return range;
@@ -216,13 +251,19 @@ pub fn rename(
         .collect())
 }
 
-fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
+pub(crate) fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
     let tokens = lex(name);
     let single_ident = matches!(tokens.as_slice(), [t]
         if t.kind == SyntaxKind::IDENT && usize::from(t.len) == name.len());
     if !single_ident || name == "." {
         return Err(format!("`{name}` is not a valid name"));
     }
+    check_not_reserved(kind, name)
+}
+
+/// Why the one name `name` cannot be written unquoted for a `kind`, if ld
+/// or the grammar reads it as something else.
+pub(crate) fn check_not_reserved(kind: DefKind, name: &str) -> Result<(), String> {
     // A keyword would change the meaning of the script (the letters of
     // memory attributes are keywords only inside attribute lists).
     if docs::lookup(name).is_some_and(|d| d.kind != DocKind::MemoryAttr) {
@@ -241,5 +282,35 @@ fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String> {
     if reserved.contains(&name) || LEGACY.contains(&name) {
         return Err(format!("`{name}` is reserved here"));
     }
+    // Symbols are used in expressions, and ld reads the name of a region
+    // declared after another one in the lookahead of the expression before
+    // it, where it ends the name at `-` and `+`: `FD-CAN` reads as the
+    // number `F` with the radix letter `D`, then `-CAN`.
+    let read = match kind {
+        DefKind::Region => name.split(['-', '+']).next().unwrap_or(name),
+        _ => name,
+    };
+    let in_expression = matches!(kind, DefKind::Symbol | DefKind::Region);
+    if reads_as_number(read, in_expression) {
+        return Err(format!("ld reads `{read}` as a number"));
+    }
     Ok(())
+}
+
+/// Whether GNU ld (2.42) reads `name`, unquoted, as a number: `$` and hex
+/// digits, with `K` or `M` after them or not (`$AB` is 0xab), anywhere;
+/// in an expression also hex digits and a radix letter, `h`, `x`, `o`,
+/// `b` or `d` in either case (`ABH` is 0xab, `BBB` is `BB` in binary). A
+/// longer name is a name: ld takes the longest word it can read.
+fn reads_as_number(name: &str, in_expression: bool) -> bool {
+    let hex = |digits: &str| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+    if let Some(digits) = name.strip_prefix('$') {
+        if hex(digits.strip_suffix(['K', 'k', 'M', 'm']).unwrap_or(digits)) {
+            return true;
+        }
+    }
+    in_expression
+        && name
+            .strip_suffix(['H', 'h', 'X', 'x', 'O', 'o', 'B', 'b', 'D', 'd'])
+            .is_some_and(hex)
 }

@@ -37,8 +37,7 @@ fn child<N: AstNode>(node: &SyntaxNode) -> Option<N> {
     children(node).next()
 }
 
-/// The text of a quoted string without its quotes (an unterminated string
-/// loses only the opening quote).
+/// The text of a quoted string without its quotes.
 fn unquote(text: &str) -> &str {
     let text = text.strip_prefix('"').unwrap_or(text);
     text.strip_suffix('"').unwrap_or(text)
@@ -48,6 +47,10 @@ fn unquote(text: &str) -> &str {
 fn name_text(node: &SyntaxNode) -> String {
     match node.first_token() {
         Some(t) if t.kind() == SyntaxKind::STRING => unquote(t.text()).to_string(),
+        // A token that spans the node is all its text: taken as it is,
+        // without the walk over the tokens of the node that `SyntaxText`
+        // makes.
+        Some(t) if t.text_range() == node.text_range() => t.text().to_string(),
         _ => node.text().to_string(),
     }
 }
@@ -277,6 +280,23 @@ impl VersionNode {
     }
 }
 
+/// Whether `kind` is an assignment operator, `=`, `+=`, ...
+fn is_assign_op(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        EQ | PLUS_EQ
+            | MINUS_EQ
+            | STAR_EQ
+            | SLASH_EQ
+            | SHL_EQ
+            | SHR_EQ
+            | AMP_EQ
+            | PIPE_EQ
+            | CARET_EQ
+    )
+}
+
 impl Assignment {
     /// The assigned symbol; `None` for `.` (see [`Assignment::target_is_dot`])
     /// or a missing target.
@@ -291,35 +311,26 @@ impl Assignment {
         matches!(self.lhs(), Some(Expr::Dot(_)))
     }
 
-    /// The expression before the operator.
+    /// The expression before the operator, in one pass over the children
+    /// up to the operator.
     fn lhs(&self) -> Option<Expr> {
-        let op = self.op()?;
-        self.0
-            .children()
-            .take_while(|n| n.text_range().end() <= op.text_range().start())
-            .find_map(Expr::cast)
+        let mut lhs = None;
+        for child in self.0.children_with_tokens() {
+            match child {
+                rowan::NodeOrToken::Token(t) if is_assign_op(t.kind()) => return lhs,
+                rowan::NodeOrToken::Node(n) if lhs.is_none() => lhs = Expr::cast(n),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The assignment operator, `=`, `+=`, ...
     pub fn op(&self) -> Option<SyntaxToken> {
-        use SyntaxKind::*;
         self.0
             .children_with_tokens()
             .filter_map(|e| e.into_token())
-            .find(|t| {
-                matches!(
-                    t.kind(),
-                    EQ | PLUS_EQ
-                        | MINUS_EQ
-                        | STAR_EQ
-                        | SLASH_EQ
-                        | SHL_EQ
-                        | SHR_EQ
-                        | AMP_EQ
-                        | PIPE_EQ
-                        | CARET_EQ
-                )
-            })
+            .find(|t| is_assign_op(t.kind()))
     }
 
     /// The assigned expression (the one after the target).
@@ -493,11 +504,35 @@ impl ParenExpr {
 }
 
 impl CallExpr {
+    /// The function called, as GNU ld reads its name: `ORIGIN` for `o` and
+    /// `org`, and `LENGTH` for `l` and `len`, where they are the first word
+    /// of an output section's address, as in `.text o(RAM) :` (GNU ld 2.42
+    /// reads that word in its SCRIPT state, where these are keywords).
     pub fn func_name(&self) -> String {
+        let Some(token) = self.0.first_token() else {
+            return String::new();
+        };
+        let name = token.text();
+        match name {
+            "o" | "org" if self.starts_section_address() => "ORIGIN".to_string(),
+            "l" | "len" if self.starts_section_address() => "LENGTH".to_string(),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Whether the call is the first word of an output section's address.
+    fn starts_section_address(&self) -> bool {
+        let start = self.0.text_range().start();
         self.0
-            .first_token()
-            .map(|t| t.text().to_string())
-            .unwrap_or_default()
+            .ancestors()
+            .skip(1)
+            .take_while(|n| n.text_range().start() == start)
+            .find(|n| !matches!(n.kind(), SyntaxKind::BIN_EXPR | SyntaxKind::TERNARY_EXPR))
+            .is_some_and(|n| {
+                n.kind() == SyntaxKind::SECTION_ADDR
+                    && n.parent()
+                        .is_some_and(|s| s.kind() == SyntaxKind::OUTPUT_SECTION)
+            })
     }
 
     pub fn args(&self) -> impl Iterator<Item = Expr> {

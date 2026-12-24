@@ -1,6 +1,7 @@
 //! `VERSION { [name] { global: patterns; local: ...; extern "C++" { ... }; } [dep]; ... }`.
 
-use super::at_command_start;
+use super::{at_command_start, top_level_cmd_named, Cmd};
+use crate::lexer::LexMode;
 use crate::parser::{Marker, Parser};
 use crate::SyntaxKind::{self, *};
 
@@ -9,18 +10,32 @@ const PATTERN_TOKENS: &[SyntaxKind] = &[
     IDENT, NUMBER, STRING, STAR, QUESTION, L_BRACK, R_BRACK, COLON, MINUS, PLUS, TILDE, BANG,
 ];
 
-/// The current token must be `{`.
+/// The current token must be `{`. GNU ld reads what follows it in the
+/// states of version scripts ([`LexMode::Version`]), up to its `}`, and
+/// commands after that.
 pub(super) fn block(p: &mut Parser) {
     p.bump(L_CURLY);
+    p.relex(LexMode::Version);
+    let mut nodes = 0;
     loop {
+        let before = p.progress();
         match p.current() {
             R_CURLY | EOF => break,
-            _ if at_command_start(p) => break,
-            IDENT | NUMBER | STRING | L_CURLY => version_node(p),
+            _ if at_command_after_version(p) => break,
+            IDENT | NUMBER | STRING | L_CURLY => {
+                version_node(p);
+                nodes += 1;
+            }
             _ => p.err_and_bump("expected a version node"),
         }
+        p.ensure_progress(before);
+    }
+    // GNU ld wants a node at least: `VERSION { }` is a syntax error.
+    if nodes == 0 && p.at(R_CURLY) {
+        p.error_at_current("`VERSION` takes at least one version node");
     }
     p.expect(R_CURLY);
+    p.relex(LexMode::Script);
 }
 
 fn version_node(p: &mut Parser) {
@@ -36,7 +51,7 @@ fn version_node(p: &mut Parser) {
     }
     // A name right after `}` is the parent version, unless it starts the
     // next node.
-    if p.at_any(&[IDENT, NUMBER, STRING]) && p.nth(1) != L_CURLY && !at_command_start(p) {
+    if p.at_any(&[IDENT, NUMBER, STRING]) && p.nth(1) != L_CURLY && !at_command_after_version(p) {
         let dep = p.start();
         glue(p);
         dep.complete(p, NAME_REF);
@@ -53,6 +68,27 @@ fn glue(p: &mut Parser) {
     }
 }
 
+/// Whether a command starts here that ends a `VERSION` block left
+/// unclosed. GNU ld reads no commands in the block: the word of one is
+/// the name of a version node there before a `{` (but for a block command
+/// whose `{` no scope follows, as `MEMORY { R : ...`), and a symbol before
+/// a `;`, `,` or `}`, as in `global: INSERT;`.
+fn at_command_after_version(p: &Parser) -> bool {
+    if !at_command_start(p) {
+        return false;
+    }
+    match p.nth(1) {
+        SEMICOLON | COMMA | R_CURLY => false,
+        L_CURLY => {
+            let block = matches!(top_level_cmd_named(p.current_text()), Some(Cmd::Block(_)));
+            let label = matches!(p.nth_text(2), "global" | "local") && p.nth(3) == COLON;
+            let scope = label || p.nth_text(2) == "extern" || p.nth(2) == R_CURLY;
+            block && !scope
+        }
+        _ => true,
+    }
+}
+
 fn at_label(p: &Parser) -> bool {
     (p.at_kw("global") || p.at_kw("local")) && p.nth(1) == COLON && p.nth(2) != COLON
 }
@@ -65,9 +101,10 @@ fn at_extern(p: &Parser) -> bool {
 fn scopes(p: &mut Parser) {
     let mut scope: Option<Marker> = None;
     loop {
-        if p.at_any(&[R_CURLY, EOF]) || at_command_start(p) {
+        if p.at_any(&[R_CURLY, EOF]) || at_command_after_version(p) {
             break;
         }
+        let before = p.progress();
         if at_label(p) {
             if let Some(m) = scope.take() {
                 m.complete(p, VERSION_SCOPE);
@@ -89,6 +126,7 @@ fn scopes(p: &mut Parser) {
         } else {
             p.err_and_bump("expected a symbol pattern");
         }
+        p.ensure_progress(before);
     }
     if let Some(m) = scope.take() {
         m.complete(p, VERSION_SCOPE);

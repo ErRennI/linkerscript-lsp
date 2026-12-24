@@ -1,0 +1,2 @@
+/* An input file for the probes, named in their INPUT and GROUP lists: */
+/* ld reads a text file there as a linker script, and this one is empty. */

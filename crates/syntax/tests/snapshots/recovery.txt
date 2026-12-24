@@ -76,6 +76,7 @@ SCRIPT@0..100
           NUMBER@91..92 "0"
   WHITESPACE@92..93 " "
   COMMENT@93..100 "/* open"
+error 15..18: `ENTRY` takes one name
 error 22..22: expected `)`
 error 23..29: expected a command or assignment
 error 47..48: unmatched `}`

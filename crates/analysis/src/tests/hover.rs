@@ -102,6 +102,49 @@ fn hover_symbol_without_value() {
 }
 
 #[test]
+fn glued_name_has_no_quotient() {
+    // GNU ld 2.42 reads `y/2` as one symbol, which is not defined here.
+    let glued = md("y = 8; x$0 = y/2;");
+    assert!(!glued.contains("= 0x"), "{glued}");
+    assert!(glued.contains("x = y/2;"), "{glued}");
+    assert_eq!(at("y = 8; x = y/$02;"), None);
+    // With spaces it is a division.
+    let spaced = md("y = 8; x$0 = y / 2;");
+    assert!(spaced.contains("= 0x4"), "{spaced}");
+}
+
+#[test]
+fn hover_on_a_glued_name_is_that_of_the_whole_name() {
+    // GNU ld 2.42 reads `SIZEOF_HEADERS/2` and `ALIGN/2` as symbols, not
+    // as the keywords they start with (probe linkfail_glued_keywords): an
+    // undefined one has no hover, and no keyword doc.
+    for text in [
+        "x = SIZEOF_HEA$0DERS/2;",
+        "x = AL$0IGN/2;",
+        "x = ALIGN/$02;",
+        "SECTIONS { .t : { *(.text) } > RAM$0:text }",
+    ] {
+        assert_eq!(at(text), None, "{text}");
+    }
+    // A defined one shows its definition, and the hover covers all of it.
+    for (text, name, def) in [
+        ("y/2 = 4; x = y$0/2;", "y/2", "y/2 = 4;"),
+        ("y/2 = 4; x = y/$02;", "y/2", "y/2 = 4;"),
+        ("y$0/2 = 4; x = y/2;", "y/2", "y/2 = 4;"),
+        ("ALIGN/2 = 4; x = AL$0IGN/2;", "ALIGN/2", "ALIGN/2 = 4;"),
+        (
+            "SIZEOF_HEADERS/2 = 4; x = SIZEOF_HEA$0DERS/2;",
+            "SIZEOF_HEADERS/2",
+            "SIZEOF_HEADERS/2 = 4;",
+        ),
+    ] {
+        let (shown, md) = at(text).unwrap_or_else(|| panic!("{text:?}: no hover"));
+        assert_eq!(shown, name, "{text}");
+        assert!(md.contains(def), "{text}: {md}");
+    }
+}
+
+#[test]
 fn hover_known_runtime_symbol() {
     let md = md("EXTERN(x);\nPROVIDE(a = Defaul$0tHandler);");
     assert!(
@@ -128,6 +171,13 @@ fn hover_section() {
     assert!(md.contains(">RAM"), "{md}");
     assert!(md.contains("AT>RAM") || md.contains("AT> RAM"), "{md}");
     assert!(!md.contains("*(.text)"), "{md}");
+}
+
+#[test]
+fn hover_shows_the_wrapped_value() {
+    // ld assigns 0xffffffffffffffff to `0 - 1` (nm on ld 2.42).
+    let (_, md) = at("x = 0 $0- 1;").unwrap();
+    assert!(md.contains("= 0xffffffffffffffff"), "{md}");
 }
 
 #[test]

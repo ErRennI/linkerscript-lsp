@@ -121,3 +121,42 @@ fn workspace_symbols_do_not_repeat_shared_definitions() {
     );
     assert_eq!(workspace_symbols(&an, "shared").len(), 1);
 }
+
+/// The output sections of the outline of `text`, and the errors of its
+/// diagnostics.
+fn sections_and_errors(text: &str) -> (Vec<String>, Vec<crate::Diagnostic>) {
+    let (an, file, _) = fixture(text);
+    let symbols = document_symbols(&an, file);
+    let sections = symbols
+        .iter()
+        .filter(|s| s.name == "SECTIONS")
+        .flat_map(|s| s.children.iter().map(|c| c.name.clone()))
+        .collect();
+    let errors = crate::diagnostics(&an, file)
+        .into_iter()
+        .filter(|d| d.severity == crate::Severity::Error)
+        .collect();
+    (sections, errors)
+}
+
+#[test]
+fn half_typed_tail_keeps_next_section() {
+    for tail in [">", "AT>", ":", "=", "AT("] {
+        let text = format!("SECTIONS {{ .a : {{ *(.a) }} {tail}\n .b : {{ *(.b) }} }}");
+        let (sections, errors) = sections_and_errors(&text);
+        assert_eq!(sections, [".a", ".b"], "{tail}");
+        assert_eq!(errors.len(), 1, "{tail}: {errors:?}");
+        let first_line = text.find('\n').unwrap();
+        assert!(
+            usize::from(errors[0].range.end()) <= first_line,
+            "{tail}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn unclosed_list_keeps_next_section() {
+    let (sections, errors) = sections_and_errors("SECTIONS { .a : { *(.a\n .b 0x100 : { *(.b) } }");
+    assert_eq!(sections, [".a", ".b"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

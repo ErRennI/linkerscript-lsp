@@ -208,17 +208,40 @@ fn builtins_and_keywords_are_not_refs() {
     let (an, file, _) = fixture(
         "SECTIONS {\n\
              . = SEGMENT_START(\"text-segment\", base) + SIZEOF_HEADERS;\n\
-             . = SEGMENT_START(ldata, .) + sizeof_headers;\n\
+             . = SEGMENT_START(ldata , .) + sizeof_headers;\n\
              . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));\n\
              .note (TYPE = SHT_NOTE) : { *(.note) }\n\
              .ro (READONLY (TYPE = SHT_PROGBITS)) : { *(.ro) }\n\
              x = ALIGN(8) + ALIGN(., 4) + NEXT(0x10);\n\
          }\n",
     );
-    assert_eq!(refs(&an, file), named(&[(Symbol, "base")]));
+    // GNU ld 2.42 knows `SIZEOF_HEADERS` in capitals only: `sizeof_headers`
+    // is a symbol ("undefined symbol `sizeof_headers' referenced in
+    // expression").
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Symbol, "base"), (Symbol, "sizeof_headers")])
+    );
     assert_eq!(
         defs(&an, file),
         named(&[(Section, ".note"), (Section, ".ro"), (Symbol, "x")])
+    );
+}
+
+#[test]
+fn regions_and_sections_named_in_section_types_are_refs() {
+    // Only symbols are no refs in `(TYPE = ...)`: the argument of `ORIGIN`,
+    // `SIZEOF` and the like there still names a region or a section.
+    let (an, file, _) = fixture(
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n\
+         SECTIONS {\n\
+             .data (TYPE = ORIGIN(RAM) ? 1 : 1) : { *(.data) } >RAM\n\
+             .bss (TYPE = SIZEOF(.data) + SHT_NOBITS) : { *(.bss) }\n\
+         }\n",
+    );
+    assert_eq!(
+        refs(&an, file),
+        named(&[(Region, "RAM"), (Region, "RAM"), (Section, ".data")])
     );
 }
 
@@ -286,6 +309,23 @@ fn glued_names_are_one_name() {
             (Phdr, "text-1"),
             (Region, "RAM-2"),
             (Section, ".x+y"),
+        ])
+    );
+}
+
+#[test]
+fn glued_names_in_expressions_are_one_ref() {
+    // In expressions GNU ld 2.42 reads `y/2`, `a~b` and `./2` as one symbol
+    // each, but `c-1` as a subtraction.
+    let (an, file, _) = fixture("y = 8;\nx = y/2 + a~b * ./2 - c-1;\n");
+    assert_eq!(defs(&an, file), named(&[(Symbol, "y"), (Symbol, "x")]));
+    assert_eq!(
+        refs(&an, file),
+        named(&[
+            (Symbol, "y/2"),
+            (Symbol, "a~b"),
+            (Symbol, "./2"),
+            (Symbol, "c")
         ])
     );
 }

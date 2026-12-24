@@ -82,11 +82,13 @@ order:
      closest existing names of the same kind (at most 3, by edit distance,
      only when they are reasonably close).
    - Undefined region: "Add `<name>` to MEMORY". It inserts
-     `<name> (rwx) : ORIGIN = 0, LENGTH = 0` into the MEMORY block of the
+     `<name> : ORIGIN = 0, LENGTH = 0` (as built: no `(rwx)`, which would pull
+     unassigned input sections into the new region) into the MEMORY block of the
      file, or of the first file in the include closure that has one. If no
      such block exists, it creates one.
-   - Glued comma (phase 1): "Insert a space after the comma" and "Remove the
-     comma".
+   - Glued comma (phase 1): "Remove the comma". (As built: "Insert a space
+     after the comma" was dropped, because ld still reads `.a, .b` as the
+     pattern `.a,`; and the fix removes every glued comma of the list.)
    - Glued operator (phase 1): "Add spaces around `/`" (or the operator in
      question).
    - Assignment read as a file name (phase 1): "Add spaces around `=`".
@@ -256,3 +258,11 @@ override any of them.
    - A tie goes to the first line ending in the file. A file with no line
      endings gets `\n`.
    - Idempotence is tested on files with mixed endings.
+   - **As built:**
+     - The dominant ending counts only the line breaks between tokens, not
+       those inside comments or strings. Counting those cannot be
+       idempotent: in `/*\r\n\r\n\r\n*/\n\n\n\n\nENTRY(a)\n`, the
+       formatter keeps the comment's breaks but drops blank lines, which
+       would flip the majority.
+     - A tie goes to the first such break, and a file with none gets `\n`.
+     - A lone `\r` is not a line ending.

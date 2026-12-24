@@ -1,7 +1,7 @@
 //! Completion: the context at the cursor and the candidates offered there.
 
 use crate::test_utils::{fixture, multi_fixture_with_cursor};
-use crate::{completions, CompletionItem, CompletionKind};
+use crate::{completion_word, completions, CompletionItem, CompletionKind};
 
 fn complete(text: &str) -> Vec<CompletionItem> {
     let (an, file, offset) = fixture(text);
@@ -138,6 +138,139 @@ fn regions_from_included_file() {
     assert_eq!(labels(&items), ["FLASH"]);
 }
 
+// Names with ld's characters.
+
+/// The name being typed at `$0` in `text`, which an accepted item replaces.
+#[track_caller]
+fn assert_word(text: &str, expected: &str) {
+    let (an, file, offset) = fixture(text);
+    let word = completion_word(&an, file, offset);
+    assert_eq!(&an.file_text(file)[word], expected, "{text:?}");
+    assert!(word.contains_inclusive(offset), "{text:?}: {word:?}");
+}
+
+const MINUS_REGIONS: &str = "MEMORY{RAM:o=0,l=1 RAM-2:o=1,l=1}";
+
+#[test]
+fn completes_region_with_minus() {
+    for rest in [
+        " SECTIONS{.d:{} >RAM-$0",
+        " SECTIONS{.d:{} >RAM-$0 }",
+        " SECTIONS{.d:{} >RAM AT>RAM-$0 }",
+        // ld reads the argument as a name in commands: `-` is part of it.
+        " x = ORIGIN(RAM-$0);",
+        " x = LENGTH(RAM-$0",
+    ] {
+        let text = format!("{MINUS_REGIONS}{rest}");
+        assert_contains(&text, "RAM-2");
+        assert_word(&text, "RAM-");
+    }
+}
+
+#[test]
+fn completes_after_slash_in_pattern() {
+    for (text, word) in [
+        ("SECTIONS { .t : { build/$0 } }", "build/"),
+        ("SECTIONS { .t : { *(.a) build/*$0 } }", "build/*"),
+        ("SECTIONS { .t : { /$0 } }", "/"),
+        ("SECTIONS { .t : { lib-$0", "lib-"),
+    ] {
+        assert_contains(text, "KEEP");
+        assert_word(text, word);
+    }
+}
+
+#[test]
+fn a_glued_slash_in_an_expression_is_part_of_the_name() {
+    // ld reads `y/` as one name: only what completes it is offered, not the
+    // operands of a division.
+    assert_labels("y = 1; x = y/$0", &[]);
+    assert_labels("y = 1; x = y/$0;", &[]);
+    assert_labels("y = 1; y/z = 2; x = y/$0;", &["y/z"]);
+    assert_labels("y = 1; a~b = 2; x = a~$0", &["a~b"]);
+    assert_word("y/z = 2; x = y/$0;", "y/");
+    // With a space, `/` divides.
+    assert_contains("y = 1; x = y / $0", "y");
+    assert_word("y = 1; x = y / $0", "");
+    // In a quoted name, `/` and `~` are no part of a name ld reads on.
+    for text in [
+        "\"y/z\" = 1; abc = 2;\nx = \"y/z\"$0;",
+        "\"a~b\" = 1; abc = 2;\nx = \"a~b\"$0",
+    ] {
+        assert_contains(text, "abc");
+    }
+}
+
+#[test]
+fn completion_word_follows_the_lexer_mode() {
+    // `-` is an operator in expressions, a name character in commands.
+    assert_word("x = RAM-$0", "");
+    assert_contains("RAM = 1; x = RAM-$0", "RAM");
+    assert_word("x = RAM-$0;", "");
+    assert_word("SECTIONS { .t : { } >$0 }", "");
+    assert_word("SECTIONS { .t : { } > $0", "");
+    assert_word("PROVIDE(_e$0", "_e");
+    assert_word("x = SIZEOF(.te$0xt)", ".text");
+    assert_word("SECTIONS { .t : { } >RA$0M-2 }", "RAM-2");
+    assert_word("SECTIONS { .t : { } >RAM-2$0 }", "RAM-2");
+    assert_word("SECTIONS {\r\n .t : { } >RAM-$0\r\n}\r\n", "RAM-");
+    assert_word("SECTIONS { .t : { } >\"my reg$0", "\"my reg");
+}
+
+/// Asserts what accepting `label` at `$0` in `text` inserts: the label
+/// itself for `None`.
+#[track_caller]
+fn assert_inserts(text: &str, label: &str, quoted: Option<&str>) {
+    assert_eq!(
+        item(text, label).insert_snippet.as_deref(),
+        quoted,
+        "{text:?}"
+    );
+}
+
+#[test]
+fn a_name_is_inserted_bare_where_ld_reads_it_bare() {
+    for rest in [
+        " SECTIONS{.d:{} >RAM-$0",
+        " SECTIONS{.d:{} AT>RAM-$0",
+        " x = ORIGIN(RAM-$0);",
+        " x = LENGTH($0",
+    ] {
+        assert_inserts(&format!("{MINUS_REGIONS}{rest}"), "RAM-2", None);
+    }
+    assert_inserts("PHDRS{a-b PT_LOAD;} SECTIONS{.d:{} :$0", "a-b", None);
+    // Names ld reads as numbers keep their quotes.
+    for name in ["BBB", "FD-CAN", "$AB"] {
+        let text = format!("MEMORY{{RAM:o=0,l=1 \"{name}\":o=1,l=1}} SECTIONS{{.d:{{}} >$0");
+        let quoted = item(&text, name).insert_snippet;
+        assert!(
+            quoted.is_some_and(|q| q.starts_with('"')),
+            "{name} is not quoted"
+        );
+    }
+    // `-` is an operator in an expression.
+    assert_inserts("\"a-b\" = 1; x = $0", "a-b", Some("\"a-b\""));
+}
+
+#[test]
+fn completion_word_is_the_whole_name_at_the_cursor() {
+    assert_word("SECTIONS { .data : { } >CC$0X }", "CCX");
+    assert_word("SECTIONS { .data : { } >CC$0 }", "CC");
+    assert_word("SECTIONS { .data : { } >CC$0) }", "CC");
+    assert_word("SECTIONS { .data : { } >\"CC RAM\"$0 }", "\"CC RAM\"");
+    assert_word("$0", "");
+    // The cursor before a name is not in it.
+    assert_word("$0CC", "");
+}
+
+#[test]
+fn completion_word_stays_on_the_line_of_the_cursor() {
+    assert_word("x = \"ab\ncd\"$0;", "cd\"");
+    assert_word("x = \"ab\r\ncd\"$0;", "cd\"");
+    assert_word("x = \"a$0b\ncd\";", "\"ab");
+    assert_word("x = \"a$0b\r\ncd\";", "\"ab");
+}
+
 // Output sections.
 
 #[test]
@@ -164,10 +297,9 @@ fn section_name_needing_quotes() {
         ".note.gnu.build-id",
     );
     assert_eq!(item.kind, CompletionKind::Section);
-    assert_eq!(
-        item.insert_snippet.as_deref(),
-        Some("\".note.gnu.build-id\"")
-    );
+    // ld reads the argument of a section function as a name in commands.
+    assert_eq!(item.insert_snippet, None);
+    assert_inserts("SECTIONS{\"a b\":{} x = SIZEOF($0", "a b", Some("\"a b\""));
 }
 
 #[test]

@@ -11,10 +11,12 @@ use std::collections::HashSet;
 use syntax::ast::{Assignment, AstNode, CallExpr};
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
+use crate::code_actions::is_bare_name;
 use crate::docs::{self, DocKind};
 use crate::model::name_arg_kind;
+use crate::tree::left_token_at;
 use crate::workspace::BLOCK_STATEMENTS;
-use crate::{Analysis, DefKind, FileId, FragmentKind, TextSize};
+use crate::{Analysis, DefKind, FileId, FragmentKind, TextRange, TextSize};
 
 use SyntaxKind::*;
 
@@ -107,7 +109,7 @@ const BODY_KEYWORDS: &[&str] = &[
 const SECTION_TYPES: &[&str] = &["NOLOAD", "COPY", "INFO", "OVERLAY", "READONLY"];
 
 /// The names `CONSTANT(...)` takes.
-const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
+pub(crate) const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
 
 /// Tokens that can end an item of a block, such as `;` or the `)` of
 /// `KEEP(...)`, as opposed to tokens that something must follow, such as
@@ -136,10 +138,104 @@ enum Context {
     ConstantName,
 }
 
+/// The name being typed at `offset` in `file`, which an accepted item
+/// replaces: all of the name, as GNU ld reads it there, that holds the
+/// character before `offset`, so that no part of it or of its quotes is
+/// left over. So `RAM-` is one name after `>`, but not in an expression,
+/// where `y/` is one. It stays within the line of `offset` (as LSP asks of
+/// a completion edit), and is empty at `offset` without a name.
+pub fn completion_word(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
+    let text = an.file_text(file);
+    let at = usize::from(offset);
+    let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
+    // Offsets of the text fit in `u32`, as those of the name do.
+    let (line_start, line_end) = (
+        TextSize::from(line_start as u32),
+        TextSize::from(line_end as u32),
+    );
+    // A string being typed: from its `"` to the end of the line.
+    if let Some(quote) = open_quote_on_line(an, file, offset) {
+        return TextRange::new(quote, line_end.max(offset));
+    }
+    let root = an.parse(file).syntax_node();
+    let Some(name) = Name::at(&root, offset) else {
+        return TextRange::empty(offset);
+    };
+    let range = name.range();
+    TextRange::new(
+        range.start().max(line_start),
+        range.end().min(line_end).max(offset),
+    )
+}
+
+/// The start of the `"` before `offset` on its line that no `"` follows in
+/// the file, if there is one: a string being typed. ld skips such a `"`,
+/// and the parser does (see [`syntax::Parse::invalid_chars`]), but what
+/// follows it on its line is taken to be in the string, where nothing is
+/// completed. (There is one such `"` at most, the last of the file.)
+fn open_quote_on_line(an: &Analysis, file: FileId, offset: TextSize) -> Option<TextSize> {
+    let text = an.file_text(file);
+    let quote = an
+        .parse(file)
+        .invalid_chars()
+        .iter()
+        .find(|range| text[**range].starts_with('"'))?
+        .start();
+    let between = &text[usize::from(quote)..usize::from(offset.max(quote))];
+    (quote < offset && !between.contains(['\n', '\r'])).then_some(quote)
+}
+
+/// A name as GNU ld reads it where it is written: its first and last
+/// tokens. The parser has joined them in the lexer mode of that place,
+/// into a name or pattern node.
+struct Name {
+    first: SyntaxToken,
+    last: SyntaxToken,
+}
+
+impl Name {
+    /// The name that holds the character before `offset`. A word that is
+    /// part of no name node, such as a keyword, counts as a name.
+    fn at(root: &SyntaxNode, offset: TextSize) -> Option<Name> {
+        if offset == TextSize::from(0) || offset > root.text_range().end() {
+            return None;
+        }
+        let token = left_token_at(root, offset)?;
+        if token.kind().is_trivia() {
+            return None;
+        }
+        let parent = token.parent()?;
+        if matches!(
+            parent.kind(),
+            NAME | NAME_REF | FILE_PATTERN | SECTION_PATTERN
+        ) {
+            return Some(Name {
+                first: parent.first_token()?,
+                last: parent.last_token()?,
+            });
+        }
+        matches!(token.kind(), IDENT | STRING).then(|| Name {
+            first: token.clone(),
+            last: token,
+        })
+    }
+
+    fn range(&self) -> TextRange {
+        TextRange::new(
+            self.first.text_range().start(),
+            self.last.text_range().end(),
+        )
+    }
+}
+
 /// The completion candidates at `offset` in `file`, deduplicated and
 /// sorted by label. Empty inside a comment, a string or a number, and
 /// where nothing is known to fit.
 pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<CompletionItem> {
+    if open_quote_on_line(an, file, offset).is_some() {
+        return Vec::new();
+    }
     let root = an.parse(file).syntax_node();
     let Some(cursor) = Cursor::at(&root, offset) else {
         return Vec::new();
@@ -152,7 +248,7 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
             .defs()
             .iter()
             .filter(|d| d.kind == kind && !(kind == DefKind::Section && d.name == "/DISCARD/"))
-            .map(|d| name_item(item_kind, &d.name))
+            .map(|d| name_item(kind, item_kind, &d.name))
             .collect()
     };
     let items = match context {
@@ -199,15 +295,25 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
         }
         Context::ConstantName => keywords(CONSTANT_NAMES),
     };
-    dedup_and_sort(items)
+    let mut items = dedup_and_sort(items);
+    // In an expression, ld reads on through a `/` or `~` written right
+    // after a name: `y/` is no division, and only what completes that name
+    // is offered. (In a quoted name, as `"y/z"`, they are no such thing.)
+    if context == Context::Expr {
+        let typed =
+            &an.file_text(file)[TextRange::new(completion_word(an, file, offset).start(), offset)];
+        if typed.contains(['/', '~']) && !typed.starts_with('"') {
+            items.retain(|i| i.label.starts_with(typed));
+        }
+    }
+    items
 }
 
 /// The tokens around the cursor.
 struct Cursor {
     offset: TextSize,
-    /// The name being typed: the identifier or quoted name that the cursor
-    /// is in or right after.
-    word: Option<SyntaxToken>,
+    /// The name being typed, which the cursor is in or right after.
+    word: Option<Name>,
     /// The last token before the word, or before the cursor without one,
     /// trivia skipped.
     prev: Option<SyntaxToken>,
@@ -224,21 +330,20 @@ impl Cursor {
         let left = if offset == TextSize::from(0) {
             None
         } else {
-            root.token_at_offset(offset).left_biased()
+            left_token_at(root, offset)
         };
-        let mut word = None;
-        let mut before = left.clone();
         if let Some(token) = &left {
-            match token.kind() {
-                COMMENT | STRING if is_inside(token, offset) => return None,
-                NUMBER => return None,
-                IDENT | STRING => {
-                    word = left.clone();
-                    before = token.prev_token();
-                }
-                _ => {}
+            if matches!(token.kind(), COMMENT | STRING) && is_inside(token, offset) {
+                return None;
             }
         }
+        let word = Name::at(root, offset);
+        let before = match &word {
+            Some(name) => name.first.prev_token(),
+            // A number that is no part of a name.
+            None if left.as_ref().is_some_and(|t| t.kind() == NUMBER) => return None,
+            None => left,
+        };
         Some(Cursor {
             offset,
             word,
@@ -248,20 +353,23 @@ impl Cursor {
 
     /// The first token after the cursor and the word, trivia skipped.
     fn next(&self) -> Option<SyntaxToken> {
-        let from = self.word.as_ref().or(self.prev.as_ref())?;
+        let from = self
+            .word
+            .as_ref()
+            .map(|name| &name.last)
+            .or(self.prev.as_ref())?;
         skip_trivia(from.next_token(), SyntaxToken::next_token)
     }
 }
 
 /// Whether the cursor at `offset` is inside `token`, which holds the
-/// character before it: before its end, or at the end of a comment or
-/// string left unclosed. A `#` comment is closed only by the end of its
-/// line, which is not part of it.
+/// character before it: before its end, or at the end of a comment left
+/// unclosed. A `#` comment is closed only by the end of its line, which is
+/// not part of it. (A string is always closed; see [`open_quote_on_line`].)
 pub(crate) fn is_inside(token: &SyntaxToken, offset: TextSize) -> bool {
     let text = token.text();
     let closed = match token.kind() {
         COMMENT => text.starts_with("/*") && text.len() >= 4 && text.ends_with("*/"),
-        STRING => text.len() >= 2 && text.ends_with('"'),
         _ => true,
     };
     offset < token.text_range().end() || !closed
@@ -401,8 +509,11 @@ fn at_item_start(block: &SyntaxNode, prev: &SyntaxToken, cursor: &Cursor) -> boo
     };
     // The item may go on after the cursor, or be what is being typed.
     let in_item = |t: &SyntaxToken| t.parent_ancestors().any(|n| n == item);
-    let goes_on =
-        cursor.word.as_ref().is_some_and(in_item) || cursor.next().is_some_and(|t| in_item(&t));
+    let goes_on = cursor
+        .word
+        .as_ref()
+        .is_some_and(|name| in_item(&name.first))
+        || cursor.next().is_some_and(|t| in_item(&t));
     !goes_on && finishes(&item, prev)
 }
 
@@ -479,17 +590,15 @@ fn snippet(name: &str, body: &str) -> CompletionItem {
     }
 }
 
-/// An item for a defined name, quoted when inserted if it is not a single
-/// identifier, as in `"CC RAM"` or `".note.gnu.build-id"` (which reads as
-/// a subtraction in an expression).
-fn name_item(kind: CompletionKind, name: &str) -> CompletionItem {
-    let tokens = syntax::lex(name);
-    let plain = tokens.len() == 1 && tokens[0].kind == IDENT;
+/// An item for the name of a `def`, quoted when inserted if ld would not
+/// read it bare where it is offered: `RAM-2` is a region name after `>`,
+/// but `a-b` is a subtraction in an expression, and `BBB` a number.
+fn name_item(def: DefKind, kind: CompletionKind, name: &str) -> CompletionItem {
     CompletionItem {
         label: name.to_string(),
         kind,
         detail: None,
-        insert_snippet: (!plain).then(|| format!("\"{}\"", escape_snippet(name))),
+        insert_snippet: (!is_bare_name(def, name)).then(|| format!("\"{}\"", escape_snippet(name))),
     }
 }
 

@@ -1,3 +1,4 @@
+mod code_actions;
 mod completion;
 mod deep;
 mod diagnostics;
@@ -11,3 +12,5 @@ mod navigation;
 mod semantic_tokens;
 mod signature;
 mod symbols;
+mod tree;
+mod workspace;

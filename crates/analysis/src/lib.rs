@@ -2,6 +2,7 @@
 //!
 //! Positions are byte offsets ([`TextSize`]) into the text of a file.
 
+mod code_actions;
 mod completion;
 mod diagnostics;
 pub mod docs;
@@ -11,11 +12,13 @@ mod format;
 mod hover;
 mod inlay;
 pub mod known_symbols;
+mod ld_stack;
 mod model;
 mod navigation;
 mod semantic_tokens;
 mod signature;
 mod symbols;
+mod tree;
 mod workspace;
 
 #[cfg(test)]
@@ -27,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use completion::{completions, CompletionItem, CompletionKind};
+pub use code_actions::{code_actions, code_actions_for, CodeAction, FileEdit};
+pub use completion::{completion_word, completions, CompletionItem, CompletionKind};
 pub use diagnostics::{diagnostics, Diagnostic, Severity};
 pub use eval::{eval, parse_number, region_bounds};
 pub use folding::folding_ranges;
@@ -35,7 +39,9 @@ pub use format::format;
 pub use hover::{hover, HoverResult};
 pub use inlay::{inlay_hints, InlayHint};
 pub use model::{Def, DefKind, Model, Ref};
-pub use navigation::{goto_definition, prepare_rename, references, rename};
+pub use navigation::{
+    document_highlights, document_links, goto_definition, prepare_rename, references, rename,
+};
 pub use semantic_tokens::{semantic_tokens, TokenType};
 pub use signature::{signature_help, SignatureHelp};
 pub use symbols::{document_symbols, workspace_symbols, DocumentSymbol, SymbolKind};
@@ -43,6 +49,15 @@ pub use syntax::{FragmentKind, TextRange, TextSize};
 
 use syntax::Parse;
 use workspace::Workspace;
+
+/// The stack size of the thread to run the analysis on. The syntax tree
+/// of a script nests as deep as its expressions (up to the parser's limit
+/// of 5 000 levels of parentheses, and without a limit in `?:` chains), and
+/// the parser and features recurse through it: in a debug build, 5 000
+/// levels of parentheses take about 4 MiB of stack, more than a main thread
+/// (1 MiB on Windows) or a test thread (2 MiB) has. Only the part of the
+/// stack in use takes memory.
+pub const ANALYSIS_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 /// A file of an [`Analysis`]. A path keeps its id for the lifetime of the
 /// analysis, also after the file is removed.
@@ -66,6 +81,9 @@ pub struct Analysis {
     /// The files whose results may have changed since
     /// [`Analysis::take_changed`] last ran.
     changed: HashSet<FileId>,
+    /// The root directories of the workspace, normalized; none if they are
+    /// not known.
+    workspace_roots: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -84,6 +102,23 @@ impl Analysis {
         let (id, affected) = self.workspace.set_file(path, text);
         self.invalidate(affected);
         id
+    }
+
+    /// Sets the root directories of the workspace. A quick fix edits a file
+    /// other than the one it is asked for only if the file is in one of
+    /// them; with none, the roots are not known, and it may edit any file.
+    pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
+        self.workspace_roots = roots
+            .iter()
+            .map(|root| workspace::normalize(root))
+            .collect();
+    }
+
+    /// Whether `file` is in a root directory of the workspace, or the roots
+    /// are not known.
+    pub(crate) fn in_workspace(&self, file: FileId) -> bool {
+        let path = self.file_path(file);
+        self.workspace_roots.is_empty() || self.workspace_roots.iter().any(|r| path.starts_with(r))
     }
 
     /// Forgets the text given for `file`. If another file still includes
@@ -161,7 +196,7 @@ impl Analysis {
 
     /// The `INCLUDE`s of `file` that name a file found, in document order:
     /// where the path of each starts, and the file it names.
-    pub(crate) fn resolved_includes(&self, file: FileId) -> Vec<(TextSize, FileId)> {
+    pub(crate) fn resolved_includes(&self, file: FileId) -> Vec<(TextRange, FileId)> {
         self.workspace.resolved_includes(file)
     }
 
