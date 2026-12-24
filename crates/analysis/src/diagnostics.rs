@@ -510,10 +510,7 @@ fn undefined_names(
 ) {
     let model = an.model(file);
     unassigned_phdrs(an, &model, file, root, out);
-    let (severity, maybe) = match unseen_definitions(an, file) {
-        Some(reason) => (Severity::Warning, reason),
-        None => (Severity::Error, String::new()),
-    };
+    let maybe = unseen_definitions(an, file).unwrap_or_default();
     let text = an.file_text(file);
     let sections_known = OnceCell::new();
     let mut covering = Covering::new(root);
@@ -552,8 +549,10 @@ fn undefined_names(
                 let (severity, message) = undefined_region(&mut covering, r, &maybe);
                 (severity, "undefined-region", message)
             }
+            // ld links the script where every section placed in the segment
+            // ends up empty, which the inputs decide.
             DefKind::Phdr => (
-                severity,
+                Severity::Warning,
                 "undefined-phdr",
                 if maybe.is_empty() {
                     format!(

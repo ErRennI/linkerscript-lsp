@@ -224,18 +224,21 @@ fn undefined_phdr() {
     let text = "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text :data }";
     assert_codes(text, &["undefined-phdr"]);
     let (d, covered) = only(text, "undefined-phdr");
-    assert_eq!(d.severity, Severity::Error);
+    // GNU ld 2.42 links such a script if every section placed in the
+    // segment ends up empty, which the inputs decide, and stops with
+    // `section `.data' assigned to non-existent phdr `data'` otherwise
+    // (probes accept_undefined_phdr_of_empty_section,
+    // linkfail_undefined_phdr).
+    assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "data");
-    // GNU ld 2.42 links such a script only if every section placed in the
-    // segment ends up empty: `section `.data' assigned to non-existent phdr
-    // `data'` otherwise.
     assert_eq!(
         d.message,
         "segment `data` is not defined in `PHDRS`; ld stops with an error unless every \
          section placed in it ends up empty"
     );
-    // GNU ld rejects a segment name also without any `PHDRS`.
-    assert_codes("SECTIONS { .t : {} :text }", &["undefined-phdr"]);
+    // ld does the same without any `PHDRS`.
+    let (d, _) = only("SECTIONS { .t : {} :text }", "undefined-phdr");
+    assert_eq!(d.severity, Severity::Warning);
 }
 
 #[test]
@@ -257,7 +260,7 @@ fn names_glued_after_section_bodies_are_read_as_ld_reads_them() {
     // non-existent phdr `text=0x90'" (probe linkfail_glued_tail_phdr).
     let text = "PHDRS { text PT_LOAD; } SECTIONS { .t : { *(.text) } :text=0x90 }";
     let (d, covered) = only(text, "undefined-phdr");
-    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "text=0x90");
 }
 
