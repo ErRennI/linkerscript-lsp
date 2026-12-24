@@ -138,11 +138,11 @@ impl FxHasher {
 
 impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in chunks.by_ref() {
-            self.add(u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
+        let (chunks, rest) = bytes.as_chunks();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
         }
-        for &byte in chunks.remainder() {
+        for &byte in rest {
             self.add(u64::from(byte));
         }
     }
