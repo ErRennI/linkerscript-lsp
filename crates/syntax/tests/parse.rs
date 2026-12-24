@@ -1523,7 +1523,9 @@ fn a_comment_glued_to_a_segment_type_is_no_comment() {
 /// GNU ld reads the first word of a section address as it reads names in
 /// commands, on through `:`: in `.t x: {` the address is `x:` and the `:`
 /// is missing, a syntax error (probes reject_section_address_glued_colon,
-/// accept_section_address_colons).
+/// accept_section_address_colons), also where the word starts with `/`
+/// (probes reject_address_slash_name_glued_colon,
+/// accept_address_slash_names_before_the_colon).
 #[test]
 fn a_colon_glued_to_a_section_address_is_part_of_it() {
     for text in [
@@ -1531,6 +1533,11 @@ fn a_colon_glued_to_a_section_address_is_part_of_it() {
         "SECTIONS { .t x-1: { } }",
         "SECTIONS { .t x:{ } }",
         "SECTIONS { .t ~x: { } }",
+        "SECTIONS { .t /a: { } }",
+        "SECTIONS { .t /a:: { } }",
+        "SECTIONS { .t /: { } }",
+        "SECTIONS { .t /a:(4) : { } }",
+        "SECTIONS { .t /a: ? 4 : 0 { } }",
     ] {
         assert!(!parse(text).errors().is_empty(), "{text:?}");
     }
@@ -1546,16 +1553,28 @@ fn a_colon_glued_to_a_section_address_is_part_of_it() {
         // expression", unless an input defines `x:`).
         "SECTIONS { .t x: : { } }",
         "SECTIONS { .t x-1: (NOLOAD) : { } }",
+        "SECTIONS { .t /a: (NOLOAD) : { } }",
+        "SECTIONS { .t /a:\n : { } }",
+        "SECTIONS { .t /a: + 4 : { } }",
+        "SECTIONS { .t /a: ? 4 : 0 : { } }",
     ] {
         assert_no_errors(text);
     }
-    let text = "SECTIONS { .t x: : { } }";
-    assert_eq!(
-        node_texts(text, SyntaxKind::NAME_REF),
-        ["x:"],
-        "{}",
-        debug_tree(text)
-    );
+    for (text, name) in [
+        ("SECTIONS { .t x: : { } }", "x:"),
+        ("SECTIONS { .t /a: : { } }", "/a:"),
+        ("SECTIONS { .t /a:: : { } }", "/a::"),
+        ("SECTIONS { .t /a:b: : { } }", "/a:b:"),
+        ("SECTIONS { .t /: : { } }", "/:"),
+    ] {
+        assert_no_errors(text);
+        assert_eq!(
+            node_texts(text, SyntaxKind::NAME_REF),
+            [name],
+            "{}",
+            debug_tree(text)
+        );
+    }
 }
 
 #[test]

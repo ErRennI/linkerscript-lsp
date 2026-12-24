@@ -540,13 +540,14 @@ fn at_expr_start(p: &Parser) -> bool {
 }
 
 /// Whether a name of GNU ld's SCRIPT state that starts with `/`, as
-/// `/b-2` or `/` alone, is next, with no `:` in it: after the name of an
-/// output section it is the first word of the address (see
-/// [`first_word_of_address`]).
+/// `/b-2` or `/` alone, is next, after the name of an output section: it
+/// is the first word of the address (see [`first_word_of_address`]). One
+/// with a `:` in it is only where the `:` of the section follows it, as in
+/// `.t /a: : {`.
 fn at_slash_name(p: &Parser) -> bool {
     p.at(SLASH) && {
         let len = ld_script_name_len(p, 0);
-        (1..len).all(|n| p.nth(n) != COLON)
+        (1..len).all(|n| p.nth(n) != COLON) || section_header_follows(p, len)
     }
 }
 
