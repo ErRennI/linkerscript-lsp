@@ -2425,7 +2425,9 @@ fn provided_dot(node: &SyntaxNode) -> Option<Diagnostic> {
 /// `ASSERT` too), data, a fill or `CREATE_OBJECT_SYMBOLS`. ld makes no
 /// section of `/DISCARD/`, and stops with "illegal use of `/DISCARD/'
 /// section" there, whatever the input files hold, unless a constraint
-/// drops the section (see [`kept`]; checked with GNU ld 2.42).
+/// drops the section (see [`kept`]; checked with GNU ld 2.42). An
+/// assignment to `.` that a constraint may drop stops ld either way, which
+/// [`dot_in_dropped_section`] reports.
 fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     let body = node
         .parent()
@@ -2445,6 +2447,7 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     // sections, which the inputs may decide.
     let (severity, unless) = match kept(&statement) {
         Evaluated::Never => return None,
+        Evaluated::Maybe if assigns_dot(node) => return None,
         Evaluated::Maybe => (
             Severity::Warning,
             " unless its constraint drops the section",
@@ -2463,12 +2466,25 @@ fn discarded_statement(node: &SyntaxNode) -> Option<Diagnostic> {
     })
 }
 
+/// Whether `node`, a statement, is an assignment to `.`, or a `PROVIDE` or
+/// `HIDDEN` of one.
+fn assigns_dot(node: &SyntaxNode) -> bool {
+    let assignment = if node.kind() == SyntaxKind::PROVIDE {
+        node.children().find_map(syntax::ast::Assignment::cast)
+    } else {
+        syntax::ast::Assignment::cast(node.clone())
+    };
+    assignment.is_some_and(|a| a.target_is_dot())
+}
+
 /// The diagnostic for `node`, an assignment to `.` in the body of an output
 /// section (or in a `HIDDEN` there), if the constraint of the section may
 /// drop it: GNU ld stops with "invalid assignment to location counter"
 /// there. It drops an `ONLY_IF_RW` section with no input section
 /// description whatever the inputs, an Error; otherwise its input sections
-/// decide, a Warning (see [`kept`]; checked with GNU ld 2.42).
+/// decide, a Warning, but an Error in `/DISCARD/`, where ld stops too if it
+/// keeps the section (see [`kept`] and [`discarded_statement`]; checked
+/// with GNU ld 2.42).
 fn dot_in_dropped_section(node: &SyntaxNode) -> Option<Diagnostic> {
     let mut parent = node.parent()?;
     if parent.kind() == SyntaxKind::PROVIDE {
@@ -2498,6 +2514,10 @@ fn dot_in_dropped_section(node: &SyntaxNode) -> Option<Diagnostic> {
         Evaluated::Never => (
             Severity::Error,
             "with no input section description, `ONLY_IF_RW` drops it whatever the inputs",
+        ),
+        Evaluated::Maybe if names_discard(&section) => (
+            Severity::Error,
+            "if its constraint drops it, and with \"illegal use of `/DISCARD/' section\" if not",
         ),
         Evaluated::Maybe => (
             Severity::Warning,

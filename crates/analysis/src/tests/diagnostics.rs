@@ -1859,8 +1859,11 @@ fn statements_in_discard_stop_ld() {
 /// GNU ld stops with "invalid assignment to location counter" at an
 /// assignment to `.` in the body of a section that its constraint drops:
 /// whatever the inputs for `ONLY_IF_RW` with no input section description,
-/// an Error; by its input sections otherwise, a Warning (probes
-/// reject_dot_in_dropped_section, accept_dot_in_kept_sections).
+/// an Error; by its input sections otherwise, a Warning, but an Error in
+/// `/DISCARD/`, where ld stops with "illegal use of `/DISCARD/' section"
+/// if it keeps the section (probes reject_dot_in_dropped_section,
+/// accept_dot_in_kept_sections, reject_discard_constrained_dot,
+/// reject_discard_constrained_dot_dropped, accept_discard_constrained).
 #[test]
 fn assignments_to_dot_in_dropped_sections_stop_ld() {
     use Severity::{Error, Warning};
@@ -1871,15 +1874,22 @@ fn assignments_to_dot_in_dropped_sections_stop_ld() {
         ("ONLY_IF_RW", "HIDDEN(. = 4);", ". = 4", Error),
         ("ONLY_IF_RW", "*(.a) . = . + 1;", ". = . + 1;", Warning),
         ("ONLY_IF_RO", ". = . + 1; *(.a)", ". = . + 1;", Warning),
+        ("ONLY_IF_RO", "*(.a) HIDDEN(. = 4);", ". = 4", Warning),
     ] {
         for name in [".x", "/DISCARD/"] {
             let text = format!("SECTIONS {{ {name} : {constraint} {{ {body} }} }}\n");
             let (d, found) = only(&text, "dot-in-dropped-section");
+            let discarded = name == "/DISCARD/";
+            let expected = if discarded { Error } else { expected };
             assert_eq!(
                 (d.severity, found.as_str()),
                 (expected, covered),
                 "{text:?}"
             );
+            if discarded {
+                // One Error tells both ways that ld stops.
+                assert_codes(&text, &["dot-in-dropped-section"]);
+            }
             assert!(
                 d.message.contains("invalid assignment to location counter"),
                 "{}",
