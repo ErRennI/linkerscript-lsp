@@ -563,7 +563,11 @@ fn address_glued_to_colon(p: &mut Parser) {
     let Some(colon) = (1..ld).find(|&n| p.nth(n) == COLON) else {
         return;
     };
-    if section_header_follows(p, ld) {
+    // Right after the word, `/*` opens no comment for ld, which reads the
+    // `/` on with it: `x:/* 2 :` is `x:/` times 2 (see
+    // `first_word_of_address`).
+    let glued_comment = p.nth_rest(ld - 1)[p.nth_text(ld - 1).len()..].starts_with("/*");
+    if glued_comment || section_header_follows(p, ld) {
         return;
     }
     let message = format!(
