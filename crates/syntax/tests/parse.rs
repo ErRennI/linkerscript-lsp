@@ -705,6 +705,15 @@ fn a_comment_glued_to_the_first_word_of_an_address_is_a_product() {
         ("LOADADDR/* (.a)", "LOADADDR/", "(.a)"),
         ("a-b/* 2", "a-b/", "2"),
         ("~x/* 2", "~x/", "2"),
+        // A `:` goes on with the word too, so that `x:/* 2` is `x:/`
+        // times 2 (probe accept_address_word_glued_comment).
+        ("x:/* 2", "x:/", "2"),
+        ("x:/*2", "x:/", "2"),
+        ("/a:/* 2", "/a:/", "2"),
+        ("x::/* 2", "x::/", "2"),
+        ("x-1:/* 2", "x-1:/", "2"),
+        ("~x:/* 2", "~x:/", "2"),
+        ("x:/* 2 (NOLOAD)", "x:/", "2"),
     ] {
         let text = format!("SECTIONS {{ .text {address} : {{ *(.text) }} }}");
         let parse = parse(&text);
@@ -721,8 +730,15 @@ fn a_comment_glued_to_the_first_word_of_an_address_is_a_product() {
     }
     // A comment that `*/` closes leaves an operator with nothing after it,
     // a syntax error for ld too.
-    let text = "SECTIONS { .text x/* c */ : { *(.text) } }";
-    assert!(!parse(text).errors().is_empty(), "{text:?}");
+    for text in [
+        "SECTIONS { .text x/* c */ : { *(.text) } }",
+        "SECTIONS { .text x:/* c */ : { *(.text) } }",
+        // No `:` of the section after the address, or none but in it.
+        "SECTIONS { .text x:/* 2 { *(.text) } }",
+        "SECTIONS { .text x:/*: { *(.text) } }",
+    ] {
+        assert!(!parse(text).errors().is_empty(), "{text:?}");
+    }
 }
 
 /// GNU ld's functions are keywords that a `(` follows, which starts their
@@ -1526,6 +1542,35 @@ fn a_comment_glued_to_a_segment_type_is_no_comment() {
 /// accept_section_address_colons), also where the word starts with `/`
 /// (probes reject_address_slash_name_glued_colon,
 /// accept_address_slash_names_before_the_colon).
+/// Where no `:` of the section follows an address word that starts with
+/// `/` and holds a `:`, as in `.t /a: {`, GNU ld reads that word as the
+/// address and stops with a syntax error at the `{`, as for `.t x: {`
+/// (probe reject_address_slash_name_glued_colon): one error, which says
+/// so, and the rest reads as meant.
+#[test]
+fn a_slash_address_word_glued_to_its_colon_is_one_error() {
+    for (text, word) in [
+        ("SECTIONS { .t /a: { *(.text) } }", "/a:"),
+        ("SECTIONS { .t /: { *(.text) } }", "/:"),
+        ("SECTIONS { .t x: { *(.text) } }", "x:"),
+    ] {
+        let parse = parse(text);
+        let messages: Vec<_> = parse.errors().iter().map(|e| e.message.as_str()).collect();
+        let expected = format!(
+            "ld reads `{word}` as one name, the start of the address, and stops with a \
+             syntax error; write a space before `:`"
+        );
+        assert_eq!(
+            messages,
+            [expected.as_str()],
+            "{text:?}\n{}",
+            debug_tree(text)
+        );
+        let sections = node_texts(text, SyntaxKind::OUTPUT_SECTION);
+        assert_eq!(sections.len(), 1, "{text:?}\n{}", debug_tree(text));
+    }
+}
+
 #[test]
 fn a_colon_glued_to_a_section_address_is_part_of_it() {
     for text in [

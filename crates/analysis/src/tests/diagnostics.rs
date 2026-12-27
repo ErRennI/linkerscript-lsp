@@ -224,21 +224,53 @@ fn undefined_phdr() {
     let text = "PHDRS { text PT_LOAD; } SECTIONS { .t : {} :text :data }";
     assert_codes(text, &["undefined-phdr"]);
     let (d, covered) = only(text, "undefined-phdr");
-    // GNU ld 2.42 links such a script if every section placed in the
-    // segment ends up empty, which the inputs decide, and stops with
-    // `section `.data' assigned to non-existent phdr `data'` otherwise
-    // (probes accept_undefined_phdr_of_empty_section,
-    // linkfail_undefined_phdr).
+    // GNU ld 2.42 stops with `section `.t' assigned to non-existent phdr
+    // `data'` where it makes a section placed in the segment, which the
+    // inputs may decide, also where that section ends up empty, as with
+    // `. = .;`; it links where a `PHDRS` in another script given with
+    // `-T`, before or after this one, defines the segment (probes
+    // accept_undefined_phdr_of_empty_section, linkfail_undefined_phdr,
+    // linkfail_undefined_phdr_of_made_empty_section).
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(covered, "data");
     assert_eq!(
         d.message,
-        "segment `data` is not defined in `PHDRS`; ld stops with an error unless every \
-         section placed in it ends up empty"
+        "segment `data` is not defined in `PHDRS`; ld stops with an error if it makes a \
+         section placed in it, unless a `PHDRS` in another script given with `-T` defines \
+         the segment"
     );
     // ld does the same without any `PHDRS`.
     let (d, _) = only("SECTIONS { .t : {} :text }", "undefined-phdr");
     assert_eq!(d.severity, Severity::Warning);
+}
+
+#[test]
+fn an_undefined_segment_is_a_warning_whatever_makes_the_section() {
+    // ld makes the section whatever the inputs (`LONG`, an assignment,
+    // `FILL`, `SPECIAL`), only where an input section goes in it
+    // (`*(.text)`, `ONLY_IF_RO`), or never (an empty body, `/DISCARD/`,
+    // `ONLY_IF_RW` with no input section description): each checked with
+    // ld 2.42 and the 8 input sets. Another script given with `-T` may
+    // define the segment in every case.
+    for section in [
+        ".t : { LONG(0) } :foo",
+        ".t : { . = .; } :foo",
+        ".t : { x = 1; } :foo",
+        ".t : { FILL(0) } :foo",
+        ".t : SPECIAL { LONG(0) } :foo",
+        ".t (NOLOAD) : { LONG(0) } :foo",
+        ".t : { *(.text) } :foo",
+        ".t : ONLY_IF_RO { *(.text) } :foo",
+        ".t 0x1000 : { *(.zzz) } :foo",
+        ".t : {} :foo",
+        "/DISCARD/ : { *(.text) } :foo",
+        ".t : ONLY_IF_RW { LONG(0) } :foo",
+    ] {
+        let text = format!("PHDRS {{ text PT_LOAD; }}\nSECTIONS {{ {section} }}\n");
+        let (d, covered) = only(&text, "undefined-phdr");
+        assert_eq!(covered, "foo", "{text}");
+        assert_eq!(d.severity, Severity::Warning, "{text}");
+    }
 }
 
 #[test]
