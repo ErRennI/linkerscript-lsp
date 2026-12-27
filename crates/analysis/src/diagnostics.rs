@@ -549,15 +549,18 @@ fn undefined_names(
                 let (severity, message) = undefined_region(&mut covering, r, &maybe);
                 (severity, "undefined-region", message)
             }
-            // ld links the script where every section placed in the segment
-            // ends up empty, which the inputs decide.
+            // ld stops with an error where it makes a section placed in the
+            // segment, empty or not, which may rest on the inputs, but a
+            // `PHDRS` in another script given with `-T`, before or after
+            // this one, may define it.
             DefKind::Phdr => (
                 Severity::Warning,
                 "undefined-phdr",
                 if maybe.is_empty() {
                     format!(
-                        "segment `{}` is not defined in `PHDRS`; ld stops with an error \
-                         unless every section placed in it ends up empty",
+                        "segment `{}` is not defined in `PHDRS`; ld stops with an error if \
+                         it makes a section placed in it, unless a `PHDRS` in another script \
+                         given with `-T` defines the segment",
                         r.name
                     )
                 } else {
