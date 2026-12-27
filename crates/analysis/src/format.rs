@@ -661,7 +661,8 @@ impl<'a> Collector<'a> {
 
 /// Whether `code` is in the first argument of `ADDR`, `SEGMENT_START` and
 /// the other functions whose name argument GNU ld reads as it reads names
-/// in commands, where `text,` is one name (see `syntax`'s grammar).
+/// in commands, where `text,` and `.,` are one name (see `syntax`'s
+/// grammar).
 fn script_name_argument(code: &Code<'_>) -> bool {
     let name = match &code.element {
         NodeOrToken::Token(token) => token.parent(),
@@ -670,7 +671,10 @@ fn script_name_argument(code: &Code<'_>) -> bool {
     let Some(name) = name else {
         return false;
     };
-    let Some(list) = name.parent().filter(|_| name.kind() == NAME_REF) else {
+    let Some(list) = name
+        .parent()
+        .filter(|_| matches!(name.kind(), NAME_REF | DOT_EXPR))
+    else {
         return false;
     };
     let Some(call) = list.parent().and_then(CallExpr::cast) else {
