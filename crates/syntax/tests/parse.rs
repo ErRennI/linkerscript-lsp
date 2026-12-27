@@ -1526,6 +1526,35 @@ fn a_comment_glued_to_a_segment_type_is_no_comment() {
 /// accept_section_address_colons), also where the word starts with `/`
 /// (probes reject_address_slash_name_glued_colon,
 /// accept_address_slash_names_before_the_colon).
+/// Where no `:` of the section follows an address word that starts with
+/// `/` and holds a `:`, as in `.t /a: {`, GNU ld reads that word as the
+/// address and stops with a syntax error at the `{`, as for `.t x: {`
+/// (probe reject_address_slash_name_glued_colon): one error, which says
+/// so, and the rest reads as meant.
+#[test]
+fn a_slash_address_word_glued_to_its_colon_is_one_error() {
+    for (text, word) in [
+        ("SECTIONS { .t /a: { *(.text) } }", "/a:"),
+        ("SECTIONS { .t /: { *(.text) } }", "/:"),
+        ("SECTIONS { .t x: { *(.text) } }", "x:"),
+    ] {
+        let parse = parse(text);
+        let messages: Vec<_> = parse.errors().iter().map(|e| e.message.as_str()).collect();
+        let expected = format!(
+            "ld reads `{word}` as one name, the start of the address, and stops with a \
+             syntax error; write a space before `:`"
+        );
+        assert_eq!(
+            messages,
+            [expected.as_str()],
+            "{text:?}\n{}",
+            debug_tree(text)
+        );
+        let sections = node_texts(text, SyntaxKind::OUTPUT_SECTION);
+        assert_eq!(sections.len(), 1, "{text:?}\n{}", debug_tree(text));
+    }
+}
+
 #[test]
 fn a_colon_glued_to_a_section_address_is_part_of_it() {
     for text in [

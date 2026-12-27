@@ -540,23 +540,22 @@ fn at_expr_start(p: &Parser) -> bool {
 }
 
 /// Whether a name of GNU ld's SCRIPT state that starts with `/`, as
-/// `/b-2` or `/` alone, is next, after the name of an output section: it
-/// is the first word of the address (see [`first_word_of_address`]). One
-/// with a `:` in it is only where the `:` of the section follows it, as in
-/// `.t /a: : {`.
+/// `/b-2`, `/a:` or `/` alone, is next, after the name of an output
+/// section: it is the first word of the address (see
+/// [`first_word_of_address`]). One with a `:` in it is the address where
+/// the `:` of the section follows it, as in `.t /a: : {`, and an error
+/// where none does (see [`address_glued_to_colon`]).
 fn at_slash_name(p: &Parser) -> bool {
-    p.at(SLASH) && {
-        let len = ld_script_name_len(p, 0);
-        (1..len).all(|n| p.nth(n) != COLON) || section_header_follows(p, len)
-    }
+    p.at(SLASH)
 }
 
 /// Reports an address whose first word GNU ld reads on through the `:`
 /// after it: it reads that word as it reads names in commands (it is the
-/// lookahead of its parser), so that in `.t x: {` the address is `x:` and
-/// no `:` follows, a syntax error.
+/// lookahead of its parser), so that in `.t x: {` and `.t /a: {` the
+/// address is `x:` or `/a:` and no `:` follows, a syntax error.
 fn address_glued_to_colon(p: &mut Parser) {
-    let starts_name = p.at(IDENT) || (p.at(TILDE) && p.nth(1) == IDENT && p.nth_joined(1));
+    let starts_name =
+        p.at_any(&[IDENT, SLASH]) || (p.at(TILDE) && p.nth(1) == IDENT && p.nth_joined(1));
     if !starts_name {
         return;
     }
@@ -610,11 +609,14 @@ fn first_word_of_address(p: &mut Parser) {
         one_word_address(p);
         return;
     }
-    if (1..ld).any(|n| p.nth(n) == COLON) {
+    if let Some(colon) = (1..ld).find(|&n| p.nth(n) == COLON) {
         // With the `:` of the section after it, as in `.t x: : {`, the word
-        // is the address; without, an error (see `address_glued_to_colon`).
+        // is the address; without, an error (see `address_glued_to_colon`),
+        // and the rest reads as meant: in `.t /a: {`, the `:` after `/a`.
         if section_header_follows(p, ld) {
             p.script_name_at(ld, false);
+        } else if p.at(SLASH) {
+            p.script_name_at(colon, false);
         }
         return;
     }
