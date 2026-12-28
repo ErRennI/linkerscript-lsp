@@ -4,9 +4,10 @@ path_suffixes = ["ld", "lds", "x"]
 line_comments = []
 block_comment = ["/* ", " */"]
 tab_size = 4
+word_characters = ["."]
 brackets = [
-    { start = "{", end = "}", close = true, newline = true },
-    { start = "(", end = ")", close = true, newline = false },
-    { start = "[", end = "]", close = true, newline = false },
+    { start = "{", end = "}", close = true, newline = true, not_in = ["comment", "string"] },
+    { start = "(", end = ")", close = true, newline = false, not_in = ["comment", "string"] },
+    { start = "[", end = "]", close = true, newline = false, not_in = ["comment", "string"] },
     { start = "\"", end = "\"", close = true, newline = false, not_in = ["comment", "string"] },
 ]

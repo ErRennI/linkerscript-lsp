@@ -22,6 +22,11 @@
 
 (filename) @string.special
 
+; Constants
+
+((symbol) @constant
+  (#match? @constant "^[A-Z_][A-Z0-9_]+$"))
+
 ; Functions
 
 (call_expression
@@ -51,11 +56,6 @@
   "ORIGIN" "org" "o"
   "LENGTH" "len" "l"
 ] @property
-
-; Constants
-
-((symbol) @constant
-  (#match? @constant "^[A-Z_][A-Z0-9_]+$"))
 
 ; Labels
 
@@ -134,7 +134,8 @@
   ";"
 ] @punctuation.delimiter
 
-">" @punctuation.special
+(region ">" @punctuation.special)
+(lma_region ">" @punctuation.special)
 
 ; Comments
 

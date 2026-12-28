@@ -1,0 +1,14 @@
+[
+  {
+    "token_type": "region",
+    "style": ["type"]
+  },
+  {
+    "token_type": "section",
+    "style": ["label"]
+  },
+  {
+    "token_type": "phdr",
+    "style": ["enum", "constant"]
+  }
+]

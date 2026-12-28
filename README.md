@@ -38,9 +38,9 @@ The server speaks LSP over stdio. `--stdio` is accepted and ignored; `--version`
 1. Open the command palette and run `zed: install dev extension`.
 2. Select the `zed-extension/` directory of this repository.
 
-The extension looks up `linkerscript-lsp` on `PATH` and reports an error with install instructions if it is missing. It does not download binaries. To build the extension manually: `cargo build --release --target wasm32-wasip2 --manifest-path zed-extension/Cargo.toml`.
+The extension looks up `linkerscript-lsp` on `PATH` (or uses `lsp.linkerscript-lsp.binary` in Zed settings if configured) and reports an error with install instructions if it is missing. It does not download binaries. To build the extension manually: `cargo build --release --target wasm32-wasip2 --manifest-path zed-extension/Cargo.toml`.
 
-Zed needs no extra settings. Semantic tokens come from the server; it also emits the custom types `region`, `section` and `phdr`, which themes may or may not style.
+Zed disables LSP semantic tokens by default; to use the server's semantic tokens, set `"semantic_tokens": "combined"` (or `"full"`) globally or under `"languages": { "Linker Script": ... }` in your Zed settings. The extension bundles `semantic_token_rules.json` to map the server's custom token types `region`, `section`, and `phdr` to standard Zed theme styles (`type`, `label`, and `enum`/`constant`).
 
 ### Neovim (0.11+)
 
