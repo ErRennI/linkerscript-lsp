@@ -204,3 +204,47 @@ fn semantic_quoted_segment_name_is_a_string() {
         "{found:?}"
     );
 }
+
+#[test]
+fn semantic_splits_standalone_cr_lines() {
+    let text = "/* first\rsecond */\rASSERT(1, \"a\rb\")\r";
+    assert_eq!(
+        tokens(text),
+        owned(&[
+            ("/* first", Comment),
+            ("second */", Comment),
+            ("ASSERT", Keyword),
+            ("1", Number),
+            ("\"a", TokenType::String),
+            ("b\"", TokenType::String),
+        ])
+    );
+}
+
+#[test]
+fn semantic_skips_unquoted_non_expression_literals() {
+    let text = "ASSERT(1, /DISCARD/)\n\
+                SECTIONS { .t : { ASCIZ 123 ASCIZ \"hi\" . = ASSERT(1, 42); } }\n";
+    assert_eq!(
+        tokens(text),
+        owned(&[
+            ("ASSERT", Keyword),
+            ("1", Number),
+            ("SECTIONS", Keyword),
+            (".t", Section),
+            ("ASCIZ", Keyword),
+            ("ASCIZ", Keyword),
+            ("\"hi\"", TokenType::String),
+            (".", Symbol),
+            ("=", Operator),
+            ("ASSERT", Function),
+            ("1", Number),
+        ])
+    );
+}
+
+#[test]
+fn semantic_stray_memory_attr_letters_are_not_keywords() {
+    // Stray single letters in error recovery should not be highlighted as keywords.
+    assert_eq!(tokens("r w x a i l\n"), owned(&[]));
+}

@@ -223,3 +223,67 @@ fn hover_unknown_none() {
     assert_eq!(at("x = 1;  $0  y = 2;"), None);
     assert_eq!(at("x = 1; $0"), None);
 }
+
+#[test]
+fn hover_memory_attrs() {
+    let (shown, md) = at("MEMORY { R ($0rx) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "r");
+    assert!(md.contains("Read-only"), "{md}");
+
+    let (shown, md) = at("MEMORY { R (r$0x) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "x");
+    assert!(md.contains("Executable"), "{md}");
+
+    let (shown, md) = at("MEMORY { R (r$0wx) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "w");
+    assert!(md.contains("Read/write"), "{md}");
+
+    let (shown, md) = at("MEMORY { R ($0R) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "R");
+    assert!(md.contains("Read-only"), "{md}");
+
+    let (shown, md) = at("MEMORY { R (r$0!w) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "!");
+    assert!(md.contains("Inverts"), "{md}");
+
+    let (shown, md) = at("MEMORY { R (r!$0w) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "w");
+    assert!(md.contains("Read/write"), "{md}");
+
+    let (shown, md) = at("MEMORY { R ($0l) : ORIGIN = 0, LENGTH = 1 }").unwrap();
+    assert_eq!(shown, "l");
+    assert!(md.contains("initialized sections"), "{md}");
+}
+
+#[test]
+fn hover_does_not_evaluate_non_expression_literals() {
+    assert_eq!(at("SECTIONS { .t : { ASCIZ 1$023 } }"), None);
+    assert_eq!(at("ASSERT(1, 4$02)"), None);
+    assert_eq!(at("SECTIONS { . = ASSERT(1, 4$02); }"), None);
+    let (_, md) = at("ASSERT($01, 42)").unwrap();
+    assert!(md.contains("= 0x1"), "{md}");
+}
+
+#[test]
+fn hover_ref_takes_precedence_over_keyword_doc() {
+    let out =
+        md("MEMORY { NOLOAD : ORIGIN = 0x1000, LENGTH = 1K }\nSECTIONS { .t : {} >NOL$0OAD }");
+    assert!(out.contains("origin 0x1000"), "{out}");
+    assert!(!out.contains("(NOLOAD)"), "{out}");
+
+    let out = md("SECTIONS { COPY : { *(.text) } }\nx = SIZEOF(CO$0PY);");
+    assert!(out.contains("```ld\nCOPY\n```"), "{out}");
+    assert!(!out.contains("(COPY)"), "{out}");
+}
+
+#[test]
+fn hover_section_preserves_ternary_and_colons_in_header() {
+    let out = md("a = 1;\nSECTIONS { .te$0xt (a ? 0x1000 : 0x2000) : { *(.text) } }");
+    assert!(out.contains(".text (a ? 0x1000 : 0x2000)"), "{out}");
+
+    let out = md("SECTIONS { \".fo$0o:bar\" : { *(.text) } }");
+    assert!(out.contains("\".foo:bar\""), "{out}");
+
+    let out = md("SECTIONS { .te$0xt /* a:b */ : { *(.text) } }");
+    assert!(out.contains(".text /* a:b */"), "{out}");
+}

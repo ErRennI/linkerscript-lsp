@@ -132,7 +132,11 @@ fn occurrences(
             range: d.name_range,
         }));
     }
-    found.sort_by_key(|r| (an.file_path(r.file).to_path_buf(), r.range.start()));
+    found.sort_by(|a, b| {
+        an.file_path(a.file)
+            .cmp(an.file_path(b.file))
+            .then_with(|| a.range.start().cmp(&b.range.start()))
+    });
     found.dedup();
     (defs, found)
 }
@@ -159,17 +163,22 @@ pub fn document_highlights(
     let Some(at) = name_at(an, file, offset) else {
         return Vec::new();
     };
-    let (defs, found) = occurrences(an, file, &at, true);
-    let defined: HashSet<TextRange> = defs
-        .iter()
+    let model = an.model(file);
+    let mut found: Vec<(TextRange, bool)> = model
+        .defs_named(at.kind, &at.name)
         .filter(|d| d.file == file)
-        .map(|d| d.name_range)
+        .map(|d| (d.name_range, true))
+        .chain(
+            model
+                .refs()
+                .iter()
+                .filter(|r| r.file == file && r.kind == at.kind && r.name == at.name)
+                .map(|r| (r.range, false)),
+        )
         .collect();
+    found.sort_by_key(|&(range, write)| (range.start(), !write));
+    found.dedup_by_key(|&mut (range, _)| range);
     found
-        .into_iter()
-        .filter(|r| r.file == file)
-        .map(|r| (r.range, defined.contains(&r.range)))
-        .collect()
 }
 
 /// Why the name at `offset` cannot be renamed.
@@ -195,11 +204,23 @@ fn renameable(an: &Analysis, file: FileId, offset: TextSize) -> Result<NameAt, S
     Ok(at)
 }
 
+/// Whether `defs` has at least one real definition of `kind` (for symbols,
+/// not solely compound assignments such as `x += 1;`).
+fn has_definition(kind: DefKind, defs: &[Def]) -> bool {
+    !defs.is_empty() && (kind != DefKind::Symbol || defs.iter().any(|d| !d.compound))
+}
+
 /// The range of the name at `offset` that a rename replaces, if it can be
 /// renamed: the name inside the quotes of a quoted name.
 pub fn prepare_rename(an: &Analysis, file: FileId, offset: TextSize) -> Option<TextRange> {
     let at = renameable(an, file, offset).ok()?;
-    an.model(file).defs_named(at.kind, &at.name).next()?;
+    let (defs, found) = occurrences(an, file, &at, true);
+    if !has_definition(at.kind, &defs) {
+        return None;
+    }
+    if found.iter().any(|r| !an.in_workspace(r.file)) {
+        return None;
+    }
     Some(inner_range(an, file, at.range))
 }
 
@@ -228,8 +249,14 @@ pub fn rename(
 ) -> Result<Vec<(FileId, TextRange, String)>, String> {
     let at = renameable(an, file, offset)?;
     let (defs, found) = occurrences(an, file, &at, true);
-    if defs.is_empty() {
+    if !has_definition(at.kind, &defs) {
         return Err("no definition found".to_string());
+    }
+    if found.iter().any(|r| !an.in_workspace(r.file)) {
+        return Err("cannot rename outside the workspace".to_string());
+    }
+    if at.kind == DefKind::Section && new_name == "/DISCARD/" {
+        return Err("cannot rename to `/DISCARD/`".to_string());
     }
     let is_quoted = |r: &FileRange| an.file_text(r.file)[r.range].starts_with('"');
     if found.iter().all(is_quoted) {
@@ -238,6 +265,20 @@ pub fn rename(
         }
     } else {
         validate_bare_name(at.kind, new_name)?;
+    }
+    if new_name != at.name {
+        let mut checked_files = HashSet::new();
+        for r in &found {
+            if checked_files.insert(r.file)
+                && an
+                    .model(r.file)
+                    .defs_named(at.kind, new_name)
+                    .next()
+                    .is_some()
+            {
+                return Err(format!("`{new_name}` is already defined"));
+            }
+        }
     }
     Ok(found
         .into_iter()
@@ -264,33 +305,32 @@ pub(crate) fn validate_bare_name(kind: DefKind, name: &str) -> Result<(), String
 /// Why the one name `name` cannot be written unquoted for a `kind`, if ld
 /// or the grammar reads it as something else.
 pub(crate) fn check_not_reserved(kind: DefKind, name: &str) -> Result<(), String> {
-    // A keyword would change the meaning of the script (the letters of
-    // memory attributes are keywords only inside attribute lists).
-    if docs::lookup(name).is_some_and(|d| d.kind != DocKind::MemoryAttr) {
+    // A keyword in any of GNU ld's lexer states would change the meaning of
+    // the script.
+    if syntax::is_script_keyword(name)
+        || syntax::is_expression_keyword(name)
+        || syntax::is_wild_keyword(name)
+    {
         return Err(format!("`{name}` is a keyword"));
     }
-    // Words the grammar of the context reads as something else, or that
-    // ld rejects as names.
+    // Words the grammar of the context reads as something else.
     let reserved: &[&str] = match kind {
-        DefKind::Region => &["o", "org", "ORIGIN", "l", "len", "LENGTH"],
         DefKind::Phdr => &["NONE", "FILEHDR", "PHDRS", "AT", "FLAGS"],
         _ => &[],
     };
-    const LEGACY: &[&str] = &[
-        "MAP", "HLL", "SYSLIB", "FLOAT", "NOFLOAT", "AFTER", "BEFORE",
-    ];
-    if reserved.contains(&name) || LEGACY.contains(&name) {
+    if reserved.contains(&name) {
         return Err(format!("`{name}` is reserved here"));
     }
     // Symbols are used in expressions, and ld reads the name of a region
-    // declared after another one in the lookahead of the expression before
-    // it, where it ends the name at `-` and `+`: `FD-CAN` reads as the
-    // number `F` with the radix letter `D`, then `-CAN`.
+    // declared after another one (or a section declared after a fill
+    // expression) in the lookahead of the expression before it, where it
+    // ends the name at `-` and `+`: `FD-CAN` reads as the number `F` with
+    // the radix letter `D`, then `-CAN`.
     let read = match kind {
-        DefKind::Region => name.split(['-', '+']).next().unwrap_or(name),
+        DefKind::Region | DefKind::Section => name.split(['-', '+']).next().unwrap_or(name),
         _ => name,
     };
-    let in_expression = matches!(kind, DefKind::Symbol | DefKind::Region);
+    let in_expression = matches!(kind, DefKind::Symbol | DefKind::Region | DefKind::Section);
     if reads_as_number(read, in_expression) {
         return Err(format!("ld reads `{read}` as a number"));
     }

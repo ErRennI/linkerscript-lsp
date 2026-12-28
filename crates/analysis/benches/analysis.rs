@@ -176,7 +176,7 @@ fn pathological(c: &mut Criterion) {
         ("defined_chain_1000", defined_chain(1_000), false),
         ("plus_chain_5000", plus_chain(5_000), false),
     ];
-    let mut group = c.benchmark_group("pathological");
+    let mut group = c.benchmark_group("analysis/pathological");
     for (name, text, formats) in inputs {
         let mut an = Analysis::default();
         group.bench_function(name, |b| {

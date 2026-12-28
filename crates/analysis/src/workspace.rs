@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -26,6 +27,10 @@ use syntax::{FragmentKind, Parse, SyntaxKind, SyntaxNode, TextRange};
 use crate::model::command_args;
 use crate::tree::{first_token_text, kind_of, nodes_where};
 use crate::FileId;
+
+/// The largest file read from disk for an `INCLUDE` (16 MiB): keeps an
+/// `INCLUDE` of a huge file from exhausting memory or overflowing `TextSize`.
+const MAX_DISK_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Workspace {
@@ -112,21 +117,42 @@ impl File {
     /// that block by a script that is not open; a half-typed script such as
     /// `SECTIONS` or `SE` is not.
     fn standalone_kind(&mut self) -> FragmentKind {
-        STANDALONE_KINDS
-            .into_iter()
-            .find(|&kind| read_standalone_as(self.parse_as(kind), kind))
-            .unwrap_or(FragmentKind::Script)
+        if let Some(script) = self.cached_parse(FragmentKind::Script) {
+            if read_standalone_as(script, FragmentKind::Script) {
+                return FragmentKind::Script;
+            }
+        } else {
+            let script = syntax::parse_fragment(&self.text, FragmentKind::Script);
+            if read_standalone_as(&script, FragmentKind::Script) {
+                self.other_parses.insert(FragmentKind::Script, script);
+                return FragmentKind::Script;
+            }
+        }
+        for &kind in &STANDALONE_KINDS[1..] {
+            if let Some(parse) = self.cached_parse(kind) {
+                if read_standalone_as(parse, kind) {
+                    return kind;
+                }
+                continue;
+            }
+            let parse = syntax::parse_fragment(&self.text, kind);
+            if read_standalone_as(&parse, kind) {
+                // Keep only the winning parse so `set_kind` reuses it without
+                // reparsing; failed speculative parses are discarded.
+                self.other_parses.insert(kind, parse);
+                return kind;
+            }
+        }
+        FragmentKind::Script
     }
 
-    /// The tree of the file parsed as `kind`; one other than `self.kind`
-    /// is kept in `other_parses`.
-    fn parse_as(&mut self, kind: FragmentKind) -> &Parse {
+    /// The already-built tree of the file as `kind`, if any.
+    fn cached_parse(&self, kind: FragmentKind) -> Option<&Parse> {
         if kind == self.kind {
-            return &self.parse;
+            Some(&self.parse)
+        } else {
+            self.other_parses.get(&kind)
         }
-        self.other_parses
-            .entry(kind)
-            .or_insert_with(|| syntax::parse_fragment(&self.text, kind))
     }
 
     /// Reads the `INCLUDE`s and `SEARCH_DIR`s from `parse`, in one walk
@@ -165,14 +191,40 @@ const STANDALONE_KINDS: [FragmentKind; 4] = [
 /// Whether a file that no `INCLUDE` names, whose tree as `kind` is
 /// `parse`, is parsed as `kind`, the kinds before it in
 /// [`STANDALONE_KINDS`] aside: as a script, if it has no syntax errors as
-/// one or starts with a top-level command; as the inside of a block, if it
-/// has none so and holds something found only there.
+/// one, starts with a top-level command, or contains a top-level block
+/// (`SECTIONS`, `MEMORY`, `PHDRS`, `VERSION`); as the inside of a block, if
+/// it has none so and holds something found only there.
 fn read_standalone_as(parse: &Parse, kind: FragmentKind) -> bool {
     if kind == FragmentKind::Script {
-        parse.errors().is_empty() || starts_with_command(&parse.syntax_node())
+        if parse.errors().is_empty() {
+            return true;
+        }
+        let root = parse.syntax_node();
+        starts_with_command(&root) || has_top_level_only_command(&root)
     } else {
         parse.errors().is_empty() && holds_block_content(parse, kind)
     }
+}
+
+/// Whether `root` (parsed as a script) contains a top-level-only command
+/// (`SECTIONS`, `MEMORY`, `PHDRS`, `VERSION`, `REGION_ALIAS`, `INSERT`, or
+/// any `COMMAND` other than `ENTRY`), which cannot appear inside any
+/// fragment block.
+fn has_top_level_only_command(root: &SyntaxNode) -> bool {
+    root.green().children().any(|child| {
+        child
+            .as_node()
+            .is_some_and(|node| match kind_of(node.kind()) {
+                SyntaxKind::SECTIONS_CMD
+                | SyntaxKind::MEMORY_CMD
+                | SyntaxKind::PHDRS_CMD
+                | SyntaxKind::VERSION_CMD
+                | SyntaxKind::REGION_ALIAS_CMD
+                | SyntaxKind::INSERT_CMD => true,
+                SyntaxKind::COMMAND => first_token_text(node) != Some("ENTRY"),
+                _ => false,
+            })
+    })
 }
 
 /// The tree of `text` as a file that no `INCLUDE` names is parsed (see
@@ -223,16 +275,17 @@ fn starts_with_command(root: &SyntaxNode) -> bool {
 /// Whether `parse`, a file parsed as the inside of a block of `kind`, holds
 /// something found only there: a memory region; an output section or an
 /// `OVERLAY`; an input section description with its sections, `KEEP`, a
-/// data or `FILL` command, or a sorting keyword. A file name alone does
+/// data, string or `FILL` command, `CREATE_OBJECT_SYMBOLS`, `CONSTRUCTORS`,
+/// `LINKER_VERSION`, or a sorting keyword. A file name alone does
 /// not count, as any half-typed word reads as one, nor do the file names
 /// that GNU ld reads where an assignment such as `x=ALIGN(4);` was meant.
 fn holds_block_content(parse: &Parse, kind: FragmentKind) -> bool {
     use SyntaxKind::*;
     let misread = |node: &SyntaxNode| {
-        parse
-            .assignments_read_as_files()
-            .iter()
-            .any(|run| run.contains_range(node.text_range()))
+        let runs = parse.assignments_read_as_files();
+        let target = node.text_range();
+        let idx = runs.partition_point(|r| r.start() <= target.start());
+        idx > 0 && runs[idx - 1].contains_range(target)
     };
     parse.syntax_node().descendants().any(|node| match kind {
         FragmentKind::Script => true,
@@ -242,7 +295,14 @@ fn holds_block_content(parse: &Parse, kind: FragmentKind) -> bool {
             INPUT_SECTION => {
                 node.children().any(|c| c.kind() == SECTION_PATTERN_LIST) && !misread(&node)
             }
-            KEEP | DATA_CMD | FILL_CMD | SORT_SPEC => true,
+            KEEP
+            | DATA_CMD
+            | ASCIZ_CMD
+            | FILL_CMD
+            | SORT_SPEC
+            | CREATE_OBJECT_SYMBOLS
+            | CONSTRUCTORS
+            | LINKER_VERSION => true,
             _ => false,
         },
     })
@@ -270,12 +330,55 @@ impl Workspace {
     pub(crate) fn set_file(&mut self, path: PathBuf, text: String) -> (FileId, HashSet<FileId>) {
         let id = self.intern(normalize(&path));
         let before = self.edges();
-        // Most likely the file is still included where it was.
-        let kind = self.kind(id);
-        let file = File::new(&self.paths[index(id)], text, false, kind);
+        // Capture previous state if this was already an open buffer so common
+        // keystrokes that do not alter `INCLUDE`s or `SEARCH_DIR`s avoid
+        // clearing targets or re-statting the filesystem.
+        let prev_open = self.file(id).filter(|f| !f.from_disk).map(|old| {
+            let includes: Vec<(String, FragmentKind, Option<FileId>)> = old
+                .includes
+                .iter()
+                .map(|inc| (inc.path.clone(), inc.context, inc.target))
+                .collect();
+            (old.kind, includes, old.search_dirs.clone())
+        });
+        let kind = prev_open.as_ref().map_or(self.kind(id), |(k, _, _)| *k);
+        let mut file = File::new(&self.paths[index(id)], text, false, kind);
+        if let Some((_, old_includes, old_search_dirs)) = prev_open {
+            if self.includers(id).is_empty() {
+                let new_kind = file.standalone_kind();
+                if new_kind != file.kind {
+                    file.set_kind(&self.paths[index(id)], new_kind);
+                }
+            }
+            let same_includes = file.includes.len() == old_includes.len()
+                && file
+                    .includes
+                    .iter()
+                    .zip(&old_includes)
+                    .all(|(inc, (p, ctx, _))| inc.path == *p && inc.context == *ctx);
+            let same_search_dirs = file.search_dirs == old_search_dirs;
+            if same_includes && same_search_dirs {
+                for (inc, (_, _, target)) in file.includes.iter_mut().zip(old_includes) {
+                    inc.target = target;
+                }
+                self.files[index(id)] = Some(file);
+                self.changed.insert(id);
+                return (id, self.affected(before));
+            }
+            let mut dirty = if same_search_dirs {
+                HashSet::from([id])
+            } else {
+                self.reachable_from(&HashSet::from([id]))
+            };
+            dirty.insert(id);
+            self.files[index(id)] = Some(file);
+            self.changed.insert(id);
+            self.resolve_includes_with(false, dirty, false);
+            return (id, self.affected(before));
+        }
         self.files[index(id)] = Some(file);
         self.changed.insert(id);
-        self.resolve_includes();
+        self.resolve_includes_with(true, HashSet::new(), false);
         (id, self.affected(before))
     }
 
@@ -289,8 +392,106 @@ impl Workspace {
             None => return HashSet::new(),
         }
         self.changed.insert(id);
-        self.resolve_includes();
+        self.resolve_includes_with(true, HashSet::new(), false);
         self.affected(before)
+    }
+
+    /// Reloads disk-backed files (`from_disk == true`), dropping any that
+    /// disappeared on disk, and retries unresolved `INCLUDE`s. Open client
+    /// buffers (`from_disk == false`) are never modified.
+    ///
+    /// When `paths` is empty, every disk-backed file is checked and all
+    /// unresolved `INCLUDE`s are retried. When `paths` is non-empty, only
+    /// matching disk-backed files are reloaded/removed, and unresolved
+    /// `INCLUDE`s are retried if any given path is not currently loaded.
+    pub(crate) fn reload_disk_files(&mut self, paths: &[PathBuf]) -> HashSet<FileId> {
+        let before = self.edges();
+        let mut dirty = HashSet::new();
+        let mut any_removed = false;
+        let mut retry_unresolved = false;
+
+        if paths.is_empty() {
+            retry_unresolved = true;
+            let disk_ids: Vec<FileId> = (0..self.files.len())
+                .filter(|&i| self.files[i].as_ref().is_some_and(|f| f.from_disk))
+                .map(|i| FileId(i as u32))
+                .collect();
+            for id in disk_ids {
+                self.reload_one_disk_file(id, &mut dirty, &mut any_removed);
+            }
+        } else {
+            for raw in paths {
+                let path = normalize(raw);
+                match self.ids.get(&path).copied() {
+                    Some(id) if self.file(id).is_some() => {
+                        if self.file(id).is_some_and(|f| f.from_disk) {
+                            self.reload_one_disk_file(id, &mut dirty, &mut any_removed);
+                        }
+                    }
+                    _ => {
+                        retry_unresolved = true;
+                    }
+                }
+            }
+            if !any_removed && !retry_unresolved && dirty.is_empty() {
+                return HashSet::new();
+            }
+        }
+
+        self.resolve_includes_with(any_removed, dirty, retry_unresolved);
+        self.affected(before)
+    }
+
+    /// Reloads the single disk-backed file `id` from disk, updating `dirty`
+    /// and `any_removed` if its content changed or it disappeared.
+    fn reload_one_disk_file(
+        &mut self,
+        id: FileId,
+        dirty: &mut HashSet<FileId>,
+        any_removed: &mut bool,
+    ) {
+        let path = self.paths[index(id)].clone();
+        match read_disk_file(&path) {
+            Some(new_text) => {
+                let Some(old) = self.file(id) else { return };
+                if old.text == new_text {
+                    return;
+                }
+                let old_kind = old.kind;
+                let old_search_dirs = old.search_dirs.clone();
+                let new_file = File::new(&path, new_text, true, old_kind);
+                if new_file.search_dirs != old_search_dirs {
+                    dirty.extend(self.reachable_from(&HashSet::from([id])));
+                }
+                dirty.insert(id);
+                self.files[index(id)] = Some(new_file);
+                self.changed.insert(id);
+            }
+            None => {
+                self.files[index(id)] = None;
+                self.changed.insert(id);
+                *any_removed = true;
+            }
+        }
+    }
+
+    /// All files reachable from `seeds` by following currently resolved
+    /// `INCLUDE` edges, `seeds` included.
+    fn reachable_from(&self, seeds: &HashSet<FileId>) -> HashSet<FileId> {
+        let mut seen = seeds.clone();
+        let mut stack: Vec<FileId> = seeds.iter().copied().collect();
+        while let Some(f) = stack.pop() {
+            let targets = self
+                .file(f)
+                .into_iter()
+                .flat_map(|file| file.includes.iter().filter_map(|i| i.target));
+            for target in targets {
+                if seen.insert(target) {
+                    stack.push(target);
+                }
+            }
+        }
+        seen
     }
 
     /// The include edges, as (includer, included file) pairs.
@@ -455,20 +656,29 @@ impl Workspace {
         id
     }
 
-    /// Resolves every `INCLUDE` reachable from a root, reading files from
-    /// disk as needed, parses each file in its context, and drops files
-    /// read from disk that are no longer reachable.
-    fn resolve_includes(&mut self) {
-        let mut reached = self.resolve_targets();
+    /// Resolves `INCLUDE`s reachable from a root, reading files from disk as
+    /// needed, parses each file in its context, and drops files read from
+    /// disk that are no longer reachable.
+    fn resolve_includes_with(
+        &mut self,
+        clear_all: bool,
+        mut dirty: HashSet<FileId>,
+        retry_unresolved: bool,
+    ) {
+        let mut reached = self.resolve_targets(clear_all, &dirty, retry_unresolved);
         // A file parsed in a new context can have other `INCLUDE`s, or the
         // same ones in other blocks, so this repeats until the contexts
-        // settle. Each round settles at least the next level of nesting,
-        // unless contexts go round an include cycle; the bound stops that.
-        for _ in 0..=self.files.len() {
-            if !self.update_kinds(&reached) {
+        // settle. The bound checks the current `self.files.len()` each round
+        // so files newly loaded from disk do not cut the fixpoint short.
+        let mut rounds = 0;
+        while rounds <= self.files.len() {
+            let kind_changed = self.update_kinds(&reached);
+            if kind_changed.is_empty() {
                 break;
             }
-            reached = self.resolve_targets();
+            dirty = self.reachable_from(&kind_changed);
+            reached = self.resolve_targets(false, &dirty, retry_unresolved);
+            rounds += 1;
         }
         for (i, slot) in self.files.iter_mut().enumerate() {
             let from_disk = slot.as_ref().is_some_and(|f| f.from_disk);
@@ -492,41 +702,109 @@ impl Workspace {
         }
     }
 
-    /// Sets the target of every `INCLUDE` reachable from a root, reading
-    /// files from disk as needed. Returns the files reached.
-    fn resolve_targets(&mut self) -> HashSet<FileId> {
-        for file in self.files.iter_mut().flatten() {
-            for include in &mut file.includes {
-                include.target = None;
+    /// Sets the target of `INCLUDE`s reachable from a root, accumulating
+    /// transitive `SEARCH_DIR`s along each include chain. Only files in
+    /// `dirty` (or all files if `clear_all`) have existing targets cleared;
+    /// unresolved `INCLUDE`s of unaffected files are only retried when
+    /// `retry_unresolved` is set or new search dirs reach them. Returns the
+    /// files reached.
+    fn resolve_targets(
+        &mut self,
+        clear_all: bool,
+        dirty: &HashSet<FileId>,
+        retry_unresolved: bool,
+    ) -> HashSet<FileId> {
+        if clear_all {
+            for file in self.files.iter_mut().flatten() {
+                for include in &mut file.includes {
+                    include.target = None;
+                }
+            }
+        } else {
+            for &id in dirty {
+                if let Some(file) = self.files.get_mut(index(id)).and_then(Option::as_mut) {
+                    for include in &mut file.includes {
+                        include.target = None;
+                    }
+                }
             }
         }
+        let mut resolve_set = dirty.clone();
         let roots: Vec<FileId> = (0..self.files.len())
             .map(|i| FileId(i as u32))
             .filter(|&id| self.file(id).is_some_and(|f| !f.from_disk))
             .collect();
         let mut reached: HashSet<FileId> = roots.iter().copied().collect();
+        let mut tried_dirs: HashMap<FileId, HashSet<PathBuf>> = HashMap::new();
         for &root in &roots {
-            let root_dirs = self.file(root).map(|f| f.search_dirs.clone());
-            let root_dirs = root_dirs.unwrap_or_default();
             let mut seen = HashSet::from([root]);
-            let mut stack = vec![root];
-            while let Some(from) = stack.pop() {
+            let mut stack: Vec<(FileId, Vec<PathBuf>)> = vec![(root, Vec::new())];
+            while let Some((from, inherited)) = stack.pop() {
                 let count = self.file(from).map_or(0, |f| f.includes.len());
+                let may_resolve = clear_all || retry_unresolved || resolve_set.contains(&from);
+                let mut child_dirs: Option<Vec<PathBuf>> = None;
                 for i in 0..count {
                     // A file reached from several roots keeps the first
-                    // target found for an include.
-                    let target = match self.include(from, i).target {
+                    // valid target found for an include.
+                    let existing = self
+                        .include(from, i)
+                        .target
+                        .filter(|&t| self.file(t).is_some());
+                    let target = match existing {
                         Some(target) => Some(target),
-                        None => {
-                            let target = self.resolve(from, i, &root_dirs);
+                        None if may_resolve => {
+                            let resolved = self.resolve(from, i, &inherited);
+                            let target = resolved.map(|(id, newly_loaded)| {
+                                if newly_loaded {
+                                    resolve_set.insert(id);
+                                }
+                                id
+                            });
                             self.include_mut(from, i).target = target;
                             target
+                        }
+                        None => {
+                            self.include_mut(from, i).target = None;
+                            None
                         }
                     };
                     if let Some(target) = target {
                         reached.insert(target);
+                        let dirs = child_dirs.get_or_insert_with(|| {
+                            let mut dirs = self
+                                .file(from)
+                                .map(|f| f.search_dirs.clone())
+                                .unwrap_or_default();
+                            for d in &inherited {
+                                if !dirs.contains(d) {
+                                    dirs.push(d.clone());
+                                }
+                            }
+                            dirs
+                        });
+                        let entry = tried_dirs.entry(target).or_default();
+                        let mut added_dir = false;
+                        for d in dirs.iter() {
+                            if entry.insert(d.clone()) {
+                                added_dir = true;
+                            }
+                        }
                         if seen.insert(target) {
-                            stack.push(target);
+                            if added_dir
+                                && self.file(target).is_some_and(|f| {
+                                    f.includes.iter().any(|inc| inc.target.is_none())
+                                })
+                            {
+                                resolve_set.insert(target);
+                            }
+                            stack.push((target, dirs.clone()));
+                        } else if added_dir
+                            && self
+                                .file(target)
+                                .is_some_and(|f| f.includes.iter().any(|inc| inc.target.is_none()))
+                        {
+                            resolve_set.insert(target);
+                            stack.push((target, dirs.clone()));
                         }
                     }
                 }
@@ -540,16 +818,16 @@ impl Workspace {
     /// decide when they agree, and the file with the lowest id when they do
     /// not. A file that no `INCLUDE` names is parsed as its
     /// [`File::standalone_kind`]. Files not reached are about to be dropped
-    /// and are left alone. Returns whether a file got a new context; its
+    /// and are left alone. Returns the files that got a new context; their
     /// `INCLUDE`s then need resolving again.
-    fn update_kinds(&mut self, reached: &HashSet<FileId>) -> bool {
+    fn update_kinds(&mut self, reached: &HashSet<FileId>) -> HashSet<FileId> {
         let mut kinds: HashMap<FileId, FragmentKind> = HashMap::new();
         for include in self.files.iter().flatten().flat_map(|f| &f.includes) {
             if let Some(target) = include.target {
                 kinds.entry(target).or_insert(include.context);
             }
         }
-        let mut changed = false;
+        let mut changed = HashSet::new();
         for (i, slot) in self.files.iter_mut().enumerate() {
             let id = FileId(i as u32);
             let Some(file) = slot else { continue };
@@ -563,7 +841,7 @@ impl Workspace {
             if kind != file.kind {
                 file.set_kind(&self.paths[i], kind);
                 self.changed.insert(id);
-                changed = true;
+                changed.insert(id);
             }
         }
         changed
@@ -579,15 +857,21 @@ impl Workspace {
     }
 
     /// The file that include `i` of `from` names, looked up next to `from`,
-    /// in its search dirs, then in `root_dirs`.
-    fn resolve(&mut self, from: FileId, i: usize, root_dirs: &[PathBuf]) -> Option<FileId> {
+    /// in its search dirs, then in `inherited_dirs` accumulated along the
+    /// include chain.
+    fn resolve(
+        &mut self,
+        from: FileId,
+        i: usize,
+        inherited_dirs: &[PathBuf],
+    ) -> Option<(FileId, bool)> {
         let file = self.file(from)?;
         let rel = Path::new(&file.includes[i].path);
         let dir = parent_dir(self.path(from));
         let mut candidates: Vec<PathBuf> = Vec::new();
         for dir in std::iter::once(dir.as_path())
             .chain(file.search_dirs.iter().map(PathBuf::as_path))
-            .chain(root_dirs.iter().map(PathBuf::as_path))
+            .chain(inherited_dirs.iter().map(PathBuf::as_path))
         {
             let candidate = normalize(&dir.join(rel));
             if !candidates.contains(&candidate) {
@@ -599,25 +883,48 @@ impl Workspace {
     }
 
     /// The loaded file at `path` (normalized), else the file read from disk
-    /// there, if it is a regular file that can be read; this one is parsed
-    /// as `kind`.
-    fn load(&mut self, path: PathBuf, kind: FragmentKind) -> Option<FileId> {
+    /// there if `path` is absolute and names a regular file within
+    /// [`MAX_DISK_FILE_BYTES`]; this one is parsed as `kind`. Returns
+    /// `(id, newly_loaded)`.
+    fn load(&mut self, path: PathBuf, kind: FragmentKind) -> Option<(FileId, bool)> {
         if let Some(&id) = self.ids.get(&path) {
             if self.file(id).is_some() {
-                return Some(id);
+                return Some((id, false));
             }
         }
-        // Not a device or FIFO, which could block or never end.
-        if !fs::metadata(&path).ok()?.is_file() {
+        // Never resolve non-absolute/virtual paths against the server's CWD.
+        if !path.is_absolute() {
             return None;
         }
-        let bytes = fs::read(&path).ok()?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = read_disk_file(&path)?;
         let id = self.intern(path);
         self.files[index(id)] = Some(File::new(&self.paths[index(id)], text, true, kind));
         self.changed.insert(id);
-        Some(id)
+        Some((id, true))
     }
+}
+
+/// Reads `path` from disk if it is a regular file no larger than
+/// [`MAX_DISK_FILE_BYTES`]. Checks metadata before opening (so a FIFO cannot
+/// block `open`) and re-checks the opened handle's metadata (closing the
+/// TOCTOU gap) while capping the read to `MAX_DISK_FILE_BYTES + 1`.
+fn read_disk_file(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_DISK_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DISK_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_DISK_FILE_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn index(id: FileId) -> usize {

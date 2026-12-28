@@ -160,3 +160,23 @@ fn unclosed_list_keeps_next_section() {
     assert_eq!(sections, [".a", ".b"]);
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[test]
+fn document_symbols_handles_region_alias_and_complex_bodies() {
+    let (an, file, _) = fixture(
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n\
+         REGION_ALIAS(\"DATA\", RAM);\n\
+         SECTIONS {\n\
+         \x20 .text (1 + 2) : {\n\
+         \x20   KEEP(*(.isr_vector))\n\
+         \x20   *(SORT_BY_NAME(.text.*))\n\
+         \x20   LONG(0x1234)\n\
+         \x20   PROVIDE_HIDDEN(__hidden = .);\n\
+         \x20 } >RAM\n\
+         }\n",
+    );
+    assert_eq!(
+        outline(&document_symbols(&an, file)),
+        "MEMORY:Block[RAM:Region] DATA:Region SECTIONS:Block[.text:Section[__hidden:Symbol]]"
+    );
+}

@@ -129,6 +129,15 @@ fn expected_code(text: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// The code in a first line `/* expect-warning: <code> */`, if there is one.
+fn expected_warning_code(text: &str) -> Option<&str> {
+    let line = text.lines().next()?;
+    line.trim()
+        .strip_prefix("/* expect-warning:")?
+        .strip_suffix("*/")
+        .map(str::trim)
+}
+
 fn analyze(probe: &Path) -> (String, Vec<Diagnostic>) {
     let text = fs::read_to_string(probe).unwrap();
     let mut an = Analysis::default();
@@ -236,12 +245,39 @@ fn probes_report_their_expected_code() {
     probes_of(Kind::LinkFail);
     for probe in probes() {
         let (text, found) = analyze(&probe);
+        if let Some(code) = expected_warning_code(&text) {
+            if !found
+                .iter()
+                .any(|d| d.severity == Severity::Warning && d.code == code)
+            {
+                let got: Vec<(&str, Severity)> =
+                    found.iter().map(|d| (d.code, d.severity)).collect();
+                failures.push(format!(
+                    "{}: expected warning {code}, got {got:?}",
+                    name(&probe)
+                ));
+            }
+            continue;
+        }
         match (expected_code(&text), Kind::of(&probe)) {
             (None, Kind::LinkFail) => failures.push(format!(
                 "{}: a linkfail_ probe needs an expect: header",
                 name(&probe)
             )),
             (None, _) => {}
+            (Some(code), Kind::Reject) => {
+                if !found
+                    .iter()
+                    .any(|d| d.severity == Severity::Error && d.code == code)
+                {
+                    let got: Vec<(&str, Severity)> =
+                        found.iter().map(|d| (d.code, d.severity)).collect();
+                    failures.push(format!(
+                        "{}: expected error {code}, got {got:?}",
+                        name(&probe)
+                    ));
+                }
+            }
             (Some(code), _) => {
                 if !found.iter().any(|d| d.code == code) {
                     let got: Vec<&str> = found.iter().map(|d| d.code).collect();

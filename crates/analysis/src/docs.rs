@@ -293,6 +293,61 @@ static DOCS: &[KeywordDoc] = &[
         "Defines the symbol like a plain assignment, but hidden, so that it is not \
          exported from the output file.",
     ),
+    doc(
+        "AFTER",
+        Command,
+        "INSERT AFTER output_section",
+        (0, 0),
+        "Used with `INSERT` to place the preceding statements after `output_section` \
+         of the default linker script.",
+    ),
+    doc(
+        "BEFORE",
+        Command,
+        "INSERT BEFORE output_section",
+        (0, 0),
+        "Used with `INSERT` to place the preceding statements before `output_section` \
+         of the default linker script.",
+    ),
+    doc(
+        "FILEHDR",
+        Command,
+        "FILEHDR",
+        (0, 0),
+        "Includes the ELF file header in this `PHDRS` segment.",
+    ),
+    doc(
+        "FLAGS",
+        Command,
+        "FLAGS(flags)",
+        (1, 1),
+        "Sets the `p_flags` field of a `PHDRS` segment to the numeric expression \
+         `flags`.",
+    ),
+    doc(
+        "o",
+        Command,
+        "o = origin",
+        (0, 0),
+        "Short form of `ORIGIN`: sets the start address of a `MEMORY` region, or \
+         returns it as the first word of an output section's address.",
+    ),
+    doc(
+        "org",
+        Command,
+        "org = origin",
+        (0, 0),
+        "Short form of `ORIGIN`: sets the start address of a `MEMORY` region, or \
+         returns it as the first word of an output section's address.",
+    ),
+    doc(
+        "len",
+        Command,
+        "len = length",
+        (0, 0),
+        "Short form of `LENGTH`: sets the length of a `MEMORY` region, or returns it \
+         as the first word of an output section's address.",
+    ),
     // Builtin functions.
     doc(
         "ABSOLUTE",
@@ -560,10 +615,26 @@ static DOCS: &[KeywordDoc] = &[
          not allocatable.",
     ),
     doc(
+        "BIND",
+        SectionKeyword,
+        "BIND(address)",
+        (1, 1),
+        "Sets the address of an output section to `address`, in the syntax of SunOS's \
+         linker.",
+    ),
+    doc(
+        "SPECIAL",
+        SectionKeyword,
+        "SPECIAL",
+        (0, 0),
+        "Keeps an output section as a special section even when it has no input \
+         sections.",
+    ),
+    doc(
         "KEEP",
         SectionKeyword,
         "KEEP(input section description)",
-        (1, ANY),
+        (1, 1),
         "Keeps the input sections it matches even when unused sections are removed \
          with the `--gc-sections` option.",
     ),
@@ -571,28 +642,28 @@ static DOCS: &[KeywordDoc] = &[
         "SORT",
         SectionKeyword,
         "SORT(pattern)",
-        (1, ANY),
+        (1, 1),
         "Another name of `SORT_BY_NAME`.",
     ),
     doc(
         "SORT_BY_NAME",
         SectionKeyword,
         "SORT_BY_NAME(pattern)",
-        (1, ANY),
+        (1, 1),
         "Sorts the files or sections it matches by name, in ascending order.",
     ),
     doc(
         "SORT_BY_ALIGNMENT",
         SectionKeyword,
         "SORT_BY_ALIGNMENT(pattern)",
-        (1, ANY),
+        (1, 1),
         "Sorts the sections it matches by alignment, largest first.",
     ),
     doc(
         "SORT_BY_INIT_PRIORITY",
         SectionKeyword,
         "SORT_BY_INIT_PRIORITY(pattern)",
-        (1, ANY),
+        (1, 1),
         "Sorts the sections it matches by the init priority in their names, such as \
          65535 in `.init_array.65535`, in ascending order.",
     ),
@@ -600,7 +671,7 @@ static DOCS: &[KeywordDoc] = &[
         "SORT_NONE",
         SectionKeyword,
         "SORT_NONE(pattern)",
-        (1, ANY),
+        (1, 1),
         "Keeps the sections it matches in input order, even when the \
          `--sort-section` option is given.",
     ),
@@ -608,7 +679,7 @@ static DOCS: &[KeywordDoc] = &[
         "REVERSE",
         SectionKeyword,
         "REVERSE(pattern)",
-        (1, ANY),
+        (1, 1),
         "Reverses the order of the sections it matches, or of the sort it wraps.",
     ),
     doc(
@@ -695,6 +766,21 @@ static DOCS: &[KeywordDoc] = &[
         (0, 0),
         "Places the C++ global constructor and destructor tables here, for object \
          formats that cannot keep them in sections of their own.",
+    ),
+    doc(
+        "ASCIZ",
+        SectionKeyword,
+        "ASCIZ \"string\"",
+        (0, 0),
+        "Stores the null-terminated string `string` at this point of the output \
+         section.",
+    ),
+    doc(
+        "LINKER_VERSION",
+        SectionKeyword,
+        "LINKER_VERSION",
+        (0, 0),
+        "Stores the version string of the linker at this point of the output section.",
     ),
     doc(
         "/DISCARD/",

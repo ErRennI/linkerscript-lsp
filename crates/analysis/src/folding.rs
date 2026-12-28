@@ -34,7 +34,7 @@ pub fn folding_ranges(an: &Analysis, file: FileId) -> Vec<TextRange> {
             stack.push((node.children(), child_start));
         }
     }
-    ranges.retain(|&range| text[range].contains('\n'));
+    ranges.retain(|&range| text[range].contains(['\n', '\r']));
     ranges.sort_by_key(|range| range.start());
     ranges
 }

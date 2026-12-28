@@ -1,7 +1,8 @@
 //! Signature help: the documented form of the call around the cursor, of a
 //! function, command or section keyword, and the argument the cursor is in.
 
-use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+use syntax::ast::{AstNode, CallExpr};
+use syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
 
 use crate::completion::{child_token, is_inside};
 use crate::docs;
@@ -59,31 +60,40 @@ pub fn signature_help(an: &Analysis, file: FileId, offset: TextSize) -> Option<S
     let (keyword, args) = token
         .parent_ancestors()
         .find_map(|node| call_around(&node, offset))?;
-    let doc = docs::lookup(keyword.text())?;
+    let doc = docs::lookup(&keyword)?;
     let forms: Vec<Form> = doc
         .signature
         .lines()
-        .filter_map(|line| Form::parse(line, keyword.text()))
+        .filter_map(|line| Form::parse(line, &keyword))
         .collect();
     // In `INPUT` and `GROUP`, GNU ld reads a comma written right after a
     // file name as part of the name, but it still ends an argument as
     // written.
-    let separates = |comma: &SyntaxToken| {
-        comma.parent().is_some_and(|parent| {
-            parent == args || (parent.kind() == NAME && parent.parent().as_ref() == Some(&args))
-        })
-    };
-    let commas = args
-        .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == COMMA && t.text_range().end() <= offset && separates(t))
-        .count();
+    let mut commas = 0usize;
+    for child in args.children_with_tokens() {
+        match child {
+            NodeOrToken::Token(t) if t.kind() == COMMA && t.text_range().end() <= offset => {
+                commas += 1;
+            }
+            NodeOrToken::Node(n) if n.kind() == NAME => {
+                commas += n
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(|t| t.kind() == COMMA && t.text_range().end() <= offset)
+                    .count();
+            }
+            _ => {}
+        }
+    }
     let form = forms
         .iter()
         .find(|f| f.params.len() > commas)
         .or_else(|| forms.iter().max_by_key(|f| f.params.len()))?;
     let mut active = commas;
-    let any_length = form.params.last().is_some_and(|&p| &form.label[p] == "...");
+    let any_length = form
+        .params
+        .last()
+        .is_some_and(|&p| form.label[p].ends_with("..."));
     if any_length {
         active = active.min(form.params.len() - 1);
     }
@@ -97,7 +107,7 @@ pub fn signature_help(an: &Analysis, file: FileId, offset: TextSize) -> Option<S
 
 /// The keyword and the node holding the parenthesized arguments, if `node`
 /// is a call whose parentheses hold the cursor at `offset`.
-fn call_around(node: &SyntaxNode, offset: TextSize) -> Option<(SyntaxToken, SyntaxNode)> {
+fn call_around(node: &SyntaxNode, offset: TextSize) -> Option<(String, SyntaxNode)> {
     let call = if node.kind() == ARG_LIST {
         node.parent()?
     } else if KEYWORD_CALLS.contains(&node.kind()) {
@@ -105,7 +115,11 @@ fn call_around(node: &SyntaxNode, offset: TextSize) -> Option<(SyntaxToken, Synt
     } else {
         return None;
     };
-    let keyword = child_token(&call, IDENT)?;
+    let keyword = if let Some(expr) = CallExpr::cast(call.clone()) {
+        expr.func_name()
+    } else {
+        child_token(&call, IDENT)?.text().to_string()
+    };
     let opened = child_token(node, L_PAREN).is_some_and(|t| t.text_range().end() <= offset);
     let closed = child_token(node, R_PAREN).is_some_and(|t| t.text_range().end() <= offset);
     (opened && !closed).then(|| (keyword, node.clone()))

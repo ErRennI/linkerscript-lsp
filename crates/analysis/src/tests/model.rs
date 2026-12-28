@@ -837,17 +837,21 @@ fn files_read_from_disk_are_dropped_when_no_longer_included() {
     assert_eq!(an.include_closure(a), vec![a]);
 }
 
-/// Each edit looks for the files that `INCLUDE`s did not find so far, also
-/// the `INCLUDE`s of files that the edit does not touch.
+/// Editing an unrelated file does not re-stat disk for another file's
+/// unresolved `INCLUDE`s; [`Analysis::reload_disk_files`] retries them.
 #[test]
-fn file_that_appears_on_disk_is_found_at_the_next_edit() {
+fn file_that_appears_on_disk_is_found_by_reload_disk_files() {
     let dir = TempDir::new("file_that_appears_on_disk");
     let mut an = Analysis::default();
     let a = an.set_file(dir.0.join("a.ld"), "INCLUDE b.ld\na = 1;\n".into());
     an.set_file(dir.0.join("c.ld"), "c = 1;\n".into());
     assert_eq!(defs(&an, a), named(&[(Symbol, "a")]));
-    dir.write("b.ld", "b = 1;\n");
+    let b_path = dir.write("b.ld", "b = 1;\n");
+    // Unrelated edit in `c.ld` must not re-stat `b.ld`.
     an.set_file(dir.0.join("c.ld"), "c = 2;\n".into());
+    assert_eq!(defs(&an, a), named(&[(Symbol, "a")]));
+    // Explicit disk reload finds the newly created file.
+    an.reload_disk_files(&[b_path]);
     assert_eq!(defs(&an, a), named(&[(Symbol, "a"), (Symbol, "b")]));
 }
 
@@ -1306,4 +1310,94 @@ fn quoted_builtin_arguments_are_refs() {
     );
     assert_eq!(&text[model.refs()[0].range], "\"CC RAM\"");
     assert_eq!(&text[model.refs()[1].range], "\".note.gnu.build-id\"");
+}
+
+#[test]
+fn empty_compound_assignment_does_not_mark_previous_def_compound() {
+    let (an, file, _) = fixture("MEMORY { RAM : o = 0, l = 1K }\n\"\" += 1;\n");
+    let model = an.model(file);
+    let ram = model.defs_named(Region, "RAM").next().unwrap();
+    assert!(!ram.compound);
+}
+
+#[test]
+fn transitive_search_dir_along_include_chain() {
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE mid.ld\n\
+         //- /mid.ld\nSEARCH_DIR(inc)\nINCLUDE leaf.ld\n\
+         //- /leaf.ld\nINCLUDE target.ld\n\
+         //- /inc/target.ld\nfound = 1;\n",
+    );
+    assert_eq!(defs(&an, main), named(&[(Symbol, "found")]));
+}
+
+#[test]
+fn reload_disk_files_empty_and_targeted_preserves_open_buffers() {
+    let dir = TempDir::new("reload_disk_files");
+    let disk_path = dir.write("disk.ld", "from_disk_v1 = 1;\n");
+    let open_path = dir.write("open.ld", "on_disk_ignored = 1;\n");
+    let mut an = Analysis::default();
+    let main = an.set_file(
+        dir.0.join("main.ld"),
+        "INCLUDE disk.ld\nINCLUDE open.ld\nINCLUDE late.ld\n".into(),
+    );
+    let open = an.set_file(open_path.clone(), "in_buffer = 1;\n".into());
+    let unrelated = an.set_file(dir.0.join("other.ld"), "other = 1;\n".into());
+    let other_model = an.model(unrelated);
+    an.take_changed();
+
+    // Update disk.ld on disk and reload only disk.ld: open buffer and unrelated
+    // open document stay untouched.
+    dir.write("disk.ld", "from_disk_v2 = 1;\n");
+    an.reload_disk_files(std::slice::from_ref(&disk_path));
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Symbol, "from_disk_v2"), (Symbol, "in_buffer")])
+    );
+    assert!(Arc::ptr_eq(&other_model, &an.model(unrelated)));
+
+    // Create late.ld and remove disk.ld, then reload all disk files (`&[]`).
+    dir.write("late.ld", "late = 1;\n");
+    fs::remove_file(&disk_path).unwrap();
+    an.reload_disk_files(&[]);
+    assert_eq!(
+        defs(&an, main),
+        named(&[(Symbol, "in_buffer"), (Symbol, "late")])
+    );
+    assert_eq!(an.file_for_path(&disk_path), None);
+    assert_eq!(an.file_text(open), "in_buffer = 1;\n");
+}
+
+#[test]
+fn relative_virtual_path_does_not_read_from_server_cwd() {
+    // Cargo.toml exists in the repo CWD, but a non-absolute virtual document
+    // path must never resolve relative INCLUDEs against disk.
+    let mut an = Analysis::default();
+    let a = an.set_file(PathBuf::from("virtual.ld"), "INCLUDE Cargo.toml\n".into());
+    assert_eq!(an.unresolved_includes(a).len(), 1);
+    assert_eq!(an.file_for_path(Path::new("Cargo.toml")), None);
+}
+
+#[test]
+fn standalone_output_section_body_recognizes_additional_commands() {
+    for text in [
+        "ASCIZ \"hello\"\n",
+        "CREATE_OBJECT_SYMBOLS\n",
+        "CONSTRUCTORS\n",
+        "LINKER_VERSION\n",
+    ] {
+        let (an, file, _) = fixture(text);
+        assert_eq!(
+            an.fragment_kind(file),
+            FragmentKind::OutputSectionBody,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn broken_script_with_top_level_block_after_assignment_stays_script() {
+    let (an, file, _) = fixture("x = 1;\nSECTIONS { .text : { *(.text) }\n");
+    assert_eq!(an.fragment_kind(file), FragmentKind::Script);
+    assert!(!an.parse(file).errors().is_empty());
 }

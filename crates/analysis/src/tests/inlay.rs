@@ -44,3 +44,12 @@ fn inlay_only_requested_file() {
     assert_eq!(main_hints.len(), 1);
     assert_eq!(main_hints[0].label, "→ end 0x400");
 }
+
+#[test]
+fn inlay_keeps_hints_for_duplicate_region_names() {
+    let text = "MEMORY {\n  RAM : ORIGIN = 0x1000, LENGTH = 0x400\n  RAM : ORIGIN = 0x2000, LENGTH = 0x800\n}\n";
+    let hints = hints(text);
+    assert_eq!(hints.len(), 2);
+    assert_eq!(hints[0].1, "→ end 0x1400");
+    assert_eq!(hints[1].1, "→ end 0x2800");
+}

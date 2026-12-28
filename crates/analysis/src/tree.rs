@@ -32,9 +32,10 @@ pub(crate) fn nodes_where(
         found.push(root.clone());
     }
     // The ranges of the nodes from below the root down to the one being
-    // walked, and the children left to walk of each node from the root
-    // down, with where the next of them starts.
-    let mut path: Vec<TextRange> = Vec::new();
+    // walked, with a lazily materialized handle for each so shared ancestors
+    // are built at most once; and the children left to walk of each node from
+    // the root down, with where the next of them starts.
+    let mut path: Vec<(TextRange, Option<SyntaxNode>)> = Vec::new();
     let mut stack = vec![(green.children(), root.text_range().start())];
     while let Some((children, start)) = stack.last_mut() {
         let Some(child) = children.next() else {
@@ -47,18 +48,27 @@ pub(crate) fn nodes_where(
         let NodeOrToken::Node(node) = child else {
             continue;
         };
-        path.push(range);
+        path.push((range, None));
         stack.push((node.children(), range.start()));
         if !range.is_empty() && wanted(node) {
-            // Each range of the path is that of a child of the node before,
-            // which no other child holds: none of them is empty, as they
-            // hold the range of the node found.
-            let mut found_node = root.clone();
-            for &range in &path {
-                found_node = match found_node.child_or_token_at_range(range) {
+            // Materialize only the unbuilt suffix of `path`, from the deepest
+            // ancestor already built (or `root`). Each range of the path is
+            // that of a non-empty child of the node before.
+            let mut base = path.len();
+            while base > 0 && path[base - 1].1.is_none() {
+                base -= 1;
+            }
+            let mut found_node = if base == 0 {
+                root.clone()
+            } else {
+                path[base - 1].1.clone().expect("checked Some above")
+            };
+            for (step_range, slot) in &mut path[base..] {
+                found_node = match found_node.child_or_token_at_range(*step_range) {
                     Some(NodeOrToken::Node(child)) => child,
                     _ => unreachable!("the path is one of nodes of the tree"),
                 };
+                *slot = Some(found_node.clone());
             }
             found.push(found_node);
         }
@@ -128,4 +138,32 @@ fn in_range(node: &SyntaxNode, offset: TextSize) -> TextRange {
 fn token_holding(node: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
     node.covering_element(TextRange::at(offset, TextSize::from(1)))
         .into_token()
+}
+
+/// Whether `kind` is that of an expression node.
+pub(crate) fn is_expression(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        LITERAL
+            | NAME_REF
+            | DOT_EXPR
+            | PAREN_EXPR
+            | PREFIX_EXPR
+            | BIN_EXPR
+            | TERNARY_EXPR
+            | CALL_EXPR
+    )
+}
+
+/// The innermost node covering `range`.
+pub(crate) fn node_covering(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
+    if !root.text_range().contains_range(range) {
+        return None;
+    }
+    let element = root.covering_element(range);
+    match element.as_node() {
+        Some(node) => Some(node.clone()),
+        None => element.as_token()?.parent(),
+    }
 }

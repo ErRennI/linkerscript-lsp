@@ -52,7 +52,7 @@ use workspace::Workspace;
 
 /// The stack size of the thread to run the analysis on. The syntax tree
 /// of a script nests as deep as its expressions (up to the parser's limit
-/// of 5 000 levels of parentheses, and without a limit in `?:` chains), and
+/// of 5 000 levels, `?:` chains included), and
 /// the parser and features recurse through it: in a debug build, 5 000
 /// levels of parentheses take about 4 MiB of stack, more than a main thread
 /// (1 MiB on Windows) or a test thread (2 MiB) has. Only the part of the
@@ -125,6 +125,18 @@ impl Analysis {
     /// it, it is read from disk again.
     pub fn remove_file(&mut self, file: FileId) {
         let affected = self.workspace.remove_file(file);
+        self.invalidate(affected);
+    }
+
+    /// Reloads files read from disk (for `INCLUDE`s), or drops them if they
+    /// were removed, and retries unresolved `INCLUDE`s, without touching
+    /// open buffers given by [`Analysis::set_file`]. When `paths` is empty,
+    /// every disk-backed file is reloaded and unresolved `INCLUDE`s are
+    /// retried; when non-empty, matching disk-backed files are reloaded or
+    /// removed, and unresolved `INCLUDE`s are retried if any path is not
+    /// loaded yet.
+    pub fn reload_disk_files(&mut self, paths: &[PathBuf]) {
+        let affected = self.workspace.reload_disk_files(paths);
         self.invalidate(affected);
     }
 

@@ -1736,3 +1736,87 @@ fn every_quick_fix_resolves_its_diagnostic() {
         }
     }
 }
+
+#[test]
+fn space_slashes_does_not_swallow_code_into_later_comment() {
+    // Adding a space before `/*` here would comment out `b + c; /* real comment`
+    // up to the later `*/`, silently deleting code.
+    let text = "a = 8; b = 2; c = 1; x = a/* b + c; /* real comment */\n";
+    assert_eq!(other_titles(text), Vec::<String>::new());
+}
+
+#[test]
+fn remove_comma_handles_sibling_leading_commas() {
+    for (text, fixed) in [
+        (
+            "SECTIONS { .t : { *(.text ,.data) } }\n",
+            "SECTIONS { .t : { *(.text .data) } }\n",
+        ),
+        (
+            "SECTIONS { .t : { *(,.text) } }\n",
+            "SECTIONS { .t : { *(.text) } }\n",
+        ),
+        (
+            "SECTIONS { .t : { EXCLUDE_FILE(a.o ,b.o) *(.text) } }\n",
+            "SECTIONS { .t : { EXCLUDE_FILE(a.o b.o) *(.text) } }\n",
+        ),
+        (
+            "SECTIONS { .t : { *(SORT_BY_NAME(,.a)) } }\n",
+            "SECTIONS { .t : { *(SORT_BY_NAME(.a)) } }\n",
+        ),
+    ] {
+        assert_fix(text, "Remove the comma", fixed);
+    }
+}
+
+#[test]
+fn usable_sections_rejects_cross_file_forward_sections() {
+    let (an, _) = multi_fixture(
+        "//- /main.ld\n\
+         SECTIONS {\n\
+         \x20 .before : { *(.before) }\n\
+         \x20 INCLUDE sub.ld\n\
+         \x20 .after : { *(.after) }\n\
+         }\n\
+         //- /sub.ld\n\
+         . = ADDR(.afte);\n\
+         . = ADDR(.befor);\n",
+    );
+    let sub = an.file_for_path("/fixture/sub.ld".as_ref()).unwrap();
+    let found = code_actions(&an, sub, TextRange::up_to(TextSize::of(an.file_text(sub))));
+    assert_eq!(change_titles(&found), ["Change to `.before`"]);
+}
+
+#[test]
+fn change_to_compound_assignment_target() {
+    assert_fix(
+        "my_symbol = 0; my_symbl += 4;",
+        "Change to `my_symbol`",
+        "my_symbol = 0; my_symbol += 4;",
+    );
+}
+
+#[test]
+fn space_assignment_skips_comment_before_semicolon() {
+    assert_fix(
+        "SECTIONS { .t : { *(.text) _etext=. /* end */ ; } }\n",
+        "Add spaces around `=`",
+        "SECTIONS { .t : { *(.text) _etext = . /* end */ ; } }\n",
+    );
+}
+
+#[test]
+fn space_slashes_accepts_hex_number_operands() {
+    assert_fix("x = $10/2;", "Add spaces around `/`", "x = $10 / 2;");
+    assert_fix("x = ABh/2;", "Add spaces around `/`", "x = ABh / 2;");
+    assert_fix(
+        "y = 0x200; x = y/$10;",
+        "Add spaces around `/`",
+        "y = 0x200; x = y / $10;",
+    );
+    assert_fix(
+        "y = 0x200; x = y/ABh;",
+        "Add spaces around `/`",
+        "y = 0x200; x = y / ABh;",
+    );
+}

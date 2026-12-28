@@ -304,7 +304,9 @@ fn section_name_needing_quotes() {
 
 #[test]
 fn section_types_after_paren() {
-    let types = ["COPY", "INFO", "NOLOAD", "OVERLAY", "READONLY"];
+    let types = [
+        "COPY", "DSECT", "INFO", "NOLOAD", "OVERLAY", "READONLY", "TYPE",
+    ];
     assert_labels("SECTIONS{ .d ($0 }", &types);
     assert_labels("SECTIONS{ .d (NO$0) : {} }", &types);
     assert_labels("SECTIONS{ .d ( $0", &types);
@@ -711,4 +713,77 @@ fn nothing_in_strings() {
     assert_labels("MEMORY{RAM:o=0,l=1} SECTIONS{.d:{} >\"R$0A\" }", &[]);
     assert_labels("ASSERT(1, \"x$0\")", &[]);
     assert_labels("ASSERT(1, \"$0", &[]);
+}
+
+#[test]
+fn out_of_bounds_and_mid_utf8_offsets_do_not_panic() {
+    let (an, file, _) = fixture("/* ğ */\nx = 1;\n");
+    let past_eof = crate::TextSize::of(an.file_text(file)) + crate::TextSize::from(5);
+    assert!(completions(&an, file, past_eof).is_empty());
+    assert!(completion_word(&an, file, past_eof).is_empty());
+    // Byte 4 is the second byte of `ğ` (UTF-8: 0xC4 0x9F at bytes 3..5).
+    let mid_char = crate::TextSize::from(4);
+    assert!(!an.file_text(file).is_char_boundary(4));
+    assert!(completions(&an, file, mid_char).is_empty());
+    assert!(completion_word(&an, file, mid_char).is_empty());
+}
+
+#[test]
+fn command_region_alias_and_insert_completions() {
+    assert_labels("main = 1; other = 2; ENTRY($0)", &["main", "other"]);
+    assert_labels("main = 1; other = 2; ENTRY(main, $0)", &[]);
+    assert_labels("a = 1; b = 2; EXTERN($0)", &["a", "b"]);
+    assert_labels("a = 1; b = 2; EXTERN(a $0)", &["a", "b"]);
+    assert_labels("a = 1; b = 2; EXTERN(a, $0)", &["a", "b"]);
+    assert_labels(
+        "SECTIONS { .a : {} .b : {} } NOCROSSREFS($0)",
+        &[".a", ".b"],
+    );
+    assert_labels(
+        "SECTIONS { .a : {} .b : {} } NOCROSSREFS(.a $0)",
+        &[".a", ".b"],
+    );
+    assert_labels(
+        "SECTIONS { .a : {} .b : {} } NOCROSSREFS_TO(.a $0)",
+        &[".a", ".b"],
+    );
+    assert_labels("MEMORY { RAM : o = 0, l = 1 } REGION_ALIAS($0)", &[]);
+    assert_labels(
+        "MEMORY { RAM : o = 0, l = 1 } REGION_ALIAS(\"A\", $0)",
+        &["RAM"],
+    );
+    assert_labels(
+        "MEMORY { RAM : o = 0, l = 1 } REGION_ALIAS(\"A\", RAM, $0)",
+        &[],
+    );
+    assert_labels(
+        "SECTIONS { .a : {} .b : {} } INSERT AFTER $0",
+        &[".a", ".b"],
+    );
+    assert_labels(
+        "SECTIONS { .a : {} .b : {} } INSERT BEFORE .a$0",
+        &[".a", ".b"],
+    );
+}
+
+#[test]
+fn defined_segment_start_and_single_arg_call_limits() {
+    // `DEFINED(...)` offers only symbols, not builtins or `.`.
+    assert_labels("sym = 1; x = DEFINED($0);", &["sym", "x"]);
+    assert_labels("sym = 1; x = DEFINED(sym, $0);", &[]);
+    // `SEGMENT_START` arg 0 is a segment name, arg 1 is an expression.
+    assert_labels("sym = 1; x = SEGMENT_START($0, 0);", &[]);
+    assert_contains("sym = 1; x = SEGMENT_START(\"text-segment\", $0);", "sym");
+    assert_contains("sym = 1; x = SEGMENT_START(\"text-segment\", $0);", "ALIGN");
+    // 1-arg calls offer nothing after a comma.
+    assert_labels("MEMORY { RAM : o = 0, l = 1 } x = ORIGIN(RAM, $0);", &[]);
+    assert_labels("x = CONSTANT(MAXPAGESIZE, $0);", &[]);
+    assert_labels("SECTIONS { .t : {} } x = SIZEOF(.t, $0);", &[]);
+    assert_labels("a = 1; x = ABSOLUTE(a, $0);", &[]);
+}
+
+#[test]
+fn body_includes_asciz_and_linker_version() {
+    assert_contains("SECTIONS { .t : { $0 } }", "ASCIZ");
+    assert_contains("SECTIONS { .t : { $0 } }", "LINKER_VERSION");
 }

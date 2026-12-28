@@ -18,6 +18,10 @@ use crate::{Analysis, DefKind, FileId, Model};
 const MAX_DEPTH: u32 = 32;
 /// How many `REGION_ALIAS`es may be followed one after the other.
 const MAX_ALIAS_HOPS: u32 = 8;
+/// Total AST descent depth across symbol and region hops: allows the parser's
+/// 5 000-level nesting plus shallow symbol hops, while preventing a chain of
+/// deeply nested symbols from overflowing the stack.
+const MAX_RECURSION: u32 = 5_120;
 
 /// The value of a numeric literal as GNU ld reads it, or `None` if it is
 /// not a valid number or does not fit in 64 bits.
@@ -140,32 +144,44 @@ enum Bound {
     Length,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Symbol(String),
     Region(String, Bound),
 }
 
-struct Evaluator<'a> {
+pub(crate) struct Evaluator<'a> {
     analysis: &'a Analysis,
     model: Arc<Model>,
     depth: u32,
+    recursion: u32,
     /// The value of what was looked up. An entry is `None` while it is
     /// being evaluated, so that a cycle gives `None`.
     cache: HashMap<Key, Option<u64>>,
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(analysis: &'a Analysis, file: FileId) -> Self {
+    pub(crate) fn new(analysis: &'a Analysis, file: FileId) -> Self {
         Evaluator {
             analysis,
             model: analysis.model(file),
             depth: 0,
+            recursion: 0,
             cache: HashMap::new(),
         }
     }
 
-    fn eval(&mut self, expr: &Expr) -> Option<u64> {
+    pub(crate) fn eval(&mut self, expr: &Expr) -> Option<u64> {
+        if self.recursion >= MAX_RECURSION {
+            return None;
+        }
+        self.recursion += 1;
+        let value = self.eval_inner(expr);
+        self.recursion -= 1;
+        value
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> Option<u64> {
         match expr {
             Expr::Literal(lit) => parse_number(&lit.text()),
             Expr::Paren(p) => self.eval(&p.inner()?),
@@ -222,6 +238,7 @@ impl<'a> Evaluator<'a> {
         match (call.func_name().as_str(), args.as_slice()) {
             ("ORIGIN", [arg]) => self.region_value(&region_name(arg)?, Bound::Origin),
             ("LENGTH", [arg]) => self.region_value(&region_name(arg)?, Bound::Length),
+            ("ABSOLUTE", [x]) => self.eval(x),
             // The address of an output section in the syntax of SunOS's
             // linker, `.text BIND(0x4000) : {`.
             ("BIND", [addr]) => self.eval(addr),
@@ -257,6 +274,7 @@ impl<'a> Evaluator<'a> {
         if let Some(&known) = self.cache.get(&key) {
             return known;
         }
+        self.cache.insert(key.clone(), None);
         let model = Arc::clone(&self.model);
         let value = (|| {
             let def = single(model.defs_named(DefKind::Symbol, name))?;
@@ -276,12 +294,11 @@ impl<'a> Evaluator<'a> {
         if let Some(&known) = self.cache.get(&key) {
             return known;
         }
-        self.cache.insert(key, None);
+        self.cache.insert(key.clone(), None);
         let value = self
             .region_expr(name, bound)
             .and_then(|expr| self.nested(|this| this.eval(&expr)));
-        self.cache
-            .insert(Key::Region(name.to_string(), bound), value);
+        self.cache.insert(key, value);
         value
     }
 

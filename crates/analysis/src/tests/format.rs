@@ -247,7 +247,7 @@ fn format_every_block_kind() {
          SECTIONS {\n\
          \x20 OVERLAY 0x1000 : NOCROSSREFS AT ( 0x4000 ) { .ov1 { *(.ov1) } .ov2 { *(.ov2) } :text } >RAM\n\
          \x20 .text 0x100 (READONLY ( TYPE = SHT_PROGBITS )) : SUBALIGN(4) { *(.text) } :text :data = 0x90,\n\
-         \x20 .data : { INPUT_SECTION_FLAGS (SHF_WRITE & ! SHF_EXECINSTR) *(.data) SORT(*)(.ctors) }\n\
+         \x20 .data : { INPUT_SECTION_FLAGS (SHF_WRITE & !SHF_EXECINSTR) *(.data) SORT(*)(.ctors) }\n\
          }\n\
          VERSION {\n\
          \x20 VERS_1.0 { global: foo; bar*; local: *; };\n\
@@ -277,7 +277,7 @@ fn format_every_block_kind() {
                     *(.text)
                 } :text :data = 0x90,
                 .data : {
-                    INPUT_SECTION_FLAGS(SHF_WRITE & ! SHF_EXECINSTR) *(.data)
+                    INPUT_SECTION_FLAGS(SHF_WRITE & !SHF_EXECINSTR) *(.data)
                     SORT(*)(.ctors)
                 }
             }
@@ -785,10 +785,15 @@ fn format_keeps_spacing_ld_reads_in_assignments() {
 
 #[test]
 fn format_keeps_spacing_ld_reads_in_input_section_flags() {
+    // GNU ld 2.42 rejects a space after `!` in `INPUT_SECTION_FLAGS` with a
+    // syntax error, so the formatter leaves such files unformatted.
+    let (an, file, _) =
+        fixture("SECTIONS { .a : { INPUT_SECTION_FLAGS(SHF_ALLOC & ! SHF_WRITE) *(.a) } }\n");
+    assert_eq!(format(&an, file), None);
+
     check(
         "SECTIONS {\n\
          \x20 .a : {\n\
-         \x20   INPUT_SECTION_FLAGS(SHF_ALLOC & ! SHF_WRITE) *(.a)\n\
          \x20   INPUT_SECTION_FLAGS (SHF_ALLOC&SHF_EXECINSTR) *(.b)\n\
          \x20   INPUT_SECTION_FLAGS( SHF_ALLOC & !SHF_WRITE ) *(.c)\n\
          \x20 }\n\
@@ -796,7 +801,6 @@ fn format_keeps_spacing_ld_reads_in_input_section_flags() {
         expect![[r#"
             SECTIONS {
                 .a : {
-                    INPUT_SECTION_FLAGS(SHF_ALLOC & ! SHF_WRITE) *(.a)
                     INPUT_SECTION_FLAGS(SHF_ALLOC&SHF_EXECINSTR) *(.b)
                     INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE) *(.c)
                 }
@@ -1150,4 +1154,78 @@ fn format_keeps_assert_messages_as_written() {
             ),
         ],
     );
+}
+
+#[test]
+fn format_keeps_asciz_glued_comment() {
+    // GNU ld reads `ASCIZ 123/*c*/` as one unquoted string in WILD mode;
+    // adding a space before `/*c*/` would shorten the embedded bytes and
+    // shift symbols defined after it.
+    check_ld_reads_alike(
+        "format-asciz-glued-comment",
+        &[
+            (
+                "SECTIONS { .t : { *(.text) ASCIZ 123/*c*/ s = .; } }",
+                "SECTIONS {\n    .t : {\n        *(.text)\n        ASCIZ 123/*c*/\n        s = .;\n    }\n}\n",
+                &["s"],
+            ),
+            (
+                "SECTIONS { .t : { *(.text) ASCIZ \"hi\"/*c*/ s = .; } }",
+                "SECTIONS {\n    .t : {\n        *(.text)\n        ASCIZ \"hi\" /*c*/\n        s = .;\n    }\n}\n",
+                &["s"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn format_spaces_after_block_colons() {
+    check(
+        "MEMORY { RAM :ORIGIN = 0, LENGTH = 1K }\n\
+         SECTIONS {\n\
+         \x20 .text :AT(0) { *(.text) } >RAM\n\
+         \x20 OVERLAY 0x1000 :NOCROSSREFS { .a { *(.a) } }\n\
+         }\n",
+        expect![[r#"
+            MEMORY {
+                RAM : ORIGIN = 0, LENGTH = 1K
+            }
+            SECTIONS {
+                .text : AT(0) {
+                    *(.text)
+                } >RAM
+                OVERLAY 0x1000 : NOCROSSREFS {
+                    .a {
+                        *(.a)
+                    }
+                }
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn format_idempotent_on_valid_scripts_corpus() {
+    let scripts = [
+        "MEMORY { RAM (rwx) :ORIGIN = 0x20000000, LENGTH = 128K }",
+        "PHDRS { text PT_LOAD FILEHDR PHDRS FLAGS(5); data PT_LOAD AT(0x1000); }",
+        "SECTIONS { .text :AT(0) ALIGN(4) { *(.text) ASCIZ \"ok\" ASCIZ 123/*c*/ LINKER_VERSION } >RAM }",
+        "SECTIONS { OVERLAY 0x1000 :NOCROSSREFS AT(0x2000) { .a { *(.a) } .b { *(.b) } } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE) *(.t) KEEP(*(.k)) } }",
+        "SECTIONS { .t : { _a=.; _b =1; *(.t) } }",
+        "SECTIONS { .t (a ? 0x1000 : 0x2000) (NOLOAD) : SUBALIGN(8) ONLY_IF_RO { *(.t) } = 0x90 }",
+        "VERSION { V1 { global: foo*; local: *; }; V2 { global: extern \"C++\" { ns::*; }; } V1; }",
+        "ENTRY(_start) EXTERN(a b) NOCROSSREFS(.a .b) INSERT AFTER .text",
+        "x = (1 + 2) * -3 + ~4 + (a ? b : c); PROVIDE_HIDDEN(end = ALIGN(16));",
+    ];
+    for text in scripts {
+        let (mut an, file, _) = fixture(text);
+        let once = format_checked(&mut an, file);
+        let (an2, file2, _) = fixture(&once);
+        assert_eq!(
+            format(&an2, file2).as_deref(),
+            Some(once.as_str()),
+            "{text:?}"
+        );
+    }
 }

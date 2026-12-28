@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use syntax::ast::{Assignment, AstNode, CallExpr};
+use syntax::ast::{Assignment, AstNode, CallExpr, RegionAlias};
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::code_actions::is_bare_name;
@@ -103,10 +103,14 @@ const BODY_KEYWORDS: &[&str] = &[
     "FILL",
     "CREATE_OBJECT_SYMBOLS",
     "CONSTRUCTORS",
+    "ASCIZ",
+    "LINKER_VERSION",
 ];
 
 /// Section types offered in the parentheses after an output section name.
-const SECTION_TYPES: &[&str] = &["NOLOAD", "COPY", "INFO", "OVERLAY", "READONLY"];
+const SECTION_TYPES: &[&str] = &[
+    "NOLOAD", "DSECT", "COPY", "INFO", "OVERLAY", "READONLY", "TYPE",
+];
 
 /// The names `CONSTANT(...)` takes.
 pub(crate) const CONSTANT_NAMES: &[&str] = &["MAXPAGESIZE", "COMMONPAGESIZE"];
@@ -129,6 +133,7 @@ enum Context {
     BodyItem,
     Region,
     Section,
+    Symbol,
     Phdr,
     /// A section type, as in `.bss (NOLOAD) :`.
     SectionType,
@@ -147,6 +152,13 @@ enum Context {
 pub fn completion_word(an: &Analysis, file: FileId, offset: TextSize) -> TextRange {
     let text = an.file_text(file);
     let at = usize::from(offset);
+    if at > text.len() || !text.is_char_boundary(at) {
+        let mut clamped = at.min(text.len());
+        while !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        return TextRange::empty(TextSize::from(clamped as u32));
+    }
     let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
     let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
     // Offsets of the text fit in `u32`, as those of the name do.
@@ -176,6 +188,10 @@ pub fn completion_word(an: &Analysis, file: FileId, offset: TextSize) -> TextRan
 /// completed. (There is one such `"` at most, the last of the file.)
 fn open_quote_on_line(an: &Analysis, file: FileId, offset: TextSize) -> Option<TextSize> {
     let text = an.file_text(file);
+    let at = usize::from(offset);
+    if at > text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
     let quote = an
         .parse(file)
         .invalid_chars()
@@ -233,6 +249,11 @@ impl Name {
 /// sorted by label. Empty inside a comment, a string or a number, and
 /// where nothing is known to fit.
 pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<CompletionItem> {
+    let text = an.file_text(file);
+    let at = usize::from(offset);
+    if at > text.len() || !text.is_char_boundary(at) {
+        return Vec::new();
+    }
     if open_quote_on_line(an, file, offset).is_some() {
         return Vec::new();
     }
@@ -269,8 +290,22 @@ pub fn completions(an: &Analysis, file: FileId, offset: TextSize) -> Vec<Complet
             });
             items
         }
-        Context::Region => names(DefKind::Region, CompletionKind::Region),
+        Context::Region => {
+            let self_alias = cursor
+                .prev
+                .as_ref()
+                .and_then(|t| t.parent_ancestors().find(|n| n.kind() == REGION_ALIAS_CMD))
+                .and_then(RegionAlias::cast)
+                .and_then(|a| a.alias())
+                .map(|n| n.text());
+            let mut items = names(DefKind::Region, CompletionKind::Region);
+            if let Some(alias) = self_alias {
+                items.retain(|i| i.label != alias);
+            }
+            items
+        }
         Context::Section => names(DefKind::Section, CompletionKind::Section),
+        Context::Symbol => names(DefKind::Symbol, CompletionKind::Symbol),
         Context::Phdr => names(DefKind::Phdr, CompletionKind::Phdr),
         Context::SectionType => keywords(SECTION_TYPES),
         Context::Expr => {
@@ -401,7 +436,23 @@ fn context(cursor: &Cursor, root: &SyntaxNode, fragment: FragmentKind) -> Option
         (L_PAREN, PAREN_EXPR) if starts_section_address(&parent) => {
             return Some(Context::SectionType)
         }
+        (IDENT, INSERT_CMD) if matches!(prev.text(), "AFTER" | "BEFORE") => {
+            return Some(Context::Section)
+        }
         _ => {}
+    }
+    if parent.kind() == NAME {
+        if let Some(list) = parent.parent().filter(|n| n.kind() == ARG_LIST) {
+            if let Some(cmd) = list.parent().filter(|n| n.kind() == COMMAND) {
+                if let Some(kw) = cmd.first_token() {
+                    match kw.text() {
+                        "EXTERN" => return Some(Context::Symbol),
+                        "NOCROSSREFS" | "NOCROSSREFS_TO" => return Some(Context::Section),
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
     if let Some(context) = operand_context(prev, &parent) {
         return Some(context);
@@ -446,19 +497,38 @@ fn operand_context(prev: &SyntaxToken, parent: &SyntaxNode) -> Option<Context> {
 /// The context after `prev`, the `(` or a `,` of the argument list `list`.
 fn argument_context(prev: &SyntaxToken, list: &SyntaxNode) -> Option<Context> {
     let owner = list.parent()?;
+    let idx = list
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == COMMA && t.text_range().end() <= prev.text_range().end())
+        .count();
     match owner.kind() {
         CALL_EXPR => {
             let func = CallExpr::cast(owner)?.func_name();
             match name_arg_kind(&func) {
-                Some(DefKind::Region) => Some(Context::Region),
-                Some(_) => Some(Context::Section),
-                None if func == "CONSTANT" => Some(Context::ConstantName),
-                // The message of `ASSERT(exp, message)`.
-                None if func == "ASSERT" && prev.kind() == COMMA => None,
-                None => Some(Context::Expr),
+                Some(DefKind::Region) => (idx == 0).then_some(Context::Region),
+                Some(_) => (idx == 0).then_some(Context::Section),
+                None => match func.as_str() {
+                    "CONSTANT" => (idx == 0).then_some(Context::ConstantName),
+                    "DEFINED" => (idx == 0).then_some(Context::Symbol),
+                    "SEGMENT_START" => (idx == 1).then_some(Context::Expr),
+                    // The message of `ASSERT(exp, message)`.
+                    "ASSERT" => (idx == 0).then_some(Context::Expr),
+                    _ => {
+                        let max_args = docs::lookup(&func).map_or(u8::MAX, |d| d.max_args);
+                        (idx < usize::from(max_args)).then_some(Context::Expr)
+                    }
+                },
             }
         }
-        ASSERT_CMD if prev.kind() == L_PAREN => Some(Context::Expr),
+        ASSERT_CMD => (idx == 0).then_some(Context::Expr),
+        REGION_ALIAS_CMD => (idx == 1).then_some(Context::Region),
+        COMMAND => match owner.first_token()?.text() {
+            "ENTRY" => (idx == 0).then_some(Context::Symbol),
+            "EXTERN" => Some(Context::Symbol),
+            "NOCROSSREFS" | "NOCROSSREFS_TO" => Some(Context::Section),
+            _ => None,
+        },
         _ => None,
     }
 }

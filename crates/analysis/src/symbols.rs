@@ -3,7 +3,7 @@
 use syntax::ast::{Assignment, AstNode, MemoryRegion, OutputSection, OverlaySection, Phdr};
 use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
-use crate::{Analysis, DefKind, FileId, FileRange, Model};
+use crate::{Analysis, DefKind, FileId, FileRange};
 
 /// What a symbol is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -88,18 +88,36 @@ fn collect(parent: &SyntaxNode, out: &mut Vec<DocumentSymbol>) {
                     .map(|n| (n.text(), n.syntax().text_range()))
             }),
             ASSIGNMENT => assignment(&node),
-            _ => None,
+            // Subtrees that can never hold a `DocumentSymbol` are skipped.
+            SECTION_BODY | PROVIDE => {
+                collect(&node, out);
+                continue;
+            }
+            _ => continue,
         };
         match symbol {
             Some(mut symbol) => {
-                if symbol.kind != SymbolKind::Symbol {
+                if matches!(symbol.kind, SymbolKind::Block | SymbolKind::Section) {
                     collect(&node, &mut symbol.children);
                 }
                 out.push(symbol);
             }
-            // Something without a name of its own (or no symbol at all):
-            // what is inside belongs to the enclosing symbol.
-            None => collect(&node, out),
+            // A block or section without a name of its own: what is inside
+            // belongs to the enclosing symbol.
+            None if matches!(
+                node.kind(),
+                MEMORY_CMD
+                    | SECTIONS_CMD
+                    | PHDRS_CMD
+                    | VERSION_CMD
+                    | OVERLAY_CMD
+                    | OUTPUT_SECTION
+                    | OVERLAY_SECTION
+            ) =>
+            {
+                collect(&node, out);
+            }
+            None => {}
         }
     }
 }
@@ -177,15 +195,15 @@ pub fn workspace_symbols(an: &Analysis, query: &str) -> Vec<(String, SymbolKind,
     let query = query.to_lowercase();
     let mut found = Vec::new();
     for file in an.files() {
-        let model = Model::build([(file, an.parse(file))]);
+        let model = an.model(file);
         found.extend(
             model
-                .into_defs()
-                .into_iter()
-                .filter(|d| d.name.to_lowercase().contains(&query))
+                .defs()
+                .iter()
+                .filter(|d| d.file == file && d.name.to_lowercase().contains(&query))
                 .map(|d| {
                     (
-                        d.name,
+                        d.name.clone(),
                         SymbolKind::from(d.kind),
                         FileRange {
                             file,

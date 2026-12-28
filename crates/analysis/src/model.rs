@@ -112,10 +112,6 @@ impl Model {
         &self.refs
     }
 
-    pub(crate) fn into_defs(self) -> Vec<Def> {
-        self.defs
-    }
-
     /// The definitions of `name` as a `kind`, in the order of `defs`.
     pub fn defs_named<'a>(
         &'a self,
@@ -285,10 +281,8 @@ impl Collector<'_> {
             target.text(),
             target.syntax().text_range(),
             full.text_range(),
+            compound,
         );
-        if let Some(def) = self.model.defs.last_mut() {
-            def.compound = compound;
-        }
     }
 
     fn def(&mut self, kind: DefKind, name: Option<Name>, full: &SyntaxNode) {
@@ -298,6 +292,7 @@ impl Collector<'_> {
                 name.text(),
                 name.syntax().text_range(),
                 full.text_range(),
+                false,
             );
         }
     }
@@ -308,6 +303,7 @@ impl Collector<'_> {
         name: String,
         name_range: TextRange,
         full_range: TextRange,
+        compound: bool,
     ) {
         if name.is_empty() {
             return;
@@ -318,7 +314,7 @@ impl Collector<'_> {
             file: self.file,
             name_range,
             full_range,
-            compound: false,
+            compound,
         });
     }
 

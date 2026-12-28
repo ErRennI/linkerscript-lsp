@@ -220,11 +220,13 @@ fn section_address_start(node: &SyntaxNode) -> Option<TextSize> {
         .map(|first| first.text_range().start())
 }
 
-/// An expression node. The target of an assignment and the names after
-/// `>`, `AT>` and `:` and of a version node are no expressions to GNU ld.
+/// An expression node. The target of an assignment, the text of `ASCIZ`,
+/// and the names after `>`, `AT>` and `:` and of a version node are no
+/// expressions to GNU ld.
 fn is_expression(node: &SyntaxNode) -> bool {
     match node.kind() {
-        BIN_EXPR | PREFIX_EXPR | TERNARY_EXPR | PAREN_EXPR | CALL_EXPR | LITERAL => true,
+        BIN_EXPR | PREFIX_EXPR | TERNARY_EXPR | PAREN_EXPR | CALL_EXPR => true,
+        LITERAL => node.parent().is_none_or(|p| p.kind() != ASCIZ_CMD),
         NAME_REF | DOT_EXPR => match node.parent() {
             Some(parent) if parent.kind() == ASSIGNMENT => {
                 parent.first_child().as_ref() != Some(node)
@@ -264,15 +266,19 @@ impl NameChars {
 
 /// Tokens that GNU ld reads alone, with or without spaces around them,
 /// unless written right after a name that goes on through them: `>`,
-/// `AT>` and `:` before a region or segment, `=` before an origin, length
-/// or fill pattern, and `global:` and `local:` (checked with GNU ld 2.42).
+/// `AT>` and `:` before a region or segment, `:` of an output section,
+/// memory region or overlay, `=` before an origin, length or fill pattern,
+/// and `global:` and `local:` (checked with GNU ld 2.42).
 fn read_alone(token: &SyntaxToken) -> bool {
     let parent = token.parent().map(|p| p.kind());
     matches!(
         (token.kind(), parent),
         (GT, Some(REGION_REF | LMA_REGION_REF))
             | (IDENT, Some(LMA_REGION_REF | VERSION_SCOPE))
-            | (COLON, Some(PHDR_REF | VERSION_SCOPE))
+            | (
+                COLON,
+                Some(PHDR_REF | VERSION_SCOPE | OUTPUT_SECTION | MEMORY_REGION | OVERLAY_CMD)
+            )
             | (EQ, Some(ORIGIN_SPEC | LENGTH_SPEC | FILL_EXPR))
     )
 }
@@ -516,10 +522,11 @@ impl<'a> Collector<'a> {
                 }
                 element => {
                     let start = element.text_range().start();
+                    let idx = self.one_line.partition_point(|run| run.end() <= start);
                     let continues_run = self
                         .one_line
-                        .iter()
-                        .any(|run| run.start() < start && start < run.end());
+                        .get(idx)
+                        .is_some_and(|run| run.start() < start && start < run.end());
                     if !continues_run {
                         self.line = Some(depth);
                     }

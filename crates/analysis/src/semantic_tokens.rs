@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use syntax::{NodeOrToken, SyntaxKind};
 
-use crate::docs;
-use crate::tree::kind_of;
+use crate::docs::{self, DocKind};
+use crate::tree::{first_token_text, kind_of};
 use crate::{Analysis, DefKind, FileId, TextRange, TextSize};
 
 use SyntaxKind::*;
@@ -61,11 +61,13 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
     let root = an.parse(file).syntax_node();
     let mut tokens = Vec::new();
     // Whether to walk into a node of `kind` at `range`, whose first token
-    // is of the kind `first` gives: not into patterns, names and name
-    // references, which give a token for the name, if any.
+    // is of the kind `first` gives: not into patterns, names, name
+    // references, or non-expression literals (`ASCIZ` text and `ASSERT`
+    // messages).
     let walk_into = |tokens: &mut Vec<(TextRange, TokenType)>,
                      kind: SyntaxKind,
                      range: TextRange,
+                     non_expr_literal: bool,
                      first: &dyn Fn() -> Option<SyntaxKind>| match kind {
         FILE_PATTERN | SECTION_PATTERN | VERSION_PATTERN => false,
         NAME | NAME_REF => {
@@ -74,20 +76,36 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
             }
             false
         }
+        LITERAL if non_expr_literal => {
+            if first() == Some(STRING) {
+                push_lines(tokens, range, &text[range], TokenType::String);
+            }
+            false
+        }
         _ => true,
     };
     // A walk over the elements in preorder, as `preorder_with_tokens` goes,
     // but over the green tree, which makes no handle for each element: the
     // children left to walk of each node, with where the next of them
-    // starts and the kind of the node.
+    // starts, the kind of the node, and whether we are inside an `ASSERT`
+    // message argument.
     let green = root.green();
     let mut stack = Vec::new();
-    if walk_into(&mut tokens, root.kind(), root.text_range(), &|| {
+    if walk_into(&mut tokens, root.kind(), root.text_range(), false, &|| {
         root.first_token().map(|t| t.kind())
     }) {
-        stack.push((green.children(), root.text_range().start(), root.kind()));
+        stack.push((
+            green.children(),
+            root.text_range().start(),
+            root.kind(),
+            false,
+            false,
+            false,
+        ));
     }
-    while let Some((children, start, parent)) = stack.last_mut() {
+    while let Some((children, start, parent, parent_is_assert, is_assert_args, seen_comma)) =
+        stack.last_mut()
+    {
         let Some(child) = children.next() else {
             stack.pop();
             continue;
@@ -95,6 +113,8 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
         let range = TextRange::at(*start, child.text_len());
         *start = range.end();
         let parent = *parent;
+        let parent_is_assert = *parent_is_assert;
+        let in_assert_message = *is_assert_args && *seen_comma;
         match child {
             NodeOrToken::Node(node) => {
                 let kind = kind_of(node.kind());
@@ -109,12 +129,27 @@ pub fn semantic_tokens(an: &Analysis, file: FileId) -> Vec<(TextRange, TokenType
                         }
                     }
                 };
-                if walk_into(&mut tokens, kind, range, &first) {
-                    stack.push((node.children(), range.start(), kind));
+                let non_expr_literal =
+                    kind == LITERAL && (parent == ASCIZ_CMD || in_assert_message);
+                if walk_into(&mut tokens, kind, range, non_expr_literal, &first) {
+                    let is_assert_node = kind == ASSERT_CMD
+                        || (kind == CALL_EXPR && first_token_text(node) == Some("ASSERT"));
+                    let child_is_assert_args = kind == ARG_LIST && parent_is_assert;
+                    stack.push((
+                        node.children(),
+                        range.start(),
+                        kind,
+                        is_assert_node,
+                        child_is_assert_args,
+                        false,
+                    ));
                 }
             }
             NodeOrToken::Token(token) => {
                 let kind = kind_of(token.kind());
+                if *is_assert_args && kind == COMMA {
+                    *seen_comma = true;
+                }
                 if let Some(ty) = token_type(kind, token.text(), parent) {
                     push_lines(&mut tokens, range, token.text(), ty);
                 }
@@ -172,9 +207,11 @@ fn token_type(kind: SyntaxKind, text: &str, parent: SyntaxKind) -> Option<TokenT
         IDENT => match parent {
             Some(CALL_EXPR) => TokenType::Function,
             Some(DOT_EXPR) => TokenType::Symbol,
-            // Words skipped by error recovery.
+            // Words skipped by error recovery (excluding memory attribute letters).
             Some(ERROR_NODE | SCRIPT) | None => {
-                return docs::lookup(text).map(|_| TokenType::Keyword)
+                return docs::lookup(text)
+                    .filter(|d| d.kind != DocKind::MemoryAttr)
+                    .map(|_| TokenType::Keyword)
             }
             // Outside names, patterns and literals, every word is a keyword.
             Some(_) => TokenType::Keyword,
@@ -226,20 +263,43 @@ fn is_operator(kind: SyntaxKind) -> bool {
 }
 
 /// Pushes a token of type `ty` for each line of `text`, which is at `range`,
-/// without the line breaks; LSP tokens cannot span lines.
+/// without the line breaks (`\r\n`, `\n`, or standalone `\r`, matching
+/// `LineIndex`); LSP tokens cannot span lines.
 fn push_lines(
     tokens: &mut Vec<(TextRange, TokenType)>,
     range: TextRange,
     text: &str,
     ty: TokenType,
 ) {
-    let mut start = range.start();
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        if !content.is_empty() {
-            tokens.push((TextRange::at(start, TextSize::of(content)), ty));
+    let bytes = text.as_bytes();
+    let base = range.start();
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            if i > line_start {
+                tokens.push((
+                    TextRange::new(
+                        base + TextSize::from(line_start as u32),
+                        base + TextSize::from(i as u32),
+                    ),
+                    ty,
+                ));
+            }
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_start = i;
+        } else {
+            i += 1;
         }
-        start += TextSize::of(line);
+    }
+    if line_start < bytes.len() {
+        tokens.push((
+            TextRange::new(base + TextSize::from(line_start as u32), range.end()),
+            ty,
+        ));
     }
 }

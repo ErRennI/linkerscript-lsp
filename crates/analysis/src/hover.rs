@@ -1,7 +1,7 @@
 //! Hover: documentation of keywords, definitions and values of names, and
 //! computed values of expressions.
 
-use syntax::ast::{AstNode, Expr, MemoryRegion, OutputSection, RegionAlias};
+use syntax::ast::{AstNode, CallExpr, Expr, MemoryRegion, OutputSection, RegionAlias};
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::docs::{self, DocKind};
@@ -31,9 +31,15 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
     if offset > root.text_range().end() {
         return None;
     }
+    if let Some(result) = memory_attr_bang_at(&root, offset) {
+        return Some(result);
+    }
     let token = token_at(&root, offset)?;
 
     if let Some(result) = include_hover(an, file, &token) {
+        return Some(result);
+    }
+    if let Some(result) = memory_attr_hover(&token, offset) {
         return Some(result);
     }
     let glued = glued_name_range(&token);
@@ -41,14 +47,81 @@ pub fn hover(an: &Analysis, file: FileId, offset: TextSize) -> Option<HoverResul
     let model = an.model(file);
     let markdown = if let Some(def) = model.def_at(file, range.start()) {
         name_hover(an, file, def.kind, &def.name)
-    } else if let Some(doc) = keyword_doc(&token).filter(|_| glued.is_none()) {
-        Some(format!("```ld\n{}\n```\n\n{}", doc.signature, doc.doc))
     } else if let Some(r) = model.ref_at(file, range.start()) {
         name_hover(an, file, r.kind, &r.name)
+    } else if let Some(doc) = keyword_doc(&token).filter(|_| glued.is_none()) {
+        Some(format_doc(doc))
     } else {
         value_hover(an, file, &token)
     }?;
     Some(HoverResult { range, markdown })
+}
+
+fn format_doc(doc: &docs::KeywordDoc) -> String {
+    format!("```ld\n{}\n```\n\n{}", doc.signature, doc.doc)
+}
+
+/// Hover on `!` inside `MEMORY_ATTRS` when `offset` points directly at `!`
+/// (e.g. `r!w` at the `!`, where `token_at` would otherwise prefer the
+/// adjacent word `r`).
+fn memory_attr_bang_at(root: &SyntaxNode, offset: TextSize) -> Option<HoverResult> {
+    if offset >= root.text_range().end() {
+        return None;
+    }
+    let right = right_token_at(root, offset)?;
+    if right.kind() == BANG
+        && right.text_range().start() == offset
+        && right.parent_ancestors().any(|n| n.kind() == MEMORY_ATTRS)
+    {
+        let doc = docs::lookup("!")?;
+        return Some(HoverResult {
+            range: right.text_range(),
+            markdown: format_doc(doc),
+        });
+    }
+    None
+}
+
+/// Hover on a memory attribute letter or `!` inside `MEMORY_ATTRS`.
+fn memory_attr_hover(token: &SyntaxToken, offset: TextSize) -> Option<HoverResult> {
+    if !token.parent_ancestors().any(|n| n.kind() == MEMORY_ATTRS) {
+        return None;
+    }
+    match token.kind() {
+        BANG => {
+            let doc = docs::lookup("!")?;
+            Some(HoverResult {
+                range: token.text_range(),
+                markdown: format_doc(doc),
+            })
+        }
+        IDENT => {
+            let range = token.text_range();
+            let text = token.text();
+            if text.is_empty() {
+                return None;
+            }
+            let rel = usize::from(offset).saturating_sub(usize::from(range.start()));
+            let idx = if rel < text.len() {
+                rel
+            } else {
+                text.len() - 1
+            };
+            let byte = *text.as_bytes().get(idx)?;
+            if !byte.is_ascii_alphabetic() {
+                return None;
+            }
+            let lower = [byte.to_ascii_lowercase()];
+            let key = std::str::from_utf8(&lower).ok()?;
+            let doc = docs::lookup(key).filter(|d| d.kind == DocKind::MemoryAttr)?;
+            let letter_start = range.start() + TextSize::from(idx as u32);
+            Some(HoverResult {
+                range: TextRange::at(letter_start, TextSize::from(1)),
+                markdown: format_doc(doc),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The token to hover at `offset`: a word next to it, else any token that
@@ -114,16 +187,42 @@ fn keyword_doc(token: &SyntaxToken) -> Option<&'static docs::KeywordDoc> {
     if token.kind() != IDENT {
         return None;
     }
-    let doc = docs::lookup(token.text())?;
-    if doc.kind == DocKind::MemoryAttr {
-        // Only a letter in the attribute list of a region.
-        token
-            .parent_ancestors()
-            .any(|n| n.kind() == MEMORY_ATTRS)
-            .then_some(doc)
-    } else {
-        Some(doc)
+    if let Some(parent) = token.parent() {
+        if parent.kind() == LENGTH_SPEC && token.text() == "l" {
+            return docs::lookup("LENGTH");
+        }
+        if let Some(call) = CallExpr::cast(parent) {
+            if call.syntax().first_token().as_ref() == Some(token) {
+                let func = call.func_name();
+                return docs::lookup(&func).filter(|d| d.kind != DocKind::MemoryAttr);
+            }
+        }
     }
+    docs::lookup(token.text()).filter(|d| d.kind != DocKind::MemoryAttr)
+}
+
+/// Whether `node`, a `LITERAL`, is text rather than an expression value
+/// (the string of `ASCIZ` or the message argument of `ASSERT`).
+fn is_non_expr_literal(node: &SyntaxNode) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() == ASCIZ_CMD {
+        return true;
+    }
+    if parent.kind() == ARG_LIST {
+        let is_assert = parent.parent().is_some_and(|owner| {
+            owner.kind() == ASSERT_CMD
+                || CallExpr::cast(owner).is_some_and(|c| c.func_name() == "ASSERT")
+        });
+        if is_assert {
+            return parent
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .any(|t| t.kind() == COMMA && t.text_range().end() <= node.text_range().start());
+        }
+    }
+    false
 }
 
 /// The hover of the value of the expression the token is part of: a
@@ -132,7 +231,11 @@ fn value_hover(an: &Analysis, file: FileId, token: &SyntaxToken) -> Option<Strin
     if matches!(token.kind(), L_PAREN | R_PAREN | COMMA | SEMICOLON) {
         return None;
     }
-    let expr = Expr::cast(token.parent()?)?;
+    let parent = token.parent()?;
+    if parent.kind() == LITERAL && is_non_expr_literal(&parent) {
+        return None;
+    }
+    let expr = Expr::cast(parent)?;
     let value = eval(an, file, &expr)?;
     Some(format!("= {}", hex(value)))
 }
@@ -244,11 +347,26 @@ fn region_hover(an: &Analysis, file: FileId, def: &Def) -> String {
 }
 
 fn section_hover(an: &Analysis, def: &Def) -> String {
-    let text = def_text(an, def);
-    let header_end = text.find([':', '{']).unwrap_or(text.len());
-    let header = first_line(text[..header_end].trim());
+    let file_text = an.file_text(def.file);
+    let node = defining_node(an, def);
+    let header_slice = node
+        .as_ref()
+        .and_then(|n| {
+            let stop = n
+                .children_with_tokens()
+                .find(|e| matches!(e.kind(), COLON | SECTION_BODY))?;
+            let start = def.full_range.start();
+            let end = stop.text_range().start();
+            (start <= end).then(|| &file_text[TextRange::new(start, end)])
+        })
+        .unwrap_or_else(|| {
+            let text = &file_text[def.full_range];
+            let header_end = text.find([':', '{']).unwrap_or(text.len());
+            &text[..header_end]
+        });
+    let header = first_line(header_slice.trim());
     let mut parts = vec![code_block(&header)];
-    let section = defining_node(an, def).and_then(OutputSection::cast);
+    let section = node.and_then(OutputSection::cast);
     if let Some(section) = section {
         if let Some(region) = section.region() {
             parts.push(format!("region `>{}`", region.text()));

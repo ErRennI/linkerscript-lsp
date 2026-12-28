@@ -149,3 +149,74 @@ fn section_keywords() {
         0,
     );
 }
+
+#[test]
+fn flags_bind_and_address_abbreviations() {
+    check("PHDRS { text PT_LOAD FLAGS($0); }", "FLAGS(flags)", 0);
+    check("SECTIONS { .t BIND($0) : {} }", "BIND(address)", 0);
+    check("SECTIONS { .t o($0) : {} }", "ORIGIN(memory)", 0);
+    check("SECTIONS { .t org($0) : {} }", "ORIGIN(memory)", 0);
+    check("SECTIONS { .t l($0) : {} }", "LENGTH(memory)", 0);
+    check("SECTIONS { .t len($0) : {} }", "LENGTH(memory)", 0);
+    // Outside the start of an output section's address, `o(...)` is not valid.
+    assert_eq!(help("x = o($0);"), None);
+}
+
+#[test]
+fn space_separated_varargs_clamp_active_param() {
+    for (text, label) in [
+        ("EXTERN(a, b, $0)", "EXTERN(symbol symbol ...)"),
+        (
+            "NOCROSSREFS(.a, .b, $0)",
+            "NOCROSSREFS(section section ...)",
+        ),
+        (
+            "NOCROSSREFS_TO(.a, .b, $0)",
+            "NOCROSSREFS_TO(to_section from_section ...)",
+        ),
+        (
+            "SECTIONS { .t : { EXCLUDE_FILE(a.o, $0) *(.text) } }",
+            "EXCLUDE_FILE(file ...)",
+        ),
+        (
+            "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC, $0) *(.text) } }",
+            "INPUT_SECTION_FLAGS(flag & !flag ...)",
+        ),
+    ] {
+        let h = some_help(text);
+        assert_eq!(h.label, label, "{text:?}");
+        assert_eq!(h.active_param, 0, "{text:?}");
+        assert!((h.active_param as usize) < h.params.len(), "{text:?}");
+    }
+}
+
+#[test]
+fn added_keyword_docs_and_section_keyword_arity() {
+    for name in [
+        "FLAGS",
+        "FILEHDR",
+        "BIND",
+        "SPECIAL",
+        "ASCIZ",
+        "LINKER_VERSION",
+        "AFTER",
+        "BEFORE",
+        "o",
+        "org",
+        "len",
+    ] {
+        assert!(docs::lookup(name).is_some(), "missing doc for {name}");
+    }
+    for name in [
+        "KEEP",
+        "SORT",
+        "SORT_BY_NAME",
+        "SORT_BY_ALIGNMENT",
+        "SORT_BY_INIT_PRIORITY",
+        "SORT_NONE",
+        "REVERSE",
+    ] {
+        let doc = docs::lookup(name).expect(name);
+        assert_eq!((doc.min_args, doc.max_args), (1, 1), "{name}");
+    }
+}

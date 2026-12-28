@@ -436,10 +436,16 @@ fn rename_rejects_names_ld_reads_as_numbers() {
         rename(&an, file, at, "FD-CAN").unwrap_err(),
         "`FD-CAN` is not a valid name"
     );
-    // ld reads section names whole.
+    // After a fill expression, ld reads the next section name in expression
+    // lookahead, so hex-suffixed words like `BBB`, `dead` and `ABh` read as
+    // numbers too.
     let (an, file, at) = fixture("SECTIONS { $0.a : { } }\nx = SIZEOF(.a);\n");
-    assert!(rename(&an, file, at, "BBB").is_ok());
-    assert!(rename(&an, file, at, "$AB").is_err());
+    for name in ["BBB", "dead", "ABh", "$AB"] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+    for name in [".dead", "RAMB"] {
+        assert!(rename(&an, file, at, name).is_ok(), "{name}");
+    }
 }
 
 #[test]
@@ -678,4 +684,80 @@ fn crlf_ranges_for_new_features() {
     let (crlf_range, crlf_result) = fixed(&crlf(lf));
     assert_eq!(crlf_range, shifted(lf, range));
     assert_eq!(crlf_result, crlf(&result));
+}
+
+#[test]
+fn rename_refuses_files_outside_workspace() {
+    let mut an = Analysis::default();
+    an.set_workspace_roots(vec!["/ws".into()]);
+    let ext = an.set_file(
+        "/sdk/memory.ld".into(),
+        "MEMORY { RAM : ORIGIN = 0, LENGTH = 1K }\n".into(),
+    );
+    let main = an.set_file(
+        "/ws/main.ld".into(),
+        "INCLUDE ../sdk/memory.ld\nSECTIONS { .t : {} > RAM }\n".into(),
+    );
+    let at = TextSize::from(an.file_text(main).find("RAM").unwrap() as u32);
+    assert_eq!(prepare_rename(&an, main, at), None);
+    assert!(rename(&an, main, at, "SRAM").is_err());
+
+    let ext_at = TextSize::from(an.file_text(ext).find("RAM").unwrap() as u32);
+    assert_eq!(prepare_rename(&an, ext, ext_at), None);
+    assert!(rename(&an, ext, ext_at, "SRAM").is_err());
+}
+
+#[test]
+fn rename_rejects_lexer_keywords() {
+    let (an, file, at) = fixture("$0x = 1;\n");
+    for name in [
+        "BIND",
+        "SPECIAL",
+        "o",
+        "org",
+        "l",
+        "len",
+        "ASCIZ",
+        "LINKER_VERSION",
+    ] {
+        assert!(rename(&an, file, at, name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn rename_rejects_collisions_and_discard_target() {
+    let (an, file, at) = fixture("$0a = 1;\nb = 2;\n");
+    assert!(rename(&an, file, at, "b").is_err());
+    assert!(rename(&an, file, at, "a").is_ok());
+
+    // Different DefKind does not collide.
+    let (an, file, at) = fixture("MEMORY { RAM : ORIGIN = 0, LENGTH = 1 }\n$0x = 1;\n");
+    assert!(rename(&an, file, at, "RAM").is_ok());
+
+    // Cross-file collision.
+    let (an, _) = multi_fixture(
+        "//- /common.ld\nMEMORY { RAM : ORIGIN = 0, LENGTH = 1 }\n\
+         //- /a.ld\nINCLUDE common.ld\nSECTIONS { .a : {} > RAM }\n\
+         //- /b.ld\nINCLUDE common.ld\nMEMORY { SRAM : ORIGIN = 1, LENGTH = 1 }\n",
+    );
+    let a = an.file_for_path("/fixture/a.ld".as_ref()).unwrap();
+    let at = TextSize::from(an.file_text(a).find("RAM").unwrap() as u32);
+    assert!(rename(&an, a, at, "SRAM").is_err());
+
+    // Renaming any section to `/DISCARD/` is rejected (bare or quoted).
+    let (an, file, at) = fixture("SECTIONS { $0.text : { *(.text) } }\n");
+    assert!(rename(&an, file, at, "/DISCARD/").is_err());
+    let (an, file, at) = fixture("SECTIONS { \"$0.text\" : { *(.text) } }\n");
+    assert!(rename(&an, file, at, "/DISCARD/").is_err());
+}
+
+#[test]
+fn prepare_rename_matches_rename_on_compound_only_symbol() {
+    let (an, file, at) = fixture("$0x += 1;\n");
+    assert_eq!(prepare_rename(&an, file, at), None);
+    assert!(rename(&an, file, at, "y").is_err());
+
+    let (an, file, at) = fixture("x = 0;\n$0x += 1;\n");
+    assert!(prepare_rename(&an, file, at).is_some());
+    assert!(rename(&an, file, at, "y").is_ok());
 }

@@ -412,7 +412,7 @@ fn a_segment_type_name_is_no_symbol() {
     // nonconstant for ld.
     assert_codes(
         "PHDRS { p PT_LOAD + x ; } SECTIONS { .text : { *(.text) } :p }",
-        &["undefined-symbol", "segment-type", "undefined-symbol"],
+        &["segment-type", "undefined-symbol", "undefined-symbol"],
     );
 }
 
@@ -531,8 +531,12 @@ fn an_empty_region_overlaps_nothing() {
 #[test]
 fn overlap_needs_known_bounds() {
     assert_codes(
-        "MEMORY{A : o = ABSOLUTE(0), l = 0x100 B : o = 0x80, l = 0x100}",
+        "MEMORY{A : o = CONSTANT(MAXPAGESIZE), l = 0x100 B : o = 0x80, l = 0x100}",
         &[],
+    );
+    assert_codes(
+        "MEMORY{A : o = ABSOLUTE(0), l = 0x100 B : o = 0x80, l = 0x100}",
+        &["overlapping-regions"],
     );
 }
 
@@ -3470,4 +3474,244 @@ y = ;
 ",
     );
     assert_eq!(diagnostics(&an, file), []);
+}
+
+#[test]
+fn section_type_only_evaluated_when_body_emits_data() {
+    // Empty, input-only, assignment-only, /DISCARD/, and dropped ONLY_IF_RW
+    // sections do not evaluate `TYPE = expr` in GNU ld 2.42.
+    for text in [
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : { } }",
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : { *(.data) } }",
+        "SECTIONS { .a (TYPE = CONSTANT(NOPE)) : { x = 1; } }",
+        "SECTIONS { /DISCARD/ (TYPE = 1 / ABSOLUTE(0)) : { *(.data) } }",
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : ONLY_IF_RW { LONG(0) } }",
+    ] {
+        assert!(
+            errors(diags(text)).is_empty(),
+            "{text:?}\n{:#?}",
+            diags(text)
+        );
+    }
+    // Kept section with explicit data evaluates `TYPE = expr`: Error.
+    for text in [
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : { LONG(0) } }",
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : { ASCIZ \"hi\" } }",
+        "SECTIONS { .a (READONLY (TYPE = 1 / ABSOLUTE(0))) : { LONG(0) } }",
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : ONLY_IF_RO { LONG(0) } }",
+    ] {
+        let (d, _) = only(text, "constant-division");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+    }
+    // Constrained section with inputs and explicit data: Warning.
+    let (d, _) = only(
+        "SECTIONS { .a (TYPE = 1 / ABSOLUTE(0)) : ONLY_IF_RO { *(.data) LONG(0) } }",
+        "constant-division",
+    );
+    assert_eq!(d.severity, Severity::Warning);
+}
+
+#[test]
+fn empty_overlay_does_not_evaluate_address_or_lma() {
+    let text = "SECTIONS { .text : { *(.text) } OVERLAY 1 / ABSOLUTE(0) : AT(CONSTANT(NOPE)) { } }";
+    assert_eq!(diags(text), []);
+    // With a section in the overlay, both are evaluated: Errors.
+    let d = diags(
+        "SECTIONS { .text : { *(.text) } OVERLAY 1 / ABSOLUTE(0) : AT(CONSTANT(NOPE)) { .a { } } }",
+    );
+    assert_eq!(codes(&d), ["constant-division", "unknown-constant"]);
+    assert!(d.iter().all(|d| d.severity == Severity::Error), "{d:#?}");
+}
+
+#[test]
+fn phdr_segment_type_expressions_are_checked() {
+    let (d, _) = only(
+        "PHDRS { p CONSTANT(NOPE); } SECTIONS { .text : { *(.text) } :p }",
+        "unknown-constant",
+    );
+    assert_eq!(d.severity, Severity::Error);
+    let (d, _) = only(
+        "PHDRS { p BOGUS(1); } SECTIONS { .text : { *(.text) } :p }",
+        "unknown-function",
+    );
+    assert_eq!(d.severity, Severity::Error);
+    let (d, _) = only(
+        "PHDRS { p ABSOLUTE(1 / ABSOLUTE(0)); } SECTIONS { .text : { *(.text) } :p }",
+        "constant-division",
+    );
+    assert_eq!(d.severity, Severity::Error);
+    // `AT(...)` and `FLAGS(...)` qualifiers remain exempt from division errors.
+    assert_codes(
+        "PHDRS { p PT_LOAD AT(1 / ABSOLUTE(0)) FLAGS(1 / ABSOLUTE(0)); } \
+         SECTIONS { .text : { *(.text) } :p }",
+        &[],
+    );
+}
+
+#[test]
+fn self_region_alias_is_unconditional_error() {
+    let (d, covered) = only("REGION_ALIAS(\"A\", A)", "duplicate-region");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(covered, "\"A\"");
+}
+
+#[test]
+fn unplaced_section_across_include_and_in_fragments() {
+    // Forward reference to a section defined in an INCLUDEd file after `. = ADDR(.later)`.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS {\n    . = ADDR(.later);\n    INCLUDE sections.ld\n}\n\
+         //- /sections.ld\n.later : { *(.later) }\n",
+    );
+    let d = diagnostics(&an, main);
+    assert_eq!(codes(&d), ["unplaced-section"], "{d:#?}");
+
+    // Backward reference after INCLUDE is fine.
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nSECTIONS {\n    INCLUDE sections.ld\n    . = ADDR(.earlier);\n}\n\
+         //- /sections.ld\n.earlier : { *(.earlier) }\n",
+    );
+    assert_eq!(diagnostics(&an, main), []);
+
+    // Dot assignment inside a SectionsBody fragment.
+    let (an, _) = multi_fixture(
+        "//- /main.ld\nSECTIONS { INCLUDE s.ld }\n\
+         //- /s.ld\n. = ADDR(.later);\n.later : { *(.later) }\n",
+    );
+    let s = file(&an, "/fixture/s.ld");
+    assert_eq!(codes(&diagnostics(&an, s)), ["unplaced-section"]);
+
+    // Dot assignment inside an OutputSectionBody fragment referencing a later section or its own enclosing section.
+    let (an, _) = multi_fixture(
+        "//- /main.ld\nSECTIONS { .a : { INCLUDE body.ld } .b : { *(.b) } }\n\
+         //- /body.ld\n. = ADDR(.a);\n. = ADDR(.b);\n",
+    );
+    let body = file(&an, "/fixture/body.ld");
+    assert_eq!(
+        codes(&diagnostics(&an, body)),
+        ["unplaced-section", "unplaced-section"]
+    );
+}
+
+#[test]
+fn overlaps_follows_read_order_and_redeclared_region_bounds() {
+    // `a.ld` is included before `B`, so `B` (in `main.ld`) is the later region
+    // and gets the warning, not `A` (in `a.ld`).
+    let (an, main) = multi_fixture(
+        "//- /main.ld\nINCLUDE a.ld\nMEMORY { B : o = 0x80, l = 0x100 }\n\
+         //- /a.ld\nMEMORY { A : o = 0, l = 0x100 }\n",
+    );
+    let a = file(&an, "/fixture/a.ld");
+    assert_eq!(diagnostics(&an, a), []);
+    assert_eq!(codes(&diagnostics(&an, main)), ["overlapping-regions"]);
+
+    // When `A` is redeclared at 0x1000..0x1100, `B` at 0x80..0x180 no longer
+    // overlaps `A`'s effective bounds.
+    let d = diags(
+        "MEMORY { A : o = 0, l = 0x100 }\n\
+         MEMORY { A : o = 0x1000, l = 0x100 }\n\
+         MEMORY { B : o = 0x80, l = 0x100 }\n",
+    );
+    assert_eq!(codes(&d), ["duplicate-region"], "{d:#?}");
+}
+
+#[test]
+fn eval_time_divisions_skip_untaken_ternary_branches_and_catch_overflow_and_quoted_constant() {
+    assert_codes("x = DEFINED(a) ? (1 / DEFINED(a)) : 1;", &[]);
+    assert_codes("x = ABSOLUTE(0) ? (1 / ABSOLUTE(0)) : 1;", &[]);
+    assert_codes("x = ABSOLUTE(1) ? 1 : (1 / ABSOLUTE(0));", &[]);
+    assert_codes(
+        "x = ABSOLUTE(0) ? (ABSOLUTE(-0x8000000000000000) / ABSOLUTE(-1)) : 1;",
+        &[],
+    );
+
+    let (d, _) = only(
+        "x = DEFINED(a) ? 1 : (1 / DEFINED(a));",
+        "constant-division",
+    );
+    assert_eq!(d.severity, Severity::Warning);
+
+    for text in [
+        "x = ABSOLUTE(-0x8000000000000000) / ABSOLUTE(-1);",
+        "x = ABSOLUTE(-0x8000000000000000) % ABSOLUTE(-1);",
+        "x = ABSOLUTE(-0x8000000000000000) / 0xFFFFFFFFFFFFFFFF;",
+        "x = 1 / (CONSTANT(\"MAXPAGESIZE\") - CONSTANT(\"MAXPAGESIZE\"));",
+    ] {
+        let (d, _) = only(text, "constant-division");
+        assert_eq!(d.severity, Severity::Error, "{text:?}");
+    }
+}
+
+#[test]
+fn glued_comma_detects_interior_commas_outside_brackets_and_strings() {
+    for (text, covered) in [
+        ("SECTIONS { .o : { *(.text,.data) } }", ".text,.data"),
+        (
+            "SECTIONS { .o : { *(EXCLUDE_FILE(a.o,b.o) .t) } }",
+            "a.o,b.o",
+        ),
+        ("SECTIONS { .o : { a.o,b.o(.text) } }", "a.o,b.o"),
+    ] {
+        let (d, got) = only(text, "glued-comma");
+        assert_eq!(d.severity, Severity::Warning, "{text}");
+        assert_eq!(got, covered, "{text}");
+    }
+    // Commas inside `[...]` character classes or quoted strings are fine.
+    assert_codes("SECTIONS { .o : { *(.a[a,b]) } }", &[]);
+    assert_codes("SECTIONS { .o : { *(\".text,.data\") } }", &[]);
+}
+
+#[test]
+fn glued_slash_star_checks_close_before_later_comment() {
+    let (d, _) = only("x = a/* b; /* real comment */", "glued-operator");
+    assert!(
+        !d.message.contains("with a space before `/*`, it does"),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn compound_assignment_reports_actual_operator() {
+    let (d, _) = only("x -= 1;", "undefined-symbol");
+    assert!(d.message.contains("`-=`"), "{}", d.message);
+    let (s, _) = only("PROVIDE(x -= 1);", "syntax");
+    assert!(s.message.contains("only `=` is allowed"), "{}", s.message);
+}
+
+#[test]
+fn empty_compound_target_does_not_corrupt_previous_def() {
+    let d = diags("MEMORY { RAM : o = 0, l = 1K }\n\"\" += 1;\n");
+    assert!(
+        !d.iter().any(|d| d.code == "undefined-symbol"),
+        "preceding def must not be marked compound: {d:#?}"
+    );
+}
+
+#[test]
+fn call_arg_count_still_checked_when_syntax_error_follows_immediately() {
+    let d = diags("x = ALIGN(1, 2, 3) y = 1;");
+    assert!(
+        d.iter().any(|d| d.code == "arg-count"),
+        "syntax error at range.end() must not suppress arg-count: {d:#?}"
+    );
+}
+
+#[test]
+fn region_alias_order_prefers_error_across_multiple_roots() {
+    // `root_complete.ld` has no unresolved includes (so `> A` before
+    // `REGION_ALIAS("A", RAM)` is an Error), while `root_partial.ld` has an
+    // unresolved include (Warning). `finish()` must keep the Error.
+    let (an, _) = multi_fixture(
+        "//- /root_partial.ld\nINCLUDE missing.ld\nINCLUDE shared.ld\n\
+         //- /root_complete.ld\nINCLUDE shared.ld\n\
+         //- /shared.ld\nMEMORY { RAM : o = 0, l = 1K }\n\
+         SECTIONS { .t : { *(.t) } > A }\nREGION_ALIAS(\"A\", RAM);\n",
+    );
+    let shared = file(&an, "/fixture/shared.ld");
+    let found: Vec<_> = diagnostics(&an, shared)
+        .into_iter()
+        .filter(|d| d.code == "region-alias-order")
+        .collect();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].severity, Severity::Error);
 }

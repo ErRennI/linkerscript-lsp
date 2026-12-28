@@ -61,3 +61,16 @@ fn folding_unclosed_block_ends_at_its_last_token() {
         ["{\n  .text : {\n    *(.text)", "{\n    *(.text)"]
     );
 }
+
+#[test]
+fn folding_handles_standalone_cr_line_endings() {
+    let text = "SECTIONS {\r  .text : {\r    *(.text)\r  }\r}\r/* a\rb */\r";
+    assert_eq!(
+        folds(text),
+        [
+            "{\r  .text : {\r    *(.text)\r  }\r}",
+            "{\r    *(.text)\r  }",
+            "/* a\rb */",
+        ]
+    );
+}

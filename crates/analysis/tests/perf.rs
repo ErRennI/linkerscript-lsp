@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use analysis::{
-    completions, diagnostics, format, Analysis, FileId, Severity, TextSize, ANALYSIS_STACK_SIZE,
+    code_actions_for, completions, diagnostics, format, Analysis, FileId, Severity, TextSize,
+    ANALYSIS_STACK_SIZE,
 };
 use perf_inputs::{
     cortex_m_rt_edit, crossed_defined_chain, deep_parens, defined_chain, generate_include_chain,
@@ -298,6 +299,106 @@ fn large_script_completion_budget() {
         return;
     };
     assert!(median < Duration::from_micros(100), "median {median:?}");
+}
+
+/// Expression completions (`Context::Expr`, which scans all symbols in the
+/// model) in the 50 000-line script take less than 50 ms once the model is
+/// cached. Checks nothing but results in a debug build.
+#[test]
+fn large_script_expr_completion_budget() {
+    let (an, files) = load(50_000, 4);
+    let main = files[0];
+    let needle = "_estack = ";
+    let cursor = an.file_text(main).find(needle).expect("an expr") + needle.len();
+    let cursor = TextSize::try_from(cursor).expect("offset fits");
+    let items = completions(&an, main, cursor);
+    assert!(
+        items.iter().any(|i| i.label == "ALIGN")
+            && items.iter().any(|i| i.label == "_min_heap_size"),
+        "expected expr completions"
+    );
+    let median = median_time(
+        11,
+        || (),
+        |()| {
+            black_box(completions(&an, main, cursor));
+        },
+    );
+    let Some(median) = median else {
+        eprintln!("large_script_expr_completion_budget: skipped in a debug build");
+        return;
+    };
+    assert!(median < Duration::from_millis(50), "median {median:?}");
+}
+
+/// Quick fixes (`code_actions_for`) on the 50 000-line script stay fast:
+/// `Change to` suggestions avoid reparsing the whole file, and fixes that
+/// check the tree cache `before` errors and avoid redundant fragment parses.
+/// Checks nothing but results in a debug build.
+#[test]
+fn large_script_code_actions_budget() {
+    let (mut an, files) = load(50_000, 4);
+    let main = files[0];
+    let text = an.file_text(main).replacen(">FLASH", ">FLAS", 1).replacen(
+        "_min_heap_size = 0x200;",
+        "_min_heap_size = _min_stack_siz;",
+        1,
+    );
+    an.set_file("/bench/main.ld".into(), text);
+    let diags = diagnostics(&an, main);
+    let region_diag = diags
+        .iter()
+        .find(|d| d.code == "undefined-region")
+        .expect("undefined-region diagnostic");
+    let symbol_diag = diags
+        .iter()
+        .find(|d| d.code == "undefined-symbol")
+        .expect("undefined-symbol diagnostic");
+
+    let region_actions = code_actions_for(&an, main, region_diag.range, &diags);
+    assert!(
+        region_actions
+            .iter()
+            .any(|a| a.title == "Change to `FLASH`")
+            && region_actions
+                .iter()
+                .any(|a| a.title == "Add `FLAS` to MEMORY"),
+        "{region_actions:?}"
+    );
+    let symbol_actions = code_actions_for(&an, main, symbol_diag.range, &diags);
+    assert!(
+        symbol_actions
+            .iter()
+            .any(|a| a.title == "Change to `_min_stack_size`"),
+        "{symbol_actions:?}"
+    );
+
+    let symbol_median = median_time(
+        11,
+        || (),
+        |()| {
+            black_box(code_actions_for(&an, main, symbol_diag.range, &diags));
+        },
+    );
+    let region_median = median_time(
+        5,
+        || (),
+        |()| {
+            black_box(code_actions_for(&an, main, region_diag.range, &diags));
+        },
+    );
+    let (Some(symbol_median), Some(region_median)) = (symbol_median, region_median) else {
+        eprintln!("large_script_code_actions_budget: skipped in a debug build");
+        return;
+    };
+    assert!(
+        symbol_median < Duration::from_millis(20),
+        "symbol code_actions median {symbol_median:?}"
+    );
+    assert!(
+        region_median < Duration::from_millis(150),
+        "region code_actions median {region_median:?}"
+    );
 }
 
 /// Formatting a `?:` chain of 5 000 links, which nests 5 000 levels deep

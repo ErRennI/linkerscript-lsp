@@ -354,3 +354,34 @@ fn unknown_things_are_none() {
     assert_eq!(ev("", "1 +"), None);
     assert_eq!(ev("", "SIZEOF_HEADERS"), None);
 }
+
+#[test]
+fn absolute_function_evaluates_operand() {
+    assert_eq!(ev("", "ABSOLUTE(0x1000)"), Some(0x1000));
+    assert_eq!(ev("a = 4;\n", "ABSOLUTE(a + 2)"), Some(6));
+    assert_eq!(ev("", "ABSOLUTE(.)"), None);
+}
+
+#[test]
+fn deep_symbol_chain_respects_recursion_cap() {
+    // 10 chained symbols each wrapping the previous in 1 000 parens (10 000
+    // total AST descent frames) must hit MAX_RECURSION cleanly without
+    // overflowing the stack.
+    let mut src = format!("s0 = {}1{};\n", "(".repeat(1_000), ")".repeat(1_000));
+    for i in 1..10 {
+        src.push_str(&format!(
+            "s{i} = {}s{}{};\n",
+            "(".repeat(1_000),
+            i - 1,
+            ")".repeat(1_000)
+        ));
+    }
+    let result = std::thread::Builder::new()
+        .stack_size(crate::ANALYSIS_STACK_SIZE)
+        .spawn(move || (ev(&src, "s3"), ev(&src, "s9")))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result.0, Some(1));
+    assert_eq!(result.1, None);
+}

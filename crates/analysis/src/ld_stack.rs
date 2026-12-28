@@ -19,6 +19,8 @@
 
 use syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
 
+use crate::tree::is_expression;
+
 /// The shortest text of a construct that can take ld's parser past its
 /// stack. ld pushes a state for each token, which takes a byte at least,
 /// and for a few empty rules, each in a rule of several bytes more, so a
@@ -70,21 +72,6 @@ fn descend(node: &SyntaxNode, nodes: &mut Vec<SyntaxNode>) -> Option<TextRange> 
     );
     nodes[start..].reverse();
     None
-}
-
-fn is_expression(kind: SyntaxKind) -> bool {
-    use SyntaxKind::*;
-    matches!(
-        kind,
-        LITERAL
-            | NAME_REF
-            | DOT_EXPR
-            | PAREN_EXPR
-            | PREFIX_EXPR
-            | BIN_EXPR
-            | TERNARY_EXPR
-            | CALL_EXPR
-    )
 }
 
 /// The children of `node` that ld reads as symbols: its tokens but
@@ -224,14 +211,25 @@ fn expression_budget(expr: &SyntaxNode) -> u32 {
             _ => MOST,
         },
         DATA_CMD | FILL_CMD => statement_budget(&parent, MOST, MOST, 9_978, 9_975),
-        SECTION_ADDR => 9_990,
+        SECTION_ADDR => {
+            // `BLOCK(align)` after `BIND(addr)` sits on four states more
+            // (`BIND`, `(`, `exp`, `)`), as measured with GNU ld 2.42.
+            if parent.first_child().as_ref() != Some(expr) {
+                9_986
+            } else {
+                9_990
+            }
+        }
         SECTION_TYPE => 9_987,
         AT_LMA => match parent.parent().map(|p| p.kind()) {
             Some(OVERLAY_CMD) => 9_986,
             _ => 9_987,
         },
         ALIGN_SPEC => 9_986,
-        SUBALIGN_SPEC => 9_984,
+        SUBALIGN_SPEC => match parent.parent().map(|p| p.kind()) {
+            Some(OVERLAY_CMD) => 9_985,
+            _ => 9_984,
+        },
         FILL_EXPR => match parent.parent().map(|p| p.kind()) {
             Some(OUTPUT_SECTION) => 9_974,
             Some(OVERLAY_SECTION) => 9_973,
@@ -418,8 +416,14 @@ fn visit(mut todo: Vec<Visit>, budget: u32) -> Option<TextRange> {
                                     NodeOrToken::Node(inner)
                                         if inner.kind() == SyntaxKind::ARG_LIST =>
                                     {
-                                        let close = inner.last_token().map(|t| t.text_range());
-                                        if let Some(open) = inner.first_token() {
+                                        let close = inner
+                                            .last_token()
+                                            .filter(|t| t.kind() == SyntaxKind::R_PAREN)
+                                            .map(|t| t.text_range());
+                                        if let Some(open) = inner
+                                            .first_token()
+                                            .filter(|t| t.kind() == SyntaxKind::L_PAREN)
+                                        {
                                             // The `(` and the mid-rule
                                             // action after it.
                                             row.push(Visit::Symbol(open.text_range(), item + 2));
@@ -588,7 +592,10 @@ fn memory_region(region: &SyntaxNode) -> Option<TextRange> {
     let mut prev = region.prev_sibling();
     let mut later = false;
     while let Some(p) = prev {
-        later |= p.kind() == SyntaxKind::MEMORY_REGION;
+        if p.kind() == SyntaxKind::MEMORY_REGION {
+            later = true;
+            break;
+        }
         prev = p.prev_sibling();
     }
     let less = 2 * u32::from(later);

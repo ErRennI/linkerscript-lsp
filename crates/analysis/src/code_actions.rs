@@ -3,7 +3,7 @@
 //! (2.42), as what was evidently meant; where that cannot be told, or ld
 //! would not read the fixed text either, none is offered.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -11,14 +11,15 @@ use syntax::ast::{AstNode, CallExpr};
 use syntax::{lex, FragmentKind, SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::diagnostics::{
-    assignment_operator, diagnostics, node_covering, placed_before, read_order, read_positions,
-    roots, tree_errors, unseen_definitions, Diagnostic,
+    assignment_operator, diagnostics, node_covering, placed_before_in, read_positions, roots,
+    tree_errors, unseen_definitions, Diagnostic, ReadPositions,
 };
 use crate::docs::{self, DocKind};
 use crate::format::INDENT;
 use crate::model::{defining_node, Def};
 use crate::navigation::{check_not_reserved, inner_range, validate_bare_name};
-use crate::{parse_number, Analysis, DefKind, FileId, Ref};
+use crate::tree::{left_token_at, right_token_at};
+use crate::{parse_number, Analysis, DefKind, FileId, Model, Ref};
 
 /// A replacement of the text at `range` in `file` with `new_text`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +57,8 @@ pub fn code_actions_for(
         an,
         file,
         memory: OnceCell::new(),
-        scripts: OnceCell::new(),
+        positions: OnceCell::new(),
+        before_errors: RefCell::new(HashMap::new()),
     };
     diagnostics
         .iter()
@@ -72,17 +74,11 @@ struct Fixes<'a> {
     file: FileId,
     /// Where "Add to MEMORY" adds a region, found for the first one.
     memory: OnceCell<Option<RegionPlace>>,
-    /// How ld reads the scripts that the file is part of, found for the
-    /// first fix that needs it.
-    scripts: OnceCell<Vec<ReadScript>>,
-}
-
-/// The definitions of a script in the order GNU ld reads them (see
-/// [`read_order`]).
-struct ReadScript {
-    /// The file and the start of the name of each definition, and the name
-    /// of each output section.
-    defs: Vec<(FileId, TextSize, Option<String>)>,
+    /// The read positions of each script that the file is part of, found for
+    /// the first fix that needs them.
+    positions: OnceCell<Vec<ReadPositions>>,
+    /// The sorted tree error codes of each edited file before any fix.
+    before_errors: RefCell<HashMap<FileId, Vec<&'static str>>>,
 }
 
 impl Fixes<'_> {
@@ -92,7 +88,7 @@ impl Fixes<'_> {
         let fix = match d.code {
             "undefined-region" => {
                 let mut found = change_to(self, d);
-                found.extend(checked(an, d, self.add_to_memory(d)));
+                found.extend(self.checked(d, self.add_to_memory(d)));
                 return found;
             }
             "undefined-phdr" | "undefined-symbol" | "undefined-section" => {
@@ -105,27 +101,75 @@ impl Fixes<'_> {
             "assignment-as-file" => space_assignment(an, file, d),
             _ => None,
         };
-        checked(an, d, fix).into_iter().collect()
+        self.checked(d, fix).into_iter().collect()
     }
 
-    /// How ld reads each script that the file is part of.
-    fn scripts(&self) -> &[ReadScript] {
-        self.scripts.get_or_init(|| {
+    /// The [`ReadPositions`] of each script that the file is part of.
+    fn positions(&self) -> &[ReadPositions] {
+        self.positions.get_or_init(|| {
             roots(self.an, self.file)
                 .into_iter()
-                .map(|root| {
-                    let model = self.an.model(root);
-                    let defs = read_order(self.an, root, &model)
-                        .defs
-                        .into_iter()
-                        .map(|d| {
-                            let section = (d.kind == DefKind::Section).then(|| d.name.clone());
-                            (d.file, d.name_range.start(), section)
-                        })
-                        .collect();
-                    ReadScript { defs }
-                })
+                .map(|root| read_positions(self.an, root))
                 .collect()
+        })
+    }
+
+    /// The fix for `d` that `fix` titles and makes, unless the file after its
+    /// edit has more Errors of some kind that its tree tells than before,
+    /// anywhere (GNU ld would then most likely not read it either; see
+    /// [`tree_errors`]), or still has as many of the Warnings that
+    /// the parse tells, assignment-as-file, as `x=a, y=.;` in a section body
+    /// would with spaces around the first `=`: ld then reads `y=.` as a file
+    /// name. The other fixes resolve their diagnostic by what they write: a
+    /// name that is defined, or spaces that end a name.
+    fn checked(&self, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Option<CodeAction> {
+        let (title, edit) = fix?;
+        let an = self.an;
+        let mut text = an.file_text(edit.file).to_string();
+        text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
+        let before = an.parse(edit.file);
+        let kind = an.fragment_kind(edit.file);
+        // A file that no `INCLUDE` names is read as its text says; when it
+        // already parses cleanly as a `Script`, parsing directly as `Script`
+        // avoids trying all four fragment kinds if the edit introduces errors.
+        let fixed = if !an.includers(edit.file).is_empty()
+            || (kind == FragmentKind::Script && before.errors().is_empty())
+        {
+            syntax::parse_fragment(&text, kind)
+        } else {
+            crate::workspace::standalone_parse(&text)
+        };
+        let after_errors = tree_errors(&fixed);
+        let adds = {
+            let mut cache = self.before_errors.borrow_mut();
+            let before_errors = cache
+                .entry(edit.file)
+                .or_insert_with(|| tree_errors(before));
+            adds_errors(before_errors, &after_errors)
+        };
+        // A quoted name written is one string, which a lone `"` before it,
+        // which ld skips, does not pair with.
+        let quoted = matches!(lex(&edit.new_text).as_slice(), [t] if t.kind == SyntaxKind::STRING);
+        if quoted {
+            let start = edit.range.start();
+            let root = fixed.syntax_node();
+            let string = start < root.text_range().end()
+                && right_token_at(&root, start).is_some_and(|t| {
+                    t.kind() == SyntaxKind::STRING
+                        && t.text_range()
+                            == TextRange::at(start, TextSize::of(edit.new_text.as_str()))
+                });
+            if !string {
+                return None;
+            }
+        }
+        let resolved = d.code != "assignment-as-file"
+            || fixed.assignments_read_as_files().len() < before.assignments_read_as_files().len();
+        (!adds && resolved).then(|| CodeAction {
+            title,
+            diagnostic_code: d.code,
+            diagnostic_range: d.range,
+            edits: vec![edit],
         })
     }
 }
@@ -137,53 +181,6 @@ fn adds_errors(before: &[&str], after: &[&str]) -> bool {
     after
         .chunk_by(|a, b| a == b)
         .any(|run| run.len() > count(before, run[0]))
-}
-
-/// The fix for `d` that `fix` titles and makes, unless the file after its
-/// edit has more Errors of some kind that its tree tells than before,
-/// anywhere (GNU ld would then most likely not read it either; see
-/// [`tree_errors`]), or still has as many of the Warnings that
-/// the parse tells, assignment-as-file, as `x=a, y=.;` in a section body
-/// would with spaces around the first `=`: ld then reads `y=.` as a file
-/// name. The other fixes resolve their diagnostic by what they write: a
-/// name that is defined, or spaces that end a name.
-fn checked(an: &Analysis, d: &Diagnostic, fix: Option<(String, FileEdit)>) -> Option<CodeAction> {
-    let (title, edit) = fix?;
-    let mut text = an.file_text(edit.file).to_string();
-    text.replace_range(std::ops::Range::<usize>::from(edit.range), &edit.new_text);
-    // A file that no `INCLUDE` names is read as its text says.
-    let fixed = if an.includers(edit.file).is_empty() {
-        crate::workspace::standalone_parse(&text)
-    } else {
-        syntax::parse_fragment(&text, an.fragment_kind(edit.file))
-    };
-    let before = an.parse(edit.file);
-    let adds = adds_errors(&tree_errors(before), &tree_errors(&fixed));
-    // A quoted name written is one string, which a lone `"` before it,
-    // which ld skips, does not pair with.
-    let quoted = matches!(lex(&edit.new_text).as_slice(), [t] if t.kind == SyntaxKind::STRING);
-    if quoted {
-        let start = edit.range.start();
-        let string = fixed
-            .syntax_node()
-            .token_at_offset(start)
-            .right_biased()
-            .is_some_and(|t| {
-                t.kind() == SyntaxKind::STRING
-                    && t.text_range() == TextRange::at(start, TextSize::of(edit.new_text.as_str()))
-            });
-        if !string {
-            return None;
-        }
-    }
-    let resolved = d.code != "assignment-as-file"
-        || fixed.assignments_read_as_files().len() < before.assignments_read_as_files().len();
-    (!adds && resolved).then(|| CodeAction {
-        title,
-        diagnostic_code: d.code,
-        diagnostic_range: d.range,
-        edits: vec![edit],
-    })
 }
 
 impl Fixes<'_> {
@@ -541,9 +538,27 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
             SyntaxKind::SECTION_PATTERN | SyntaxKind::FILE_PATTERN
         )
     };
-    let pattern = node_covering(&an.parse(file).syntax_node(), d.range)?
-        .ancestors()
-        .find(|n| is_pattern(n) && n.text_range() == d.range)?;
+    let root = an.parse(file).syntax_node();
+    if d.range.is_empty() || d.range.end() > root.text_range().end() {
+        return None;
+    }
+    let pattern = left_token_at(&root, d.range.end())?
+        .parent_ancestors()
+        .find(|n| is_pattern(n) && n.text_range().end() == d.range.end())?;
+    // A comma immediately before the pattern in the parent list, as in
+    // `*(.text ,.data)`, `*(,.text)`, `EXCLUDE_FILE(a.o ,b.o)` or
+    // `SORT_BY_NAME(,.a)`.
+    let sibling_comma = if pattern.text_range() == d.range {
+        None
+    } else {
+        let comma = pattern
+            .prev_sibling_or_token()
+            .and_then(|e| e.into_token())
+            .filter(|t| {
+                t.kind() == SyntaxKind::COMMA && t.text_range().start() == d.range.start()
+            })?;
+        Some(comma)
+    };
     if let Some(sort) = pattern
         .parent()
         .filter(|p| p.kind() == SyntaxKind::SORT_SPEC)
@@ -563,39 +578,67 @@ fn remove_comma(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, 
         .iter()
         .take_while(|part| part.kind() == SyntaxKind::COMMA)
         .count();
-    let edit = if leading > 0 && glued > 0 && leading + glued < parts.len() {
-        // Both, as in `,*.a,(.data)`: the pattern keeps what is between.
+    let total_leading = usize::from(sibling_comma.is_some()) + leading;
+    let (edit, count) = if total_leading > 0 && glued > 0 && leading + glued < parts.len() {
+        // Both leading and trailing commas, as in `,*.a,(.data)` or `*(.a ,.b,)`:
+        // the pattern keeps what is between.
         let kept = &parts[leading..parts.len() - glued];
         let kept = TextRange::new(
             kept.first()?.text_range().start(),
             kept.last()?.text_range().end(),
         );
-        FileEdit {
-            file,
-            range: pattern.text_range(),
-            new_text: an.file_text(file)[kept].to_string(),
-        }
-    } else {
-        let commas = if glued == 0 {
-            &parts[..leading]
+        (
+            FileEdit {
+                file,
+                range: d.range,
+                new_text: an.file_text(file)[kept].to_string(),
+            },
+            total_leading + glued,
+        )
+    } else if glued > 0 && total_leading == 0 {
+        let commas = &parts[parts.len() - glued..];
+        (
+            FileEdit {
+                file,
+                range: TextRange::new(
+                    commas.first()?.text_range().start(),
+                    commas.last()?.text_range().end(),
+                ),
+                new_text: String::new(),
+            },
+            glued,
+        )
+    } else if glued > 0 && leading + glued >= parts.len() {
+        // Pattern consists solely of commas (e.g. `,` or `,,`).
+        (
+            FileEdit {
+                file,
+                range: d.range,
+                new_text: String::new(),
+            },
+            usize::from(sibling_comma.is_some()) + parts.len(),
+        )
+    } else if total_leading > 0 {
+        let start = sibling_comma
+            .as_ref()
+            .map_or_else(|| parts[0].text_range().start(), |c| c.text_range().start());
+        let end = if leading > 0 {
+            parts[leading - 1].text_range().end()
         } else {
-            &parts[parts.len() - glued..]
+            sibling_comma.as_ref()?.text_range().end()
         };
-        FileEdit {
-            file,
-            range: TextRange::new(
-                commas.first()?.text_range().start(),
-                commas.last()?.text_range().end(),
-            ),
-            new_text: String::new(),
-        }
-    };
-    let glued = if leading + glued < parts.len() {
-        leading + glued
+        (
+            FileEdit {
+                file,
+                range: TextRange::new(start, end),
+                new_text: String::new(),
+            },
+            total_leading,
+        )
     } else {
-        glued.max(leading)
+        return None;
     };
-    let title = if glued == 1 {
+    let title = if count == 1 {
         "Remove the comma"
     } else {
         "Remove the commas"
@@ -657,6 +700,7 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
     if last == 0 {
         return None;
     }
+    let model = an.model(file);
     for (i, piece) in pieces.iter().enumerate() {
         let operand = piece.trim_start_matches('~');
         let reads = if i == last && piece.is_empty() {
@@ -665,15 +709,20 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
         } else if i == last && rest.trim_start().starts_with('(') {
             builtin(operand).is_some_and(|f| f.signature.contains('('))
         } else {
-            is_operand(operand)
+            is_operand(&model, operand)
         };
         if !reads {
             return None;
         }
     }
     // Right after the name, `/*` opens no comment for ld; with a space
-    // before it, it does.
-    let comment = pieces[last].is_empty() && rest.starts_with('*') && rest[1..].contains("*/");
+    // before it, it does, unless another `/*` appears before `*/` (which
+    // would swallow the code in between).
+    let comment = pieces[last].is_empty()
+        && rest.starts_with('*')
+        && rest[1..]
+            .find("*/")
+            .is_some_and(|close| close < rest[1..].find("/*").unwrap_or(usize::MAX));
     let (spaced, title) = if comment {
         let spaced = format!("{} /", pieces[..last].join(" / "));
         let title = if last == 1 {
@@ -698,13 +747,16 @@ fn space_slashes(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String,
 }
 
 /// Whether `text` alone reads as one operand in an expression: `.`, a
-/// valid number, a symbol name or a builtin value that takes no
-/// parentheses (`SIZEOF_HEADERS`).
-fn is_operand(text: &str) -> bool {
+/// valid number (`0x10`, `$10`, `ABh`, unless shadowed by a symbol), a
+/// symbol name or a builtin value that takes no parentheses
+/// (`SIZEOF_HEADERS`).
+fn is_operand(model: &Model, text: &str) -> bool {
     if text.starts_with(|c: char| c.is_ascii_digit()) {
         parse_number(text).is_some()
     } else {
         text == "."
+            || (parse_number(text).is_some()
+                && model.defs_named(DefKind::Symbol, text).next().is_none())
             || (!text.contains('~') && is_bare_name(DefKind::Symbol, text))
             || builtin(text).is_some_and(|f| !f.signature.contains('('))
     }
@@ -724,10 +776,7 @@ fn builtin(name: &str) -> Option<&'static docs::KeywordDoc> {
 fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(String, FileEdit)> {
     let text = an.file_text(file);
     let written = &text[d.range];
-    let ended = written.ends_with(',')
-        || text[usize::from(d.range.end())..]
-            .trim_start()
-            .starts_with(';');
+    let ended = written.ends_with(',') || next_is_semicolon(an, file, d.range.end());
     let op = assignment_operator(written)?;
     if !reads_as_expression(&written[op.end..]) {
         return None;
@@ -760,6 +809,24 @@ fn space_assignment(an: &Analysis, file: FileId, d: &Diagnostic) -> Option<(Stri
         new_text: format!("{before}{op_text}{after}"),
     };
     Some((format!("Add spaces around `{op_text}`"), edit))
+}
+
+/// Whether the next non-trivia token at or after `at` in `file` is `;`,
+/// skipping whitespace and comments.
+fn next_is_semicolon(an: &Analysis, file: FileId, at: TextSize) -> bool {
+    let root = an.parse(file).syntax_node();
+    if at >= root.text_range().end() {
+        return false;
+    }
+    let mut token = right_token_at(&root, at);
+    while let Some(t) = token {
+        match t.kind() {
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => token = t.next_token(),
+            SyntaxKind::SEMICOLON => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether `value`, the value of an assignment that a fix would make GNU ld
@@ -796,22 +863,40 @@ fn reads_as_expression(value: &str) -> bool {
 /// The most names offered for a misspelled one.
 const MAX_SUGGESTIONS: usize = 3;
 
+/// Whether `file` has an unclosed `"` (skipped as an invalid character)
+/// before `offset`, which a newly inserted quoted name would pair with.
+fn has_prior_lone_quote(an: &Analysis, file: FileId, offset: TextSize) -> bool {
+    let text = an.file_text(file);
+    an.parse(file)
+        .invalid_chars()
+        .iter()
+        .any(|&rng| rng.start() < offset && text[rng].contains('"'))
+}
+
 /// "Change to `name`" for the defined names closest to the undefined one
 /// that `d` is about: those of its kind, in the include closure.
 fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
     let (an, file) = (fixes.an, fixes.file);
     let model = an.model(file);
-    let Some(r) = model
+    let (kind, target_name, range) = if let Some(r) = model
         .refs()
         .iter()
         .find(|r| r.file == file && r.range == d.range)
-    else {
+    {
+        (r.kind, r.name.as_str(), r.range)
+    } else if let Some(def) = model
+        .defs()
+        .iter()
+        .find(|def| def.compound && def.file == file && def.name_range == d.range)
+    {
+        (def.kind, def.name.as_str(), def.name_range)
+    } else {
         return Vec::new();
     };
-    let written: Vec<char> = r.name.chars().collect();
+    let written: Vec<char> = target_name.chars().collect();
     let limit = (written.len() / 3).max(1);
-    let usable = if r.kind == DefKind::Section {
-        usable_sections(fixes, r)
+    let usable = if kind == DefKind::Section {
+        usable_sections(fixes, &model, file, range)
     } else {
         None
     };
@@ -820,11 +905,10 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
     let alias_read_after = |def: &Def| {
         def.kind == DefKind::Region
             && defining_node(an, def).is_some_and(|n| n.kind() == SyntaxKind::REGION_ALIAS_CMD)
-            && roots(an, file).into_iter().any(|root| {
-                let positions = read_positions(an, root);
+            && fixes.positions().iter().any(|positions| {
                 match (
                     positions.at(def.file, def.name_range.start()),
-                    positions.at(r.file, r.range.start()),
+                    positions.at(file, range.start()),
                 ) {
                     (Some(def), Some(used)) => def > used,
                     _ => true,
@@ -841,7 +925,7 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
     let mut close: Vec<(usize, &str)> = model
         .defs()
         .iter()
-        .filter(|def| def.kind == r.kind && def.name != r.name)
+        .filter(|def| def.kind == kind && def.name != target_name)
         // `. = ...` defines no name, and `/DISCARD/` is no section.
         .filter(|def| def.name != "." && def.name != "/DISCARD/")
         .filter(|def| usable.as_ref().is_none_or(|u| u.contains(&def.name)))
@@ -851,7 +935,7 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
         .filter(|def| {
             def.kind == DefKind::Section
                 || def.file != file
-                || !def.full_range.contains_range(r.range)
+                || !def.full_range.contains_range(range)
         })
         .filter_map(|def| {
             let name: Vec<char> = def.name.chars().collect();
@@ -865,28 +949,50 @@ fn change_to(fixes: &Fixes, d: &Diagnostic) -> Vec<CodeAction> {
         .collect();
     close.sort_unstable();
     close.dedup();
+    let already_quoted = an.file_text(file)[range].starts_with('"');
+    let prior_lone_quote = has_prior_lone_quote(an, file, range.start());
     // A quoted name may pair with a `"` that no `"` followed before, which
-    // ld skips: `checked` leaves out such a change.
+    // ld skips: leave out such a change without reparsing the whole file.
     close
         .into_iter()
         .filter_map(|(_, name)| {
-            let fix = (format!("Change to `{name}`"), replacement(an, r, name));
-            checked(an, d, Some(fix))
+            if already_quoted && name.contains('"') {
+                return None;
+            }
+            let edit = replacement(an, file, kind, range, name);
+            if !already_quoted
+                && edit.new_text.starts_with('"')
+                && (prior_lone_quote
+                    || !matches!(lex(&edit.new_text).as_slice(), [t] if t.kind == SyntaxKind::STRING))
+            {
+                return None;
+            }
+            Some(CodeAction {
+                title: format!("Change to `{name}`"),
+                diagnostic_code: d.code,
+                diagnostic_range: d.range,
+                edits: vec![edit],
+            })
         })
         .take(MAX_SUGGESTIONS)
         .collect()
 }
 
-/// The output sections that GNU ld (2.42) takes where `r`, the argument of
-/// a section function, is; `None` if it takes all of them. In the address,
-/// `SUBALIGN` or `AT(...)` of an output section or overlay and in an
-/// assignment to `.`, `ADDR` and `LOADADDR` need the section placed
-/// already, which is so only of those it has read before (see
-/// `diagnostics::placed_before`); in `ALIGN(...)` and a fill after a
-/// section, no section function is constant enough.
-fn usable_sections(fixes: &Fixes, r: &Ref) -> Option<HashSet<String>> {
+/// The output sections that GNU ld (2.42) takes where the argument of a
+/// section function at `range` in `file` is; `None` if it takes all of
+/// them. In the address, `SUBALIGN` or `AT(...)` of an output section or
+/// overlay and in an assignment to `.`, `ADDR` and `LOADADDR` need the
+/// section placed already, which is so only of those it has read before
+/// (see `diagnostics::placed_before_in`); in `ALIGN(...)` and a fill after
+/// a section, no section function is constant enough.
+fn usable_sections(
+    fixes: &Fixes,
+    model: &Model,
+    file: FileId,
+    range: TextRange,
+) -> Option<HashSet<String>> {
     let an = fixes.an;
-    let node = node_covering(&an.parse(r.file).syntax_node(), r.range)?;
+    let node = node_covering(&an.parse(file).syntax_node(), range)?;
     let call = node
         .ancestors()
         .find(|n| n.kind() == SyntaxKind::CALL_EXPR)?;
@@ -904,15 +1010,23 @@ fn usable_sections(fixes: &Fixes, r: &Ref) -> Option<HashSet<String>> {
         "LOADADDR" => false,
         _ => return None,
     };
-    let (at, _) = placed_before(&call, address)?;
+    let (at, _) = placed_before_in(&call, address, an.fragment_kind(file))?;
     let mut usable: Option<HashSet<String>> = None;
-    for script in fixes.scripts() {
-        let names: HashSet<String> = script
-            .defs
-            .iter()
-            .take_while(|&&(file, def, _)| file != r.file || def < at)
-            .filter_map(|(_, _, section)| section.clone())
-            .collect();
+    for positions in fixes.positions() {
+        let names: HashSet<String> = match positions.at(file, at) {
+            Some(use_pos) => model
+                .defs()
+                .iter()
+                .filter(|d| d.kind == DefKind::Section)
+                .filter(|d| {
+                    positions
+                        .at(d.file, d.name_range.start())
+                        .is_some_and(|def_pos| def_pos < use_pos)
+                })
+                .map(|d| d.name.clone())
+                .collect(),
+            None => HashSet::new(),
+        };
         match &mut usable {
             Some(usable) => usable.retain(|n| names.contains(n)),
             None => usable = Some(names),
@@ -921,19 +1035,25 @@ fn usable_sections(fixes: &Fixes, r: &Ref) -> Option<HashSet<String>> {
     usable
 }
 
-/// The edit that makes the use `r` name `name`. A quoted use keeps its
-/// quotes, and a name that would not be read as one gets them.
-fn replacement(an: &Analysis, r: &Ref, name: &str) -> FileEdit {
-    let quoted = an.file_text(r.file)[r.range].starts_with('"');
+/// The edit that makes the use at `range` in `file` name `name`. A quoted
+/// use keeps its quotes, and a name that would not be read as one gets them.
+fn replacement(
+    an: &Analysis,
+    file: FileId,
+    kind: DefKind,
+    range: TextRange,
+    name: &str,
+) -> FileEdit {
+    let quoted = an.file_text(file)[range].starts_with('"');
     let (range, new_text) = if quoted {
-        (inner_range(an, r.file, r.range), name.to_string())
-    } else if is_bare_name(r.kind, name) {
-        (r.range, name.to_string())
+        (inner_range(an, file, range), name.to_string())
+    } else if is_bare_name(kind, name) {
+        (range, name.to_string())
     } else {
-        (r.range, format!("\"{name}\""))
+        (range, format!("\"{name}\""))
     };
     FileEdit {
-        file: r.file,
+        file,
         range,
         new_text,
     }
@@ -955,9 +1075,7 @@ pub(crate) fn is_bare_name(kind: DefKind, name: &str) -> bool {
     if kind == DefKind::Symbol {
         // A symbol is used in expressions, where ld ends a name at `-`,
         // `+` and more.
-        goes_on("_/.\\$~")
-            && validate_bare_name(kind, name).is_ok()
-            && matches!(lex(name).as_slice(), [t] if t.kind == SyntaxKind::IDENT)
+        goes_on("_/.\\$~") && validate_bare_name(kind, name).is_ok()
     } else {
         // Regions, segments and the arguments of section functions are
         // read as other names are, which go on through `-` and `+`.
