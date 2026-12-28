@@ -332,13 +332,14 @@ fn number_word(
 }
 
 /// A token of [`LexMode::Version`], as GNU ld's version script states read
-/// it: as in [`LexMode::Script`], but the names there have no `/`, so that
-/// `/*` opens a comment right after a name too (`foo/*c*/` is `foo`), and
-/// `/` alone starts no token (ld skips it with a warning).
+/// it: as in [`LexMode::Script`], but the names there have no `/`, `+` or
+/// `~`, so that `/*` opens a comment right after a name too (`foo/*c*/` is
+/// `foo`), and `/`, `+` and `~` start no token (ld skips them with a
+/// warning).
 fn version_token(rest: &str, before: Before) -> (SyntaxKind, usize) {
     if rest.starts_with("/*") {
         comment(rest)
-    } else if rest.starts_with('/') {
+    } else if rest.starts_with(['/', '+', '~']) {
         (ERROR, 1)
     } else if rest.starts_with(is_ident_start) {
         // No `$` starts a number there.

@@ -5,10 +5,10 @@ use crate::lexer::LexMode;
 use crate::parser::{Marker, Parser};
 use crate::SyntaxKind::{self, *};
 
-/// Tokens that can form (part of) a name or a symbol pattern.
-const PATTERN_TOKENS: &[SyntaxKind] = &[
-    IDENT, NUMBER, STRING, STAR, QUESTION, L_BRACK, R_BRACK, COLON, MINUS, PLUS, TILDE, BANG,
-];
+/// Tokens that can form (part of) an unquoted symbol pattern. Paired `::`
+/// is also allowed inside a pattern (handled in [`glue`]).
+const PATTERN_TOKENS: &[SyntaxKind] =
+    &[IDENT, NUMBER, STAR, QUESTION, L_BRACK, R_BRACK, MINUS, BANG];
 
 /// The current token must be `{`. GNU ld reads what follows it in the
 /// states of version scripts ([`LexMode::Version`]), up to its `}`, and
@@ -40,31 +40,49 @@ pub(super) fn block(p: &mut Parser) {
 
 fn version_node(p: &mut Parser) {
     let m = p.start();
-    if !p.at(L_CURLY) {
+    let named = !p.at(L_CURLY);
+    if named {
         let name = p.start();
-        glue(p);
+        glue(p, false);
         name.complete(p, NAME);
     }
     if p.expect(L_CURLY) {
-        scopes(p);
+        scopes(p, false);
         p.expect(R_CURLY);
     }
     // A name right after `}` is the parent version, unless it starts the
-    // next node.
+    // next node. Anonymous nodes cannot inherit from another version.
     if p.at_any(&[IDENT, NUMBER, STRING]) && p.nth(1) != L_CURLY && !at_command_after_version(p) {
+        if !named {
+            p.error_at_current("an anonymous version node cannot inherit from another version");
+        }
         let dep = p.start();
-        glue(p);
+        glue(p, false);
         dep.complete(p, NAME_REF);
     }
     p.expect(SEMICOLON);
     m.complete(p, VERSION_NODE);
 }
 
-/// Consumes one token and the tokens glued to it.
-fn glue(p: &mut Parser) {
+/// Consumes a quoted string alone, or one token and the unquoted pattern
+/// tokens glued to it (plus paired `::` when `allow_double_colon`).
+fn glue(p: &mut Parser, allow_double_colon: bool) {
+    if p.eat(STRING) {
+        return;
+    }
     p.bump_any();
-    while p.at_any(PATTERN_TOKENS) && p.at_joined() {
-        p.bump_any();
+    loop {
+        if !p.at_joined() {
+            break;
+        }
+        if allow_double_colon && p.at(COLON) && p.nth(1) == COLON && p.nth_joined(1) {
+            p.bump(COLON);
+            p.bump(COLON);
+        } else if p.at_any(PATTERN_TOKENS) {
+            p.bump_any();
+        } else {
+            break;
+        }
     }
 }
 
@@ -90,7 +108,9 @@ fn at_command_after_version(p: &Parser) -> bool {
 }
 
 fn at_label(p: &Parser) -> bool {
-    (p.at_kw("global") || p.at_kw("local")) && p.nth(1) == COLON && p.nth(2) != COLON
+    (p.at_kw("global") || p.at_kw("local"))
+        && p.nth(1) == COLON
+        && !(p.nth(2) == COLON && p.nth_joined(2))
 }
 
 fn at_extern(p: &Parser) -> bool {
@@ -98,21 +118,37 @@ fn at_extern(p: &Parser) -> bool {
 }
 
 /// The scopes of a version node or `extern` block, up to its `}`.
-fn scopes(p: &mut Parser) {
+fn scopes(p: &mut Parser, in_extern: bool) {
     let mut scope: Option<Marker> = None;
+    let mut has_label = false;
+    let mut scope_items = 0usize;
+    let mut total_items = 0usize;
     loop {
         if p.at_any(&[R_CURLY, EOF]) || at_command_after_version(p) {
             break;
         }
         let before = p.progress();
         if at_label(p) {
-            if let Some(m) = scope.take() {
-                m.complete(p, VERSION_SCOPE);
+            if in_extern {
+                let err = p.start();
+                p.error_at_next(2, "`global:` and `local:` are not allowed inside `extern`");
+                p.bump(IDENT);
+                p.bump(COLON);
+                err.complete(p, ERROR_NODE);
+            } else {
+                if let Some(m) = scope.take() {
+                    if has_label && scope_items == 0 {
+                        p.error("expected a symbol pattern");
+                    }
+                    m.complete(p, VERSION_SCOPE);
+                }
+                scope = Some(p.start());
+                has_label = true;
+                scope_items = 0;
+                p.bump(IDENT);
+                p.bump(COLON);
             }
-            scope = Some(p.start());
-            p.bump(IDENT);
-            p.bump(COLON);
-        } else if at_extern(p) || p.at_any(PATTERN_TOKENS) {
+        } else if at_extern(p) || p.at(STRING) || p.at_any(PATTERN_TOKENS) {
             if scope.is_none() {
                 scope = Some(p.start());
             }
@@ -121,6 +157,8 @@ fn scopes(p: &mut Parser) {
             } else {
                 pattern(p);
             }
+            scope_items += 1;
+            total_items += 1;
         } else if p.at(L_CURLY) {
             p.err_recover("expected a symbol pattern", &[]);
         } else {
@@ -129,13 +167,19 @@ fn scopes(p: &mut Parser) {
         p.ensure_progress(before);
     }
     if let Some(m) = scope.take() {
+        if has_label && scope_items == 0 && p.at(R_CURLY) {
+            p.error_at_current("expected a symbol pattern");
+        }
         m.complete(p, VERSION_SCOPE);
+    }
+    if in_extern && total_items == 0 && p.at(R_CURLY) {
+        p.error_at_current("`extern` takes at least one symbol pattern");
     }
 }
 
 fn pattern(p: &mut Parser) {
     let m = p.start();
-    glue(p);
+    glue(p, true);
     m.complete(p, VERSION_PATTERN);
     p.expect(SEMICOLON);
 }
@@ -150,9 +194,9 @@ fn extern_block(p: &mut Parser) {
     }
     let m = p.start();
     p.bump(IDENT);
-    p.eat(STRING);
+    p.expect(STRING);
     if p.expect(L_CURLY) {
-        scopes(p);
+        scopes(p, true);
         p.expect(R_CURLY);
     }
     p.expect(SEMICOLON);

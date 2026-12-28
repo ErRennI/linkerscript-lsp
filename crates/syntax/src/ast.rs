@@ -163,23 +163,36 @@ impl Script {
         self.0.children().filter_map(Item::cast)
     }
 
-    /// Every memory region of every `MEMORY` block.
+    /// Every memory region of every `MEMORY` block (or directly in a
+    /// `MEMORY` fragment).
     pub fn memory_regions(&self) -> impl Iterator<Item = MemoryRegion> {
-        self.0.descendants().filter_map(MemoryRegion::cast)
+        self.block_items(SyntaxKind::MEMORY_CMD)
     }
 
-    /// Every output section of every `SECTIONS` block. `OVERLAY` members
-    /// are not included; see [`Overlay::sections`].
+    /// Every output section of every `SECTIONS` block (or directly in a
+    /// `SECTIONS` fragment). `OVERLAY` members are not included; see
+    /// [`Overlay::sections`].
     pub fn output_sections(&self) -> impl Iterator<Item = OutputSection> {
-        self.0.descendants().filter_map(OutputSection::cast)
+        self.block_items(SyntaxKind::SECTIONS_CMD)
     }
 
     pub fn phdrs(&self) -> impl Iterator<Item = Phdr> {
-        self.0.descendants().filter_map(Phdr::cast)
+        self.block_items(SyntaxKind::PHDRS_CMD)
     }
 
     pub fn version_nodes(&self) -> impl Iterator<Item = VersionNode> {
-        self.0.descendants().filter_map(VersionNode::cast)
+        self.block_items(SyntaxKind::VERSION_CMD)
+    }
+
+    fn block_items<N: AstNode>(&self, block: SyntaxKind) -> impl Iterator<Item = N> {
+        self.0.children().flat_map(move |node| {
+            let direct = N::cast(node.clone()).into_iter();
+            let nested = (node.kind() == block)
+                .then(|| node.children().filter_map(N::cast))
+                .into_iter()
+                .flatten();
+            direct.chain(nested)
+        })
     }
 }
 
@@ -194,17 +207,17 @@ impl MemoryRegion {
             .0
             .children()
             .find(|n| n.kind() == SyntaxKind::MEMORY_ATTRS)?;
-        Some(
-            attrs
-                .children_with_tokens()
-                .filter_map(|e| e.into_token())
-                .filter(|t| {
-                    !t.kind().is_trivia()
-                        && !matches!(t.kind(), SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
-                })
-                .map(|t| t.text().to_string())
-                .collect(),
-        )
+        let mut out = String::new();
+        for element in attrs.children_with_tokens() {
+            if let Some(t) = element.into_token() {
+                if !t.kind().is_trivia()
+                    && !matches!(t.kind(), SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
+                {
+                    out.push_str(t.text());
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn origin(&self) -> Option<Expr> {
@@ -338,20 +351,22 @@ impl Assignment {
         expr_after(&self.0, &self.op()?)
     }
 
+    /// `PROVIDE(...)` or `PROVIDE_HIDDEN(...)`.
     pub fn is_provide(&self) -> bool {
-        self.provide_keyword().is_some()
+        self.provide_token()
+            .is_some_and(|t| matches!(t.text(), "PROVIDE" | "PROVIDE_HIDDEN"))
     }
 
     /// `HIDDEN(...)` or `PROVIDE_HIDDEN(...)`.
     pub fn is_hidden(&self) -> bool {
-        matches!(
-            self.provide_keyword().as_deref(),
-            Some("HIDDEN" | "PROVIDE_HIDDEN")
-        )
+        self.provide_token()
+            .is_some_and(|t| matches!(t.text(), "HIDDEN" | "PROVIDE_HIDDEN"))
     }
 
-    fn provide_keyword(&self) -> Option<String> {
-        Provide::cast(self.0.parent()?)?.keyword()
+    fn provide_token(&self) -> Option<SyntaxToken> {
+        let provide = Provide::cast(self.0.parent()?)?;
+        let t = provide.0.first_token()?;
+        (t.kind() == SyntaxKind::IDENT).then_some(t)
     }
 }
 
@@ -376,20 +391,40 @@ impl IncludeCmd {
 impl RegionAlias {
     /// The first argument: the new name.
     pub fn alias(&self) -> Option<Name> {
-        self.names().next()
+        let list = self.arg_list()?;
+        let mut alias = None;
+        for child in list.children_with_tokens() {
+            match child {
+                rowan::NodeOrToken::Token(t) if t.kind() == SyntaxKind::COMMA => break,
+                rowan::NodeOrToken::Node(n) if alias.is_none() => alias = Name::cast(n),
+                _ => {}
+            }
+        }
+        alias
     }
 
     /// The second argument: the region it stands for.
     pub fn region(&self) -> Option<Name> {
-        self.names().nth(1)
+        let list = self.arg_list()?;
+        let mut after_comma = false;
+        for child in list.children_with_tokens() {
+            match child {
+                rowan::NodeOrToken::Token(t) if t.kind() == SyntaxKind::COMMA => {
+                    after_comma = true;
+                }
+                rowan::NodeOrToken::Node(n) if after_comma => {
+                    if let Some(name) = Name::cast(n) {
+                        return Some(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
-    fn names(&self) -> impl Iterator<Item = Name> {
-        self.0
-            .children()
-            .find(|n| n.kind() == SyntaxKind::ARG_LIST)
-            .into_iter()
-            .flat_map(|list| list.children().filter_map(Name::cast).collect::<Vec<_>>())
+    fn arg_list(&self) -> Option<SyntaxNode> {
+        self.0.children().find(|n| n.kind() == SyntaxKind::ARG_LIST)
     }
 }
 
@@ -485,15 +520,36 @@ impl PrefixExpr {
 
 impl TernaryExpr {
     pub fn condition(&self) -> Option<Expr> {
-        child(&self.0)
+        let q = self.token(SyntaxKind::QUESTION)?;
+        self.0
+            .children()
+            .take_while(|n| n.text_range().end() <= q.text_range().start())
+            .find_map(Expr::cast)
     }
 
     pub fn then_branch(&self) -> Option<Expr> {
-        children(&self.0).nth(1)
+        let q = self.token(SyntaxKind::QUESTION)?;
+        let colon = self.token(SyntaxKind::COLON);
+        self.0
+            .children()
+            .filter(|n| n.text_range().start() >= q.text_range().end())
+            .take_while(|n| {
+                colon
+                    .as_ref()
+                    .is_none_or(|c| n.text_range().end() <= c.text_range().start())
+            })
+            .find_map(Expr::cast)
     }
 
     pub fn else_branch(&self) -> Option<Expr> {
-        children(&self.0).nth(2)
+        expr_after(&self.0, &self.token(SyntaxKind::COLON)?)
+    }
+
+    fn token(&self, kind: SyntaxKind) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == kind)
     }
 }
 
@@ -540,7 +596,7 @@ impl CallExpr {
             .children()
             .find(|n| n.kind() == SyntaxKind::ARG_LIST)
             .into_iter()
-            .flat_map(|list| list.children().filter_map(Expr::cast).collect::<Vec<_>>())
+            .flat_map(|list| list.children().filter_map(Expr::cast))
     }
 }
 

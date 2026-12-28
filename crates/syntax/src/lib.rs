@@ -75,6 +75,23 @@ pub fn is_top_level_keyword(word: &str) -> bool {
     grammar::is_top_level_keyword(word)
 }
 
+/// Whether `word` is a keyword in GNU ld's `SCRIPT` lexer state (commands,
+/// memory regions, output section names, `>`/`AT>`/`:` targets, etc.).
+pub fn is_script_keyword(word: &str) -> bool {
+    grammar::is_script_keyword(word)
+}
+
+/// Whether `word` is a keyword in GNU ld's `EXPRESSION` lexer state.
+pub fn is_expression_keyword(word: &str) -> bool {
+    grammar::is_expression_keyword(word)
+}
+
+/// Whether `word` is a keyword in GNU ld's `WILD` lexer state (inside output
+/// section bodies).
+pub fn is_wild_keyword(word: &str) -> bool {
+    grammar::is_wild_keyword(word)
+}
+
 /// Parses `text` into a tree whose text is exactly `text`. Never panics.
 pub fn parse(text: &str) -> Parse {
     parse_fragment(text, FragmentKind::Script)
@@ -85,8 +102,8 @@ pub fn parse(text: &str) -> Parse {
 pub fn parse_fragment(text: &str, kind: FragmentKind) -> Parse {
     let mut p = parser::Parser::new(text);
     grammar::fragment(&mut p, kind);
-    let (events, tokens, assignments_read_as_files) = p.finish();
-    let built = parser::build_tree(text, &tokens, events);
+    let (events, tokens, errors, assignments_read_as_files) = p.finish();
+    let built = parser::build_tree(text, &tokens, events, errors);
     Parse {
         green: built.green,
         errors: built.errors,

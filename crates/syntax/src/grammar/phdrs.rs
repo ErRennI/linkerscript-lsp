@@ -1,7 +1,10 @@
 //! `PHDRS { name type [FILEHDR] [PHDRS] [AT(expr)] [FLAGS(expr)] ; ... }`,
 //! where a name may be quoted.
 
-use super::{at_command_start, expr, keyword_as_name, skip_what_script_skips, SCRIPT_KEYWORDS};
+use super::{
+    at_command_start, expr, keyword_as_name, script_name_start, skip_what_script_skips,
+    SCRIPT_KEYWORDS,
+};
 use crate::parser::Parser;
 use crate::SyntaxKind::*;
 
@@ -18,7 +21,8 @@ pub(super) fn block(p: &mut Parser) {
             R_CURLY | EOF => break,
             IDENT if !at_command_start(p) => phdr(p),
             IDENT => break,
-            STRING => phdr(p),
+            STRING | SLASH => phdr(p),
+            TILDE if script_name_start(p).is_some() => phdr(p),
             _ => p.err_and_bump("expected a segment name"),
         }
         p.ensure_progress(before);
@@ -86,6 +90,8 @@ fn segment_type(p: &mut Parser) {
     } else if p.at(IDENT)
         && p.nth(1) != L_PAREN
         && !expr::infix_at(p, 1)
+        && p.nth(1) != QUESTION
+        && p.nth(1) != TILDE
         // ld reads the `/` of a comment glued to the name on with it.
         && !glued_comment_follows(p)
         // ld reads the type in its EXPRESSION state, where `ABh` and `ffx`

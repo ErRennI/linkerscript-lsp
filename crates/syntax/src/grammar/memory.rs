@@ -2,7 +2,8 @@
 
 use super::{
     at_command_start, expr, glued_name_error, include_cmd, keyword_as_name, ld_script_name_len,
-    number_as_name, script_name, script_name_len, skip_what_script_skips, SCRIPT_KEYWORDS,
+    number_as_name, script_name, script_name_len, script_name_start, skip_what_script_skips,
+    SCRIPT_KEYWORDS,
 };
 use crate::lexer::LexMode;
 use crate::parser::Parser;
@@ -23,9 +24,11 @@ pub(super) fn block(p: &mut Parser) {
 
 /// The regions and `INCLUDE`s inside `MEMORY { }`, up to `}`, the end of
 /// the input or a command that cannot appear there. As in GNU ld, one comma
-/// may follow each of them.
+/// may separate two of them (a trailing comma before `}` is a syntax error;
+/// at `EOF`, as in an `INCLUDE`d fragment, it is allowed).
 pub(super) fn items(p: &mut Parser) {
     let mut after_item = false;
+    let mut trailing_comma = None;
     loop {
         let before = p.progress();
         if skip_what_script_skips(p) {
@@ -33,29 +36,47 @@ pub(super) fn items(p: &mut Parser) {
             continue;
         }
         after_item = match p.current() {
-            R_CURLY | EOF => break,
+            R_CURLY => {
+                if let Some(range) = trailing_comma {
+                    p.error_at_range("expected a memory region", range);
+                }
+                break;
+            }
+            EOF => break,
             COMMA if after_item => {
+                let start = p.position();
                 p.bump(COMMA);
+                trailing_comma = p.range_since(start);
                 false
             }
             IDENT if p.at_kw("INCLUDE") && !matches!(p.nth(1), COLON | L_PAREN) => {
+                trailing_comma = None;
                 include_cmd(p, LexMode::Script);
                 true
             }
             IDENT if p.nth(1) == COLON || !at_command_start(p) => {
+                trailing_comma = None;
                 region(p);
                 true
             }
-            STRING => {
+            STRING | SLASH => {
+                trailing_comma = None;
+                region(p);
+                true
+            }
+            TILDE if script_name_start(p).is_some() => {
+                trailing_comma = None;
                 region(p);
                 true
             }
             NUMBER if number_as_name(p) => {
+                trailing_comma = None;
                 region(p);
                 true
             }
             IDENT => break,
             _ => {
+                trailing_comma = None;
                 p.err_and_bump("expected a memory region");
                 false
             }
@@ -101,27 +122,43 @@ fn region(p: &mut Parser) {
     m.complete(p, MEMORY_REGION);
 }
 
-/// `(rwx!...)`: the letters may lex as identifiers and `!` tokens.
+/// `(rwx!...)`: the letters may lex as identifiers and `!` tokens. Each `!`
+/// must precede at least one attribute letter (`(!)`, `(r!)`, `(r!!x)` are
+/// syntax errors in GNU ld).
 fn attrs(p: &mut Parser) {
     let m = p.start();
     p.bump(L_PAREN);
     let mut any = false;
+    let mut after_bang = false;
     loop {
         if skip_what_script_skips(p) {
             continue;
         }
         match p.current() {
             R_PAREN | EOF | R_CURLY | L_CURLY | SEMICOLON | COLON => break,
-            BANG => p.bump(BANG),
+            BANG => {
+                if after_bang {
+                    p.err_and_bump("expected a memory attribute after `!`");
+                } else {
+                    p.bump(BANG);
+                    after_bang = true;
+                }
+            }
             IDENT if p.current_text().chars().all(|c| ATTR_LETTERS.contains(c)) => {
                 p.bump(IDENT);
+                after_bang = false;
             }
-            _ => p.err_and_bump("invalid memory attribute"),
+            _ => {
+                p.err_and_bump("invalid memory attribute");
+                after_bang = false;
+            }
         }
         any = true;
     }
     if !any {
         p.error("expected memory attributes");
+    } else if after_bang {
+        p.error("expected a memory attribute after `!`");
     }
     p.expect(R_PAREN);
     m.complete(p, MEMORY_ATTRS);

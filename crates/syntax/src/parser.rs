@@ -23,15 +23,17 @@ pub(crate) enum Event {
     /// Opens a node; `kind` is filled in when its [`Marker`] is completed.
     Start {
         kind: Option<SyntaxKind>,
-        /// Index of the `Start` event of a node that wraps this one; see
-        /// [`CompletedMarker::precede`].
-        forward_parent: Option<usize>,
+        /// Index of the `Start` event of a node that wraps this one, or `0`
+        /// when none (event `0` is always the root `SCRIPT` and never a
+        /// forward parent); see [`CompletedMarker::precede`].
+        forward_parent: u32,
     },
     Finish,
     /// Consumes the next non-trivia token.
     Token,
-    Error(SyntaxError),
 }
+
+const _: () = assert!(std::mem::size_of::<Event>() <= 8);
 
 /// Lookahead steps without consuming a token (or leaving a level open
 /// since the last one; see [`Parser::leave`]) before the parser is
@@ -45,7 +47,7 @@ const STEP_LIMIT: u32 = 10_000;
 /// parentheses, but past this limit one error is reported, so that the
 /// stack the parser and the features need stays bounded (about 4 MiB here
 /// in a debug build, well within `analysis::ANALYSIS_STACK_SIZE`).
-const MAX_DEPTH: u32 = 5_000;
+pub(crate) const MAX_DEPTH: u32 = 5_000;
 
 /// A non-trivia token, with the modes the lexer goes on in after it.
 #[derive(Clone, Copy)]
@@ -225,8 +227,8 @@ pub(crate) struct Parser<'t> {
     /// Whether the parser is in a section body; see
     /// [`Parser::section_body`].
     in_section_body: bool,
-    /// The error reported last; see [`Parser::push_error`].
-    last_error: Option<SyntaxError>,
+    /// Syntax errors reported during parsing; see [`Parser::push_error`].
+    errors: Vec<SyntaxError>,
     /// See [`Parser::note_assignment_read_as_files`].
     assignments_read_as_files: Vec<TextRange>,
 }
@@ -263,7 +265,7 @@ impl<'t> Parser<'t> {
             script_name: None,
             script_call: None,
             in_section_body: false,
-            last_error: None,
+            errors: Vec::new(),
             assignments_read_as_files: Vec::new(),
         }
     }
@@ -492,12 +494,17 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// The events of the parse, every token of the text, and the ranges
-    /// given to [`Parser::note_assignment_read_as_files`].
-    pub(crate) fn finish(self) -> (Vec<Event>, Vec<Token>, Vec<TextRange>) {
+    /// The events of the parse, every token of the text, the parser errors,
+    /// and the ranges given to [`Parser::note_assignment_read_as_files`].
+    pub(crate) fn finish(self) -> (Vec<Event>, Vec<Token>, Vec<SyntaxError>, Vec<TextRange>) {
         let mut lexer = self.lexer.into_inner();
         while lexer.lex_next() {}
-        (self.events, lexer.all, self.assignments_read_as_files)
+        (
+            self.events,
+            lexer.all,
+            self.errors,
+            self.assignments_read_as_files,
+        )
     }
 
     /// The number of tokens consumed so far.
@@ -601,8 +608,6 @@ impl<'t> Parser<'t> {
         self.nth_joined(0)
     }
 
-    /// Whether the `n`-th token ahead directly follows the token before it,
-    /// with no whitespace or comment in between.
     /// How many tokens from the `n`-th ahead on are of `kinds`, each
     /// written right after the token before it: the rest of a name whose
     /// tokens are glued. A scan that only goes forward ends, however long
@@ -615,6 +620,22 @@ impl<'t> Parser<'t> {
             .token(self.pos + n + len)
             .is_some_and(|(kind, _)| kinds.contains(&kind))
             && self.nth_joined(n + len)
+        {
+            len += 1;
+        }
+        len
+    }
+
+    /// How many consecutive tokens from the `n`-th ahead on have kind
+    /// `kind`, up to `limit`. Counts as one step of lookahead (see
+    /// [`STEP_LIMIT`]).
+    pub(crate) fn kind_run(&self, n: usize, kind: SyntaxKind, limit: usize) -> usize {
+        self.nth(n);
+        let mut len = 0;
+        while len < limit
+            && self
+                .token(self.pos + n + len)
+                .is_some_and(|(k, _)| k == kind)
         {
             len += 1;
         }
@@ -832,15 +853,17 @@ impl<'t> Parser<'t> {
     /// left unclosed before the same token each miss their `}` there, and
     /// one report is enough.
     fn push_error(&mut self, message: &str, range: TextRange) {
-        let error = SyntaxError {
-            message: message.to_string(),
-            range,
-        };
-        if self.last_error.as_ref() == Some(&error) {
+        if self
+            .errors
+            .last()
+            .is_some_and(|last| last.range == range && last.message == message)
+        {
             return;
         }
-        self.last_error = Some(error.clone());
-        self.events.push(Event::Error(error));
+        self.errors.push(SyntaxError {
+            message: message.to_string(),
+            range,
+        });
     }
 
     /// Opens a node at the current position; see [`Marker::complete`].
@@ -848,7 +871,7 @@ impl<'t> Parser<'t> {
         let pos = self.events.len();
         self.events.push(Event::Start {
             kind: None,
-            forward_parent: None,
+            forward_parent: 0,
         });
         Marker { pos }
     }
@@ -896,7 +919,6 @@ impl Marker {
 }
 
 /// A node that has been closed; it can still gain a parent.
-#[derive(Clone, Copy)]
 pub(crate) struct CompletedMarker {
     pos: usize,
 }
@@ -908,7 +930,11 @@ impl CompletedMarker {
     pub(crate) fn precede(self, p: &mut Parser) -> Marker {
         let new = p.start();
         if let Event::Start { forward_parent, .. } = &mut p.events[self.pos] {
-            *forward_parent = Some(new.pos);
+            debug_assert_eq!(
+                *forward_parent, 0,
+                "CompletedMarker::precede called more than once"
+            );
+            *forward_parent = u32::try_from(new.pos).expect("event count fits in u32");
         }
         new
     }
@@ -938,14 +964,19 @@ pub(crate) struct Built {
 /// Replays `events` over all of `tokens` (trivia included) into a lossless
 /// green tree. Trivia before a node is attached to its parent. Unterminated
 /// comments and strings are reported here, once per token.
-pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Built {
+pub(crate) fn build_tree(
+    text: &str,
+    tokens: &[Token],
+    events: Vec<Event>,
+    errors: Vec<SyntaxError>,
+) -> Built {
     let mut sink = Sink {
         text,
         tokens,
         pos: 0,
         offset: TextSize::from(0),
         builder: GreenBuilder::new(),
-        errors: Vec::new(),
+        errors,
         invalid_chars: Vec::new(),
     };
     let mut depth = 0usize;
@@ -958,7 +989,7 @@ pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Bu
             &mut events[i],
             Event::Start {
                 kind: None,
-                forward_parent: None,
+                forward_parent: 0,
             },
         );
         match event {
@@ -971,7 +1002,8 @@ pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Bu
                 kinds.clear();
                 kinds.extend(kind);
                 let mut next = forward_parent;
-                while let Some(j) = next {
+                while next != 0 {
+                    let j = next as usize;
                     let Event::Start {
                         kind,
                         forward_parent,
@@ -979,7 +1011,7 @@ pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Bu
                         &mut events[j],
                         Event::Start {
                             kind: None,
-                            forward_parent: None,
+                            forward_parent: 0,
                         },
                     )
                     else {
@@ -1011,7 +1043,6 @@ pub(crate) fn build_tree(text: &str, tokens: &[Token], events: Vec<Event>) -> Bu
                 sink.eat_trivia();
                 sink.token();
             }
-            Event::Error(error) => sink.errors.push(error),
         }
     }
     let mut errors = sink.errors;

@@ -1,7 +1,7 @@
 //! Expressions, parsed with a Pratt parser. Precedence follows C, as in GNU ld.
 
 use crate::lexer::LexMode;
-use crate::parser::{CompletedMarker, Parser};
+use crate::parser::{CompletedMarker, Parser, MAX_DEPTH};
 use crate::SyntaxKind::{self, *};
 
 /// Parses an expression, reporting "expected an expression" if none starts
@@ -48,9 +48,15 @@ pub(crate) fn segment_type(p: &mut Parser) {
 }
 
 /// How many pairs of parentheses are around the name here, if the
-/// expression here is a name alone: one that no operator follows.
+/// expression here is a name alone: one that no operator follows. Capped at
+/// [`MAX_DEPTH`] so deeply nested input falls through to [`expr_bp`] without
+/// tripping `STEP_LIMIT` or forcing unbounded lookahead.
 fn parens_around_a_name(p: &Parser) -> Option<usize> {
-    let parens = (0..).take_while(|&n| p.nth(n) == L_PAREN).count();
+    let limit = MAX_DEPTH as usize;
+    let parens = p.kind_run(0, L_PAREN, limit + 1);
+    if parens > limit {
+        return None;
+    }
     let mut n = parens;
     match p.nth(n) {
         STRING => n += 1,
@@ -60,12 +66,10 @@ fn parens_around_a_name(p: &Parser) -> Option<usize> {
         }
         _ => return None,
     }
-    for _ in 0..parens {
-        if p.nth(n) != R_PAREN {
-            return None;
-        }
-        n += 1;
+    if parens > 0 && p.kind_run(n, R_PAREN, parens) < parens {
+        return None;
     }
+    n += parens;
     (!infix_at(p, n) && p.nth(n) != QUESTION).then_some(parens)
 }
 
@@ -262,17 +266,22 @@ pub(crate) fn expression_keyword_as_name(p: &mut Parser) {
     }
 }
 
-/// Whether `/DISCARD/` is here, lexed as [`LexMode::Expression`] lexes
-/// it, which GNU ld's EXPRESSION state reads as a name of its own: not
-/// glued to more of a name, as in `/DISCARD/x`.
-fn at_discard_name(p: &Parser) -> bool {
+/// Whether `/DISCARD/` starts here as a token of GNU ld's EXPRESSION state
+/// (whether or not another name token follows it, as in `EXTERN(/DISCARD/x)`).
+pub(super) fn at_discard_token(p: &Parser) -> bool {
     p.at(SLASH)
         && p.nth(1) == IDENT
         && p.nth_text(1) == "DISCARD"
         && p.nth_joined(1)
         && p.nth(2) == SLASH
         && p.nth_joined(2)
-        && !(p.nth_joined(3) && EXPRESSION_NAME_TOKENS.contains(&p.nth(3)))
+}
+
+/// Whether `/DISCARD/` is here, lexed as [`LexMode::Expression`] lexes
+/// it, which GNU ld's EXPRESSION state reads as a name of its own: not
+/// glued to more of a name, as in `/DISCARD/x`.
+fn at_discard_name(p: &Parser) -> bool {
+    at_discard_token(p) && !(p.nth_joined(3) && EXPRESSION_NAME_TOKENS.contains(&p.nth(3)))
 }
 
 /// Binding power of a binary operator; higher binds tighter. All of them
@@ -332,7 +341,7 @@ pub(super) fn skip_too_deep(p: &mut Parser) {
 }
 
 fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
-    let mut lhs = binary(p, min_bp.max(1))?;
+    let mut lhs = Some(binary(p, min_bp.max(1))?);
     if min_bp == 0 {
         // A right-associative `?:` chain is parsed in a loop, with the
         // enclosing ternaries completed last, so that its length costs no
@@ -346,7 +355,7 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
                 skip_too_deep(p);
                 break;
             }
-            let m = lhs.precede(p);
+            let m = lhs.take().expect("lhs present").precede(p);
             p.bump(QUESTION);
             expr_bp_inner(p, 0);
             let has_else = p.expect(COLON);
@@ -355,16 +364,16 @@ fn expr_bp_inner(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
                 break;
             }
             match binary(p, 1) {
-                Some(next) => lhs = next,
+                Some(next) => lhs = Some(next),
                 None => break,
             }
         }
         while let Some(m) = open.pop() {
-            lhs = m.complete(p, TERNARY_EXPR);
+            lhs = Some(m.complete(p, TERNARY_EXPR));
             p.leave();
         }
     }
-    Some(lhs)
+    lhs
 }
 
 /// Binary operators binding at least as tightly as `min_bp`. A run of
@@ -390,13 +399,7 @@ fn binary(p: &mut Parser, min_bp: u8) -> Option<CompletedMarker> {
 /// reads `/DISCARD/` as one token even in an expression, which it ends, as
 /// in `=0x90 /DISCARD/ : { ... }` after the fill pattern of a section.
 fn infix_here(p: &Parser) -> Option<u8> {
-    let discard = p.at(SLASH)
-        && p.nth(1) == IDENT
-        && p.nth_text(1) == "DISCARD"
-        && p.nth_joined(1)
-        && p.nth(2) == SLASH
-        && p.nth_joined(2);
-    if discard {
+    if at_discard_token(p) {
         return None;
     }
     infix_bp(p.current())
@@ -536,28 +539,29 @@ fn call_expr(p: &mut Parser) -> CompletedMarker {
     let script_name_arg = SCRIPT_NAME_FUNCTIONS.contains(&p.current_text()) || p.at_script_call();
     p.bump(IDENT);
     let args = p.start();
-    p.bump(L_PAREN);
-    if !p.at(R_PAREN) {
-        p.parenthesized(|p| {
-            let mut index = 0;
-            loop {
-                if assert && index == 1 {
-                    assert_message(p);
-                } else if script_name_arg && index == 0 {
-                    script_name_arg_ref(p, segment);
-                } else if expression_name_arg && index == 0 {
-                    expression_name_arg_ref(p);
-                } else {
-                    expr(p);
+    if p.expect(L_PAREN) {
+        if !p.at(R_PAREN) {
+            p.parenthesized(|p| {
+                let mut index = 0;
+                loop {
+                    if assert && index == 1 {
+                        assert_message(p);
+                    } else if script_name_arg && index == 0 {
+                        script_name_arg_ref(p, segment);
+                    } else if expression_name_arg && index == 0 {
+                        expression_name_arg_ref(p);
+                    } else {
+                        expr(p);
+                    }
+                    if !p.eat(COMMA) {
+                        break;
+                    }
+                    index += 1;
                 }
-                if !p.eat(COMMA) {
-                    break;
-                }
-                index += 1;
-            }
-        });
+            });
+        }
+        p.expect(R_PAREN);
     }
-    p.expect(R_PAREN);
     args.complete(p, ARG_LIST);
     m.complete(p, CALL_EXPR)
 }
@@ -572,7 +576,7 @@ mod tests {
         let mut p = Parser::new(text);
         expr(&mut p);
         assert_eq!(p.lex_mode(), LexMode::Script, "{text:?}");
-        let (_, tokens, _) = p.finish();
+        let (_, tokens, _, _) = p.finish();
         tokens.iter().map(|t| t.kind).collect()
     }
 

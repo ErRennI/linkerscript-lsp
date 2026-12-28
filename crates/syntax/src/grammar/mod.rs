@@ -484,6 +484,21 @@ pub(crate) fn is_top_level_keyword(word: &str) -> bool {
     TOP_LEVEL.iter().any(|&(kw, _)| kw == word)
 }
 
+/// Whether `word` is a keyword in GNU ld's `SCRIPT` lexer state.
+pub(crate) fn is_script_keyword(word: &str) -> bool {
+    SCRIPT_KEYWORDS.binary_search(&word).is_ok()
+}
+
+/// Whether `word` is a keyword in GNU ld's `EXPRESSION` lexer state.
+pub(crate) fn is_expression_keyword(word: &str) -> bool {
+    EXPRESSION_KEYWORDS.binary_search(&word).is_ok()
+}
+
+/// Whether `word` is a keyword in GNU ld's `WILD` lexer state.
+pub(crate) fn is_wild_keyword(word: &str) -> bool {
+    WILD_KEYWORDS.binary_search(&word).is_ok()
+}
+
 fn top_level_cmd(p: &Parser) -> Option<Cmd> {
     if !p.at(IDENT) {
         return None;
@@ -619,7 +634,7 @@ pub(crate) enum Assignment {
 /// `$` or `\` (an identifier), with `/` (alone too), or with `~` with more
 /// of the name after it (`~` alone is an operator there). So `/ = 1;` and
 /// `~x = 1;` are assignments for ld.
-fn script_name_start(p: &Parser) -> Option<usize> {
+pub(crate) fn script_name_start(p: &Parser) -> Option<usize> {
     match p.current() {
         STRING => Some(1),
         IDENT | SLASH => Some(ld_script_name_len(p, 0)),
@@ -938,6 +953,13 @@ fn arg_list(p: &mut Parser, keyword: &str, state: LexMode) {
         } else if number_as_name(p) {
             check.failed = true;
             p.bump(NUMBER);
+        } else if state == LexMode::Expression && expr::at_discard_token(p) {
+            check.name(p);
+            let name_m = p.start();
+            for _ in 0..3 {
+                p.bump_any();
+            }
+            name_m.complete(p, NAME);
         } else if at_state_name_start(p, state) {
             check.name(p);
             if state == LexMode::Expression {
@@ -1146,7 +1168,9 @@ fn assert_cmd(p: &mut Parser) {
 }
 
 /// `sym op expr` as an `ASSIGNMENT`, or `PROVIDE(sym = expr)` (likewise
-/// `PROVIDE_HIDDEN`, `HIDDEN`) as a `PROVIDE` around one; ended by `;` or `,`.
+/// `PROVIDE_HIDDEN`, `HIDDEN`) as a `PROVIDE` around one; ended by `;` or `,`
+/// (except `PROVIDE`/`PROVIDE_HIDDEN`/`HIDDEN` inside section bodies, where
+/// GNU ld requires `;`).
 /// GNU ld reads the target in its state `target`: [`LexMode::Script`] in
 /// commands and directly in `SECTIONS`, [`LexMode::Wild`] in section
 /// bodies. The text is lexed in [`LexMode::Script`] before and after.
@@ -1170,7 +1194,8 @@ fn assignment_stmt(p: &mut Parser, target: LexMode) {
         assignment(p, false, target);
         ASSIGNMENT
     };
-    if !p.eat(SEMICOLON) && !p.eat(COMMA) {
+    let comma_allowed = !(kind == PROVIDE && target == LexMode::Wild);
+    if !p.eat(SEMICOLON) && !(comma_allowed && p.eat(COMMA)) {
         p.error("expected `;`");
     }
     m.complete(p, kind);

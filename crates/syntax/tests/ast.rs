@@ -300,3 +300,128 @@ fn glob_section_patterns() {
         ]
     );
 }
+
+#[test]
+fn ternary_missing_branch_does_not_shift_operands() {
+    let p = parse("x = 1 ? : 1 / 0;");
+    let t = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::TernaryExpr::cast)
+        .unwrap();
+    assert!(matches!(t.condition(), Some(Expr::Literal(ref l)) if l.text() == "1"));
+    assert!(t.then_branch().is_none());
+    assert!(matches!(t.else_branch(), Some(Expr::Bin(_))));
+
+    let p = parse("x = 1 ? 2 : ;");
+    let t = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::TernaryExpr::cast)
+        .unwrap();
+    assert!(matches!(t.condition(), Some(Expr::Literal(ref l)) if l.text() == "1"));
+    assert!(matches!(t.then_branch(), Some(Expr::Literal(ref l)) if l.text() == "2"));
+    assert!(t.else_branch().is_none());
+
+    let p = parse("x = 1 ? 2;");
+    let t = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::TernaryExpr::cast)
+        .unwrap();
+    assert!(matches!(t.condition(), Some(Expr::Literal(ref l)) if l.text() == "1"));
+    assert!(matches!(t.then_branch(), Some(Expr::Literal(ref l)) if l.text() == "2"));
+    assert!(t.else_branch().is_none());
+}
+
+#[test]
+fn region_alias_missing_arg_does_not_shift() {
+    let p = parse("REGION_ALIAS(, ROM)");
+    let r = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::RegionAlias::cast)
+        .unwrap();
+    assert!(r.alias().is_none());
+    assert_eq!(r.region().unwrap().text(), "ROM");
+
+    let p = parse("REGION_ALIAS(TEXT , )");
+    let r = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::RegionAlias::cast)
+        .unwrap();
+    assert_eq!(r.alias().unwrap().text(), "TEXT");
+    assert!(r.region().is_none());
+
+    let p = parse("REGION_ALIAS(\"TEXT\", )");
+    let r = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::RegionAlias::cast)
+        .unwrap();
+    assert_eq!(r.alias().unwrap().text(), "TEXT");
+    assert!(r.region().is_none());
+
+    let p = parse("REGION_ALIAS(TEXT)");
+    let r = p
+        .syntax_node()
+        .descendants()
+        .find_map(syntax::ast::RegionAlias::cast)
+        .unwrap();
+    assert_eq!(r.alias().unwrap().text(), "TEXT");
+    assert!(r.region().is_none());
+}
+
+#[test]
+fn hidden_is_not_provide() {
+    let s = script("PROVIDE(a = 1); PROVIDE_HIDDEN(b = 2); HIDDEN(c = 3); d = 4;");
+    let items: Vec<_> = s.items().collect();
+    let Item::Provide(p) = &items[0] else {
+        panic!()
+    };
+    let a = p.assignment().unwrap();
+    assert!(a.is_provide() && !a.is_hidden());
+
+    let Item::Provide(p) = &items[1] else {
+        panic!()
+    };
+    let b = p.assignment().unwrap();
+    assert!(b.is_provide() && b.is_hidden());
+
+    let Item::Provide(p) = &items[2] else {
+        panic!()
+    };
+    let c = p.assignment().unwrap();
+    assert!(!c.is_provide() && c.is_hidden());
+
+    let Item::Assignment(d) = &items[3] else {
+        panic!()
+    };
+    assert!(!d.is_provide() && !d.is_hidden());
+}
+
+#[test]
+fn script_block_accessors_cover_scripts_and_fragments() {
+    let mem = syntax::parse_fragment(
+        "FLASH (rx) : o = 0, l = 1K\nRAM (rw) : o = 1K, l = 1K\n",
+        syntax::FragmentKind::MemoryBody,
+    );
+    let s = Script::cast(mem.syntax_node()).unwrap();
+    let names: Vec<_> = s
+        .memory_regions()
+        .map(|r| r.name().unwrap().text())
+        .collect();
+    assert_eq!(names, ["FLASH", "RAM"]);
+
+    let secs = syntax::parse_fragment(
+        ".text : { *(.text) }\n.data : { *(.data) }\n",
+        syntax::FragmentKind::SectionsBody,
+    );
+    let s = Script::cast(secs.syntax_node()).unwrap();
+    let names: Vec<_> = s
+        .output_sections()
+        .map(|o| o.name().unwrap().text())
+        .collect();
+    assert_eq!(names, [".text", ".data"]);
+}

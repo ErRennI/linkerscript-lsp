@@ -45,7 +45,7 @@ fn parse_pathological(c: &mut Criterion) {
         ("ternary_chain_2000", perf_inputs::ternary_chain(2_000)),
         ("plus_chain_5000", perf_inputs::plus_chain(5_000)),
     ];
-    let mut group = c.benchmark_group("pathological");
+    let mut group = c.benchmark_group("syntax/pathological");
     for (name, text) in &inputs {
         assert!(syntax::parse(text).errors().is_empty(), "{name}");
         group.bench_function(*name, |b| b.iter(|| syntax::parse(black_box(text))));

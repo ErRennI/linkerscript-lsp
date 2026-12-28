@@ -4,8 +4,8 @@
 use super::{
     assert_cmd, assignment_at, assignment_stmt, at_command_start, expr, glued_name_error,
     include_cmd, keyword_as_name, ld_script_name_len, paren_command, script_assignment_at,
-    skip_what_script_skips, token_after_script_skipped, top_level_cmd, Assignment, Cmd, ASSIGN_OPS,
-    LD_SCRIPT_NAME_TOKENS, SCRIPT_KEYWORDS, WILD_KEYWORDS,
+    script_name_start, skip_what_script_skips, token_after_script_skipped, top_level_cmd,
+    Assignment, Cmd, ASSIGN_OPS, LD_SCRIPT_NAME_TOKENS, SCRIPT_KEYWORDS, WILD_KEYWORDS,
 };
 use crate::lexer::{is_wild_char, starts_no_wild_token, wild_name_len, LexMode};
 use crate::parser::Parser;
@@ -59,8 +59,21 @@ const KEEP_RECOVERY: &[SyntaxKind] = &[
     R_PAREN,
 ];
 
-/// Tokens that start an output section name.
+/// Tokens that unconditionally start an output section name (used as a
+/// recovery stop set; `~` also starts a section name when glued to more
+/// tokens — see [`at_section_name_start`]).
 const SECTION_NAME_START: &[SyntaxKind] = &[IDENT, STRING, SLASH];
+
+/// Whether an output or overlay section name can start here: an identifier,
+/// a string, `/`, or `~` glued to more of the name (`~` alone is an operator
+/// in GNU ld's SCRIPT state).
+fn at_section_name_start(p: &Parser) -> bool {
+    match p.current() {
+        IDENT | STRING | SLASH => true,
+        TILDE => p.nth_joined(1) && LD_SCRIPT_NAME_TOKENS.contains(&p.nth(1)),
+        _ => false,
+    }
+}
 
 /// Tokens that continue an output section name written without spaces, as
 /// in `.note.gnu.build-id`, `/DISCARD/` and `.x+y`, which GNU ld reads as
@@ -147,7 +160,7 @@ pub(super) fn item(p: &mut Parser) -> bool {
     if at_command_start(p) {
         return false;
     }
-    if p.at_any(SECTION_NAME_START) {
+    if at_section_name_start(p) {
         output_section(p);
     } else {
         p.err_recover(
@@ -232,6 +245,14 @@ fn at_output_section_start(p: &Parser) -> bool {
     let n = match p.current() {
         STRING => 1,
         IDENT | SLASH => section_name_len(p, 0),
+        TILDE => {
+            let len = section_name_len(p, 0);
+            if len > 1 {
+                len
+            } else {
+                return false;
+            }
+        }
         _ => return false,
     };
     match p.nth(n) {
@@ -274,6 +295,14 @@ fn section_header_at(p: &Parser, start: usize) -> bool {
         + match p.nth(start) {
             STRING => 1,
             IDENT | SLASH => section_name_len(p, start),
+            TILDE => {
+                let len = section_name_len(p, start);
+                if len > 1 {
+                    len
+                } else {
+                    return false;
+                }
+            }
             _ => return false,
         };
     // The address and type, up to `:`.
@@ -335,7 +364,8 @@ pub(crate) fn section_header_after(p: &Parser, from: usize, in_expr: bool) -> bo
             kind if depth == 0
                 && (kind == IDENT
                     || kind == STRING
-                    || (kind == SLASH && (!in_expr || at_discard(p, n))))
+                    || (kind == SLASH && (!in_expr || at_discard(p, n)))
+                    || (kind == TILDE && !in_expr && section_name_len(p, n) > 1))
                 && ((n == from && !in_expr) || OPERAND_ENDS.contains(&p.nth(n - 1)))
                 && section_header_at(p, n) =>
             {
@@ -484,7 +514,7 @@ fn output_section(p: &mut Parser) {
     // GNU ld reads the token after the name in its SCRIPT state, and the
     // address in its EXPRESSION state.
     skip_what_script_skips(p);
-    if p.at_kw("BIND") && p.nth(1) == L_PAREN {
+    if p.at_kw("BIND") && p.nth(1) == L_PAREN && !p.nth_rest(0)[4..].starts_with("/*") {
         bind_address(p);
     } else if !at_section_type(p, 0) && !p.at(COLON) && (at_expr_start(p) || at_slash_name(p)) {
         address_glued_to_colon(p);
@@ -495,7 +525,7 @@ fn output_section(p: &mut Parser) {
         section_type(p);
     }
     let has_colon = p.expect(COLON);
-    while section_attribute(p) {}
+    section_attributes(p, false);
     if p.at(L_CURLY) {
         body(p);
     } else if has_colon {
@@ -515,10 +545,7 @@ fn section_name(p: &mut Parser, overlay: bool) {
     let m = p.start();
     keyword_as_name(p, |p| ld_script_name_len(p, 0), SCRIPT_KEYWORDS);
     if !p.eat(STRING) {
-        let mut short = 1;
-        while SECTION_NAME_TOKENS.contains(&p.nth(short)) && p.nth_joined(short) {
-            short += 1;
-        }
+        let short = 1 + p.joined_run(1, SECTION_NAME_TOKENS);
         let ld = ld_script_name_len(p, 0).max(short);
         let len = if ld > short && !overlay && !section_header_follows(p, ld) {
             glued_name_error(p, ld, short, "the output section");
@@ -773,26 +800,74 @@ fn type_assignment(p: &mut Parser) {
     }
 }
 
-/// `AT(lma)`, `ALIGN(n)`, `ALIGN_WITH_INPUT`, `SUBALIGN(n)` or a constraint
-/// such as `ONLY_IF_RO` after an output section's `:`. Returns `false` if
-/// none is here.
-fn section_attribute(p: &mut Parser) -> bool {
-    if !p.at(IDENT) {
-        return false;
+/// Attributes after `:` on an output section or `OVERLAY`.
+///
+/// For an output section, GNU ld takes `AT(lma)`, `ALIGN(n)`,
+/// `ALIGN_WITH_INPUT`, `SUBALIGN(n)` and a constraint (`ONLY_IF_RO`,
+/// `ONLY_IF_RW` or `SPECIAL`) in this order, each at most once. For an
+/// `OVERLAY`, it takes `NOCROSSREFS`, `AT(lma)` and `SUBALIGN(n)` in this
+/// order, each at most once. Out-of-order, repeated or disallowed
+/// attributes are reported and still parsed for recovery.
+fn section_attributes(p: &mut Parser, overlay: bool) {
+    enum Attr {
+        NoCrossRefs,
+        Paren(SyntaxKind, u8, &'static str, bool),
+        Word(SyntaxKind, u8, &'static str, bool),
     }
-    let paren_kind = match p.current_text() {
-        "AT" => Some(AT_LMA),
-        "ALIGN" => Some(ALIGN_SPEC),
-        "SUBALIGN" => Some(SUBALIGN_SPEC),
-        _ => None,
-    };
-    match paren_kind {
-        Some(kind) if p.nth(1) == L_PAREN => keyword_expr(p, kind),
-        _ if p.at_kw("ALIGN_WITH_INPUT") => keyword(p, ALIGN_WITH_INPUT),
-        _ if CONSTRAINTS.contains(&p.current_text()) => keyword(p, SECTION_CONSTRAINT),
-        _ => return false,
+    let mut stage = 0u8;
+    let mut reported = false;
+    loop {
+        if !p.at(IDENT) {
+            break;
+        }
+        let kw = p.current_text();
+        let attr = match kw {
+            "NOCROSSREFS" if overlay => Attr::NoCrossRefs,
+            "AT" if p.nth(1) == L_PAREN => Attr::Paren(AT_LMA, 2, "`AT(...)`", true),
+            "ALIGN" if p.nth(1) == L_PAREN => Attr::Paren(ALIGN_SPEC, 3, "`ALIGN(...)`", false),
+            "ALIGN_WITH_INPUT" => Attr::Word(ALIGN_WITH_INPUT, 4, "`ALIGN_WITH_INPUT`", false),
+            "SUBALIGN" if p.nth(1) == L_PAREN => {
+                Attr::Paren(SUBALIGN_SPEC, 5, "`SUBALIGN(...)`", true)
+            }
+            _ if CONSTRAINTS.contains(&kw) => {
+                Attr::Word(SECTION_CONSTRAINT, 6, "a section constraint", false)
+            }
+            _ => break,
+        };
+        let (this_stage, what, allowed) = match attr {
+            Attr::NoCrossRefs => (1, "`NOCROSSREFS`", true),
+            Attr::Paren(_, s, w, a) | Attr::Word(_, s, w, a) => (s, w, a),
+        };
+        if overlay && !allowed {
+            if !reported {
+                reported = true;
+                p.error_at_current(&format!("{what} is not allowed on an `OVERLAY`"));
+            }
+        } else if this_stage <= stage && !reported {
+            reported = true;
+            let message = if overlay {
+                format!(
+                    "{what} is out of place: GNU ld takes `NOCROSSREFS`, `AT(lma)` and \
+                     `SUBALIGN(n)` in this order, each at most once"
+                )
+            } else {
+                format!(
+                    "{what} is out of place: GNU ld takes `AT(lma)`, `ALIGN(n)`, \
+                     `ALIGN_WITH_INPUT`, `SUBALIGN(n)` and a constraint in this order, \
+                     each at most once"
+                )
+            };
+            p.error_at_current(&message);
+        }
+        if !overlay || allowed {
+            stage = stage.max(this_stage);
+        }
+        match attr {
+            Attr::NoCrossRefs => p.bump(IDENT),
+            Attr::Paren(kind, ..) => keyword_expr(p, kind),
+            Attr::Word(kind, ..) => keyword(p, kind),
+        }
     }
-    true
 }
 
 /// `KEYWORD(expr)` as a node of `kind`. The current token must be the
@@ -889,13 +964,13 @@ fn name_ref_after(p: &mut Parser, prefix: usize, kind: SyntaxKind, missing: &str
         p.bump_any();
     }
     skip_what_script_skips(p);
-    let at_name = p.at(STRING) || (p.at(IDENT) && !at_command_start(p));
-    let len = if p.at(STRING) {
-        1
+    let len = if at_command_start(p) {
+        None
     } else {
-        ld_script_name_len(p, 0)
+        script_name_start(p)
     };
-    if at_name && (!at_section_line(p) || section_header_after(p, len, false)) {
+    if let Some(len) = len.filter(|&len| !at_section_line(p) || section_header_after(p, len, false))
+    {
         keyword_as_name(p, |_| len, SCRIPT_KEYWORDS);
         let name = p.start();
         if !p.eat(STRING) {
@@ -1397,28 +1472,66 @@ fn input_section(p: &mut Parser) {
 }
 
 /// `INPUT_SECTION_FLAGS(flag & !flag ...)`, where GNU ld reads each flag in
-/// its WILD state, as a name of patterns.
+/// its WILD state, as a name of patterns. Requires at least one flag, `&`
+/// strictly between flags, and `!` glued directly to a flag name.
 fn section_flags(p: &mut Parser) {
     let m = p.start();
     p.bump(IDENT);
     p.bump(L_PAREN);
+    let mut expect_flag = true;
+    let mut any = false;
+    let mut errored = false;
+    let mut trailing_amp = false;
     loop {
         // A pattern such as `*(.a)` means the list was left unclosed.
         let at_pattern = at_pattern_start(p) && !p.at_any(&[IDENT, NUMBER]);
         if at_pattern || at_list_end(p) {
             break;
         }
-        if p.at(AMP) {
+        let before = p.progress();
+        let at_flag = p.at_any(&[IDENT, NUMBER])
+            || (p.at(BANG) && p.nth_joined(1) && PATTERN_TOKENS.contains(&p.nth(1)));
+        if expect_flag {
+            if at_flag {
+                // A flag is a name of ld's WILD state, as `SHF_ALLOC/*c*/`.
+                p.bump_any();
+                while p.at_any(PATTERN_TOKENS) && p.at_joined() {
+                    p.bump_any();
+                }
+                any = true;
+                expect_flag = false;
+                trailing_amp = false;
+            } else if p.at(BANG) {
+                p.err_and_bump("`!` must be written right before a section flag");
+                errored = true;
+                trailing_amp = false;
+            } else {
+                p.err_and_bump("expected a section flag");
+                errored = true;
+                trailing_amp = false;
+            }
+        } else if p.at(AMP) {
             p.bump(AMP);
-        } else if p.at_any(&[IDENT, NUMBER, BANG]) {
-            // A flag is a name of ld's WILD state, as `SHF_ALLOC/*c*/`.
+            expect_flag = true;
+            trailing_amp = true;
+        } else if at_flag {
+            p.error_at_current("expected `&` between section flags");
             p.bump_any();
             while p.at_any(PATTERN_TOKENS) && p.at_joined() {
                 p.bump_any();
             }
+            errored = true;
+        } else if p.at(BANG) {
+            p.err_and_bump("expected `&` between section flags");
+            errored = true;
         } else {
-            p.err_and_bump("expected a section flag");
+            p.err_and_bump("expected `&` or `)`");
+            errored = true;
         }
+        p.ensure_progress(before);
+    }
+    if (!any && !errored) || trailing_amp {
+        p.error("expected a section flag");
     }
     p.expect(R_PAREN);
     m.complete(p, INPUT_SECTION_FLAGS);
@@ -1625,13 +1738,7 @@ fn overlay(p: &mut Parser) {
         address(p);
     }
     let has_colon = p.expect(COLON);
-    loop {
-        if p.at_kw("NOCROSSREFS") {
-            p.bump(IDENT);
-        } else if !section_attribute(p) {
-            break;
-        }
-    }
+    section_attributes(p, true);
     if p.at(L_CURLY) {
         overlay_sections(p);
     } else if has_colon {
@@ -1655,7 +1762,7 @@ fn overlay_sections(p: &mut Parser) {
             R_CURLY | EOF => break,
             SEMICOLON => p.err_and_bump("expected an overlay section"),
             _ if at_command_start(p) => break,
-            IDENT | STRING | SLASH => overlay_section(p),
+            _ if at_section_name_start(p) => overlay_section(p),
             _ => p.err_recover("expected an overlay section", SECTION_NAME_START),
         }
         p.ensure_progress(before);

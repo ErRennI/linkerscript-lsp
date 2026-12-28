@@ -3018,15 +3018,18 @@ fn every_kind_of_nesting_has_the_same_limit() {
 #[test]
 fn long_glued_names_are_no_loop() {
     // A name of 30 000 tokens written without spaces, as a pattern in a
-    // body and as a symbol in an expression: each is read in one pass, and
-    // the parser makes progress (in debug builds, its check that it is not
-    // stuck counts each such scan as one step).
+    // body, as a symbol in an expression, and as an output section name:
+    // each is read in one pass, and the parser makes progress (in debug
+    // builds, its check that it is not stuck counts each such scan as one
+    // step).
     let pattern = "c?1:".repeat(10_000);
     assert_no_errors(&format!("SECTIONS {{ .t : {{ {pattern}(.t) }} }}"));
     let p = parse_fragment(&format!("{pattern}(.t)"), FragmentKind::OutputSectionBody);
     assert!(p.errors().is_empty(), "{:?}", p.errors());
     let symbol = "a/".repeat(15_000);
     assert_no_errors(&format!("x = ({symbol}b);"));
+    let section = "a-".repeat(5_000);
+    assert_no_errors(&format!("SECTIONS {{ {section}a : {{ }} }}"));
 }
 
 #[test]
@@ -4427,6 +4430,14 @@ const FUZZ_WORDS: &[&str] = &[
     "y/2",
     "a~",
     "y/",
+    "BIND",
+    "BLOCK",
+    "PHDRS",
+    "VERSION",
+    "EXTERN",
+    "SUBALIGN",
+    "ASCIZ",
+    "|",
 ];
 
 /// A fixed xorshift sequence, which keeps random tests deterministic: each
@@ -4980,4 +4991,231 @@ fn version_takes_at_least_one_node() {
     }
     assert_no_errors("VERSION { V1 { }; }");
     assert_no_errors("VERSION { { global: *; }; }");
+}
+
+#[test]
+fn bind_with_glued_comment_does_not_panic() {
+    for text in [
+        "SECTIONS { .text BIND/* c */(0x1000) : { } }",
+        "SECTIONS { .text BIND/**/(0x1000) : { } }",
+    ] {
+        let p = parse(text);
+        assert_eq!(p.syntax_node().text().to_string(), text);
+        assert!(
+            !p.errors().is_empty(),
+            "{text:?} should report a syntax error"
+        );
+    }
+    assert_no_errors("SECTIONS { .text BIND /* c */ (0x1000) : { } }");
+}
+
+#[test]
+fn deep_parens_in_phdrs_segment_type_do_not_hit_step_limit() {
+    on_analysis_stack(|| {
+        let ok = format!(
+            "PHDRS {{ a {}PT_LOAD{}; }}",
+            "(".repeat(4_998),
+            ")".repeat(4_998)
+        );
+        assert_no_errors(&ok);
+
+        let too_deep = format!("PHDRS {{ a {}; }}", "(".repeat(10_000));
+        let p = parse(&too_deep);
+        assert_eq!(p.syntax_node().text().to_string(), too_deep);
+        let depth_errors = p
+            .errors()
+            .iter()
+            .filter(|e| e.message == "nesting is too deep")
+            .count();
+        assert_eq!(depth_errors, 1, "{:?}", p.errors());
+    });
+}
+
+#[test]
+fn output_section_and_overlay_attribute_order_and_uniqueness() {
+    assert_no_errors(
+        "SECTIONS { .t : AT(0) ALIGN(4) ALIGN_WITH_INPUT SUBALIGN(4) ONLY_IF_RO { } }",
+    );
+    assert_no_errors("SECTIONS { OVERLAY : NOCROSSREFS AT(0) SUBALIGN(4) { .a { } } }");
+
+    for bad in [
+        "SECTIONS { .t : ALIGN(4) AT(0) { } }",
+        "SECTIONS { .t : SUBALIGN(4) ALIGN(4) { } }",
+        "SECTIONS { .t : ALIGN_WITH_INPUT ALIGN(4) { } }",
+        "SECTIONS { .t : ONLY_IF_RO SUBALIGN(4) { } }",
+        "SECTIONS { .t : AT(0) AT(4) { } }",
+        "SECTIONS { .t : ALIGN(4) ALIGN(8) { } }",
+        "SECTIONS { .t : ALIGN_WITH_INPUT ALIGN_WITH_INPUT { } }",
+        "SECTIONS { .t : ONLY_IF_RO ONLY_IF_RW { } }",
+        "SECTIONS { OVERLAY : ALIGN(4) { .a { } } }",
+        "SECTIONS { OVERLAY : ALIGN_WITH_INPUT { .a { } } }",
+        "SECTIONS { OVERLAY : ONLY_IF_RO { .a { } } }",
+        "SECTIONS { OVERLAY : SPECIAL { .a { } } }",
+        "SECTIONS { OVERLAY : AT(0) NOCROSSREFS { .a { } } }",
+        "SECTIONS { OVERLAY : SUBALIGN(4) AT(0) { .a { } } }",
+        "SECTIONS { OVERLAY : NOCROSSREFS NOCROSSREFS { .a { } } }",
+        "SECTIONS { OVERLAY : AT(0) AT(4) { .a { } } }",
+    ] {
+        let p = parse(bad);
+        assert_eq!(p.errors().len(), 1, "{bad:?}: {:?}", p.errors());
+    }
+}
+
+#[test]
+fn input_section_flags_strict_grammar() {
+    for good in [
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(!SHF_WRITE) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC & !SHF_WRITE) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC&SHF_EXECINSTR) *(.text) } }",
+    ] {
+        assert_no_errors(good);
+    }
+
+    for bad in [
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS() *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC SHF_EXECINSTR) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC &) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(& SHF_ALLOC) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(SHF_ALLOC & & SHF_WRITE) *(.text) } }",
+        "SECTIONS { .t : { INPUT_SECTION_FLAGS(! SHF_WRITE) *(.text) } }",
+    ] {
+        let p = parse(bad);
+        assert_eq!(p.errors().len(), 1, "{bad:?}: {:?}", p.errors());
+    }
+}
+
+#[test]
+fn slash_and_tilde_names_and_extern_discard() {
+    for good in [
+        "MEMORY { / : o = 0, l = 1K, /ram : o = 1K, l = 1K, ~ram : o = 2K, l = 1K }",
+        "PHDRS { / PT_LOAD; /seg PT_LOAD; ~seg PT_LOAD; }",
+        "SECTIONS { / : { } >/ AT>/ :/ }",
+        "SECTIONS { ~sec : { } >~ram AT>~ram :~seg }",
+        "SECTIONS { OVERLAY : { / { } ~ov { } } >/ram AT>/ram :/seg }",
+        "EXTERN(/DISCARD/)",
+        "EXTERN(/DISCARD/x)",
+        "EXTERN(/DISCARD/, foo)",
+    ] {
+        assert_no_errors(good);
+    }
+
+    for bad in [
+        "MEMORY { ~ : o = 0, l = 1K }",
+        "PHDRS { ~ PT_LOAD; }",
+        "SECTIONS { ~ : { } }",
+        "SECTIONS { OVERLAY : { ~ { } } }",
+        "SECTIONS { .t : { } >~ }",
+        "SECTIONS { .t : { } AT>~ }",
+        "SECTIONS { .t : { } :~ }",
+        "EXTERN(/foo)",
+        "EXTERN(~foo)",
+    ] {
+        let p = parse(bad);
+        assert!(!p.errors().is_empty(), "{bad:?} should error");
+    }
+}
+
+#[test]
+fn phdrs_segment_type_ternary_and_tilde() {
+    assert_no_errors("PHDRS { a x ? 1 : 2; }");
+    assert_no_errors("PHDRS { a x~y; }");
+    assert!(!parse("PHDRS { a x ~y; }").errors().is_empty());
+}
+
+#[test]
+fn memory_trailing_comma_bang_attrs_and_provide_body_comma() {
+    let p = parse("MEMORY { R : o = 0, l = 1K, }");
+    assert_eq!(p.errors().len(), 1, "{:?}", p.errors());
+
+    let frag = parse_fragment("R : o = 0, l = 1K,", FragmentKind::MemoryBody);
+    assert!(frag.errors().is_empty(), "{:?}", frag.errors());
+
+    for good in [
+        "MEMORY { R (!r) : o = 0, l = 1K }",
+        "MEMORY { R (! r) : o = 0, l = 1K }",
+        "MEMORY { R (!r!x) : o = 0, l = 1K }",
+        "MEMORY { R (r!w!x) : o = 0, l = 1K }",
+    ] {
+        assert_no_errors(good);
+    }
+
+    for bad in [
+        "MEMORY { R (!) : o = 0, l = 1K }",
+        "MEMORY { R (r!) : o = 0, l = 1K }",
+        "MEMORY { R (r!!x) : o = 0, l = 1K }",
+    ] {
+        let p = parse(bad);
+        assert_eq!(p.errors().len(), 1, "{bad:?}: {:?}", p.errors());
+    }
+
+    for bad in [
+        "SECTIONS { .t : { PROVIDE(x = 1), } }",
+        "SECTIONS { .t : { PROVIDE_HIDDEN(x = 1), } }",
+        "SECTIONS { .t : { HIDDEN(x = 1), } }",
+    ] {
+        let p = parse(bad);
+        assert!(!p.errors().is_empty(), "{bad:?} should error");
+    }
+
+    for good in [
+        "PROVIDE(x = 1),",
+        "SECTIONS { PROVIDE(x = 1), }",
+        "SECTIONS { .t : { x = 1, } }",
+        "SECTIONS { .t : { PROVIDE(x = 1); } }",
+    ] {
+        assert_no_errors(good);
+    }
+}
+
+#[test]
+fn version_grammar_fidelity() {
+    for good in [
+        "VERSION { V1 { global: a::b; a::::b; a::; *::a; \"a+b\"; }; }",
+        "VERSION { V1 { global::a; local::b; extern; }; }",
+        "VERSION { V1 { extern \"C++\" { extern \"C\" { a; }; }; }; }",
+        "VERSION { V1 { global: a+; b~; }; }",
+    ] {
+        assert_no_errors(good);
+    }
+
+    for bad in [
+        "VERSION { V1 { extern { a; }; }; }",
+        "VERSION { V1 { extern \"C++\" { global: a; }; }; }",
+        "VERSION { V1 { extern \"C++\" { local: a; }; }; }",
+        "VERSION { V1 { extern \"C++\" { }; }; }",
+        "VERSION { V1 { global: }; }",
+        "VERSION { V1 { local: }; }",
+        "VERSION { V1 { global: local: a; }; }",
+        "VERSION { { global: *; } V1; }",
+        "VERSION { V1 { global: a:b; }; }",
+        "VERSION { V1 { global: a:::b; }; }",
+        "VERSION { V1 { global: ::a; }; }",
+        "VERSION { V1 { global: a:; }; }",
+        "VERSION { V1 { global: a+b; }; }",
+        "VERSION { V1 { global: a~b; }; }",
+        "VERSION { \"V1\"foo { global: a; }; }",
+        "VERSION { V1 { global: \"a\"b; }; }",
+    ] {
+        let p = parse(bad);
+        assert!(!p.errors().is_empty(), "{bad:?} should error");
+    }
+}
+
+#[test]
+fn exported_keyword_helpers() {
+    assert!(syntax::is_script_keyword("SECTIONS"));
+    assert!(syntax::is_script_keyword("org"));
+    assert!(!syntax::is_script_keyword("NOLOAD"));
+    assert!(!syntax::is_script_keyword("foo"));
+
+    assert!(syntax::is_expression_keyword("NOLOAD"));
+    assert!(syntax::is_expression_keyword("ALIGN"));
+    assert!(!syntax::is_expression_keyword("SECTIONS"));
+    assert!(!syntax::is_expression_keyword("foo"));
+
+    assert!(syntax::is_wild_keyword("KEEP"));
+    assert!(syntax::is_wild_keyword("SORT_BY_NAME"));
+    assert!(!syntax::is_wild_keyword("SECTIONS"));
+    assert!(!syntax::is_wild_keyword("foo"));
 }
