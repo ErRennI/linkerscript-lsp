@@ -5,6 +5,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 authors = ["ErRennI <erenadadgn05@gmail.com>"]
 repository = "https://github.com/ErRennI/linkerscript-lsp"
@@ -13,3 +14,6 @@ repository = "https://github.com/ErRennI/linkerscript-lsp"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[profile.bench]
+lto = "thin"

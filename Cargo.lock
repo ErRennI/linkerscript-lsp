@@ -370,7 +370,6 @@ version = "0.1.0"
 dependencies = [
  "analysis",
  "serde_json",
- "syntax",
  "tokio",
  "tower-lsp-server",
 ]
