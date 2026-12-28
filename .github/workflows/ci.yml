@@ -16,9 +16,10 @@ env:
 jobs:
   workspace:
     name: Workspace (fmt, clippy, tests, perf)
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 ships GNU ld 2.42, which the differential probes target.
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install GNU ld (binutils)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils
@@ -49,7 +50,7 @@ jobs:
     name: Zed extension (fmt, clippy, tests, wasm32-wasip2)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
