@@ -41,7 +41,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run release performance tests
-        run: cargo test --release -p analysis --test perf
+        run: cargo test --release -p analysis --test perf -- --test-threads=1
 
       - name: Run release deep ternary test
         run: cargo test --release -p analysis two_million_ternary_links_are_one_error

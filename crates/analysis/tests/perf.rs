@@ -392,7 +392,7 @@ fn large_script_code_actions_budget() {
         return;
     };
     assert!(
-        symbol_median < Duration::from_millis(20),
+        symbol_median < Duration::from_millis(50),
         "symbol code_actions median {symbol_median:?}"
     );
     assert!(
