@@ -146,18 +146,35 @@ pub fn completion_item(
 
 /// `help` as LSP signature help, with its one signature active. The active
 /// parameter is the last one when more arguments are written than the
-/// signature has.
-pub fn signature_help(help: analysis::SignatureHelp) -> lsp::SignatureHelp {
+/// signature has. When `label_offset_support` is `false`, parameter labels are
+/// emitted as simple strings instead of UTF-16 offset pairs.
+pub fn signature_help(
+    help: analysis::SignatureHelp,
+    label_offset_support: bool,
+) -> lsp::SignatureHelp {
     // Offsets in a label count UTF-16 units, whatever the position encoding.
     let units = |offset: analysis::TextSize| {
-        PositionEncoding::Utf16.width(&help.label[TextRange::up_to(offset)])
+        let end = usize::from(offset).min(help.label.len());
+        let slice = help.label.get(..end).unwrap_or(&help.label);
+        PositionEncoding::Utf16.width(slice)
     };
     let parameters: Vec<lsp::ParameterInformation> = help
         .params
         .iter()
-        .map(|range| lsp::ParameterInformation {
-            label: lsp::ParameterLabel::LabelOffsets([units(range.start()), units(range.end())]),
-            documentation: None,
+        .map(|range| {
+            let label = if label_offset_support {
+                lsp::ParameterLabel::LabelOffsets([units(range.start()), units(range.end())])
+            } else {
+                let slice = help
+                    .label
+                    .get(usize::from(range.start())..usize::from(range.end()))
+                    .unwrap_or_default();
+                lsp::ParameterLabel::Simple(slice.to_string())
+            };
+            lsp::ParameterInformation {
+                label,
+                documentation: None,
+            }
         })
         .collect();
     let last = (parameters.len() as u32).checked_sub(1);
@@ -216,6 +233,39 @@ pub fn document_symbol(index: &LineIndex, symbol: analysis::DocumentSymbol) -> l
         selection_range: index.range(symbol.selection_range),
         children: (!children.is_empty()).then_some(children),
     }
+}
+
+/// Flattens hierarchical document symbols into [`lsp::SymbolInformation`]
+/// entries with `container_name` set for nested symbols.
+pub fn document_symbols_flat(
+    index: &LineIndex,
+    uri: &lsp::Uri,
+    symbols: Vec<analysis::DocumentSymbol>,
+) -> Vec<lsp::SymbolInformation> {
+    fn push(
+        index: &LineIndex,
+        uri: &lsp::Uri,
+        container_name: Option<&str>,
+        symbols: Vec<analysis::DocumentSymbol>,
+        out: &mut Vec<lsp::SymbolInformation>,
+    ) {
+        for symbol in symbols {
+            let name = symbol.name;
+            #[allow(deprecated)] // `SymbolInformation::deprecated` must be given.
+            out.push(lsp::SymbolInformation {
+                name: name.clone(),
+                kind: symbol_kind(symbol.kind),
+                tags: None,
+                deprecated: None,
+                location: lsp::Location::new(uri.clone(), index.range(symbol.range)),
+                container_name: container_name.map(str::to_string),
+            });
+            push(index, uri, Some(&name), symbol.children, out);
+        }
+    }
+    let mut out = Vec::new();
+    push(index, uri, None, symbols, &mut out);
+    out
 }
 
 /// `ranges` as folds of whole lines; those that do not span several lines
@@ -287,35 +337,48 @@ pub fn semantic_tokens_legend() -> lsp::SemanticTokensLegend {
     }
 }
 
-/// `tokens`, sorted and each within one line, in the relative encoding of
-/// LSP: each token's line and start are given relative to the previous
-/// token's.
+/// `tokens`, in the relative encoding of LSP: each token's line and start are
+/// given relative to the previous token's. Tokens spanning multiple lines are
+/// split along `index` line boundaries, and any out-of-order or overlapping
+/// range is skipped defensively.
 pub fn semantic_tokens(
     index: &LineIndex,
     tokens: Vec<(TextRange, TokenType)>,
 ) -> Vec<lsp::SemanticToken> {
     let mut previous = lsp::Position::new(0, 0);
+    let mut previous_end = lsp::Position::new(0, 0);
     let mut out = Vec::with_capacity(tokens.len());
     for (range, ty) in tokens {
-        let length = index.width(range);
-        if length == 0 {
-            continue;
+        for segment in index.split_lines(range) {
+            let length = index.width(segment);
+            if length == 0 {
+                continue;
+            }
+            let start = index.position(segment.start());
+            let Some(delta_line) = start.line.checked_sub(previous.line) else {
+                continue;
+            };
+            if delta_line == 0 && start.character < previous_end.character {
+                continue;
+            }
+            let delta_start = if delta_line == 0 {
+                let Some(delta) = start.character.checked_sub(previous.character) else {
+                    continue;
+                };
+                delta
+            } else {
+                start.character
+            };
+            out.push(lsp::SemanticToken {
+                delta_line,
+                delta_start,
+                length,
+                token_type: ty as u32,
+                token_modifiers_bitset: 0,
+            });
+            previous = start;
+            previous_end = lsp::Position::new(start.line, start.character.saturating_add(length));
         }
-        let start = index.position(range.start());
-        let delta_line = start.line - previous.line;
-        let delta_start = if delta_line == 0 {
-            start.character - previous.character
-        } else {
-            start.character
-        };
-        out.push(lsp::SemanticToken {
-            delta_line,
-            delta_start,
-            length,
-            token_type: ty as u32,
-            token_modifiers_bitset: 0,
-        });
-        previous = start;
     }
     out
 }
@@ -511,7 +574,7 @@ mod tests {
             active_param: 5,
             doc: "Rounds up `exp`.".to_string(),
         };
-        let converted = signature_help(help);
+        let converted = signature_help(help, true);
         assert_eq!(converted.active_signature, Some(0));
         assert_eq!(converted.active_parameter, Some(1));
         let [signature] = &converted.signatures[..] else {
@@ -542,6 +605,30 @@ mod tests {
     }
 
     #[test]
+    fn signature_help_falls_back_to_simple_labels() {
+        let help = analysis::SignatureHelp {
+            label: "ALIGN(exp, align)".to_string(),
+            params: vec![text_range(6, 9), text_range(11, 16)],
+            active_param: 1,
+            doc: "Rounds up `exp`.".to_string(),
+        };
+        let converted = signature_help(help, false);
+        let labels: Vec<_> = converted.signatures[0]
+            .parameters
+            .iter()
+            .flatten()
+            .map(|p| p.label.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                lsp::ParameterLabel::Simple("exp".to_string()),
+                lsp::ParameterLabel::Simple("align".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn signature_help_offsets_count_utf16_units() {
         // `ğ` is 2 bytes and 1 UTF-16 unit.
         let label = "F(ğ, x)";
@@ -551,7 +638,7 @@ mod tests {
             active_param: 0,
             doc: String::new(),
         };
-        let converted = signature_help(help);
+        let converted = signature_help(help, true);
         let labels: Vec<_> = converted.signatures[0]
             .parameters
             .iter()
@@ -576,7 +663,7 @@ mod tests {
             active_param: 0,
             doc: String::new(),
         };
-        let converted = signature_help(help);
+        let converted = signature_help(help, true);
         assert_eq!(converted.active_parameter, None);
         assert_eq!(converted.signatures[0].active_parameter, None);
     }
@@ -786,5 +873,77 @@ SECTIONS
         );
         assert_eq!(formatting(&index, Some(text.to_string())), []);
         assert_eq!(formatting(&index, None), []);
+    }
+
+    #[test]
+    fn flat_document_symbols_preserve_container_names() {
+        let text = "MEMORY\n{\n    RAM : ORIGIN = 0, LENGTH = 4K\n}\n";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        let uri: lsp::Uri = "file:///project/main.ld".parse().unwrap();
+        let region = analysis::DocumentSymbol {
+            name: "RAM".to_string(),
+            kind: SymbolKind::Region,
+            range: find(text, "RAM : ORIGIN = 0, LENGTH = 4K"),
+            selection_range: find(text, "RAM"),
+            children: Vec::new(),
+        };
+        let block = analysis::DocumentSymbol {
+            name: "MEMORY".to_string(),
+            kind: SymbolKind::Block,
+            range: TextRange::up_to(TextSize::of(text.trim_end())),
+            selection_range: find(text, "MEMORY"),
+            children: vec![region],
+        };
+        let flat = document_symbols_flat(&index, &uri, vec![block]);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].name, "MEMORY");
+        assert_eq!(flat[0].kind, lsp::SymbolKind::NAMESPACE);
+        assert_eq!(flat[0].container_name, None);
+        assert_eq!(
+            flat[0].location,
+            lsp::Location::new(uri.clone(), range((0, 0), (3, 1)))
+        );
+        assert_eq!(flat[1].name, "RAM");
+        assert_eq!(flat[1].kind, lsp::SymbolKind::MODULE);
+        assert_eq!(flat[1].container_name.as_deref(), Some("MEMORY"));
+        assert_eq!(
+            flat[1].location,
+            lsp::Location::new(uri, range((2, 4), (2, 33)))
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_splits_multiline_and_skips_unsorted_or_overlapping() {
+        let text = "/* a\rb\r\nc */ SECTIONS";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        let comment = find(text, "/* a\rb\r\nc */");
+        let sections = find(text, "SECTIONS");
+        // Include an out-of-order token and an overlapping token after `SECTIONS`.
+        let overlap = TextRange::new(
+            sections.start() + TextSize::from(2),
+            sections.start() + TextSize::from(5),
+        );
+        let out_of_order = find(text, "/* a");
+        let data: Vec<_> = semantic_tokens(
+            &index,
+            vec![
+                (comment, TokenType::Comment),
+                (sections, TokenType::Keyword),
+                (overlap, TokenType::Symbol),
+                (out_of_order, TokenType::Comment),
+            ],
+        )
+        .into_iter()
+        .map(|t| (t.delta_line, t.delta_start, t.length, t.token_type))
+        .collect();
+        assert_eq!(
+            data,
+            [
+                (0, 0, 4, TokenType::Comment as u32),
+                (1, 0, 1, TokenType::Comment as u32),
+                (1, 0, 4, TokenType::Comment as u32),
+                (0, 5, 8, TokenType::Keyword as u32),
+            ]
+        );
     }
 }

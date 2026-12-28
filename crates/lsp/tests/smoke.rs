@@ -321,7 +321,10 @@ fn test_dir(test: &str) -> PathBuf {
 }
 
 fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    tower_lsp_server::ls_types::Uri::from_file_path(path)
+        .expect("absolute file path")
+        .as_str()
+        .to_string()
 }
 
 const UNDEFINED_REGION: &str = "\
@@ -338,17 +341,25 @@ SECTIONS
 
 #[test]
 fn version_flag() {
-    let output = Command::new(BIN).arg("--version").output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!("linkerscript-lsp {}\n", env!("CARGO_PKG_VERSION"))
-    );
-    let help = Command::new(BIN).arg("--help").output().unwrap();
-    assert!(help.status.success());
-    assert!(String::from_utf8(help.stdout)
-        .unwrap()
-        .contains("--version"));
+    for flag in ["--version", "-V"] {
+        let output = Command::new(BIN).arg(flag).output().unwrap();
+        assert!(output.status.success(), "{flag}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("linkerscript-lsp {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
+    for flag in ["--help", "-h"] {
+        let help = Command::new(BIN).arg(flag).output().unwrap();
+        assert!(help.status.success(), "{flag}");
+        assert!(
+            String::from_utf8(help.stdout)
+                .unwrap()
+                .contains("--version"),
+            "{flag}"
+        );
+    }
     let unknown = Command::new(BIN).arg("--bogus").output().unwrap();
     assert_eq!(unknown.status.code(), Some(2));
 }
@@ -1013,7 +1024,15 @@ SECTIONS
 #[test]
 fn every_feature_answers() {
     let (mut client, _) = Client::start(json!({
-        "textDocument": { "rename": { "prepareSupport": true } }
+        "textDocument": {
+            "rename": { "prepareSupport": true },
+            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+            "signatureHelp": {
+                "signatureInformation": {
+                    "parameterInformation": { "labelOffsetSupport": true }
+                }
+            }
+        }
     }));
     client.open(URI, FEATURES);
     let flash_def = json!({ "start": position(2, 4), "end": position(2, 9) });
@@ -1325,7 +1344,7 @@ fn watched_included_files_are_read_again() {
     assert_eq!(registration["method"], "workspace/didChangeWatchedFiles");
     assert_eq!(
         registration["registerOptions"]["watchers"][0]["globPattern"],
-        "**/*.{ld,lds,x}"
+        "**/*.{ld,lds,x,inc,mem,cfg,xc,xbn,xs,xw}"
     );
 
     // An included file that changed on disk is read again.
@@ -1350,4 +1369,415 @@ fn watched_included_files_are_read_again() {
         json!({ "changes": [{ "uri": extra_uri, "type": 1 }] }),
     );
     assert_eq!(codes(client.diagnostics(&main_uri)), Vec::<String>::new());
+}
+
+#[test]
+fn did_save_reloads_modified_disk_included_file() {
+    let dir = test_dir("did_save_reloads_modified_disk_included_file");
+    let main = dir.join("main.ld");
+    let memory = dir.join("memory.mem");
+    fs::write(&memory, "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    let main_uri = file_uri(&main);
+
+    let (mut client, _) = Client::start(json!({}));
+    client.open(
+        &main_uri,
+        "INCLUDE memory.mem\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+
+    // Modify the included file on disk and notify `didSave` without file watchers.
+    fs::write(&memory, "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    client.notify(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    let diagnostics = client.diagnostics(&main_uri);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "undefined-region");
+}
+
+#[test]
+fn watched_files_deletion_and_open_document_precedence() {
+    let dir = test_dir("watched_files_deletion_and_open_document_precedence");
+    let main = dir.join("main.ld");
+    let memory = dir.join("memory.ld");
+    fs::write(&memory, "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+
+    let (mut client, _) = Client::start(json!({}));
+    client.open(
+        &main_uri,
+        "INCLUDE memory.ld\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+
+    // Deleting a disk-included file (type: 3) drops it and updates its includer.
+    fs::remove_file(&memory).unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": memory_uri, "type": 3 }] }),
+    );
+    let codes: Vec<String> = client
+        .diagnostics(&main_uri)
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(codes, ["include-not-found", "undefined-region"]);
+
+    // An open buffer takes precedence over disk changes to the same path.
+    fs::write(&memory, "MEMORY { RAM (rwx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    client.open(
+        &memory_uri,
+        "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+
+    fs::write(
+        &memory,
+        "MEMORY { OTHER (rwx) : ORIGIN = 0, LENGTH = 1K }\n",
+    )
+    .unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": memory_uri, "type": 2 }] }),
+    );
+    // Definition still resolves to `FLASH` in the open in-memory buffer.
+    let definition = client.request("textDocument/definition", at(&main_uri, 1, 35));
+    assert_eq!(
+        definition,
+        json!([{
+            "uri": memory_uri,
+            "range": { "start": position(0, 9), "end": position(0, 14) }
+        }])
+    );
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
+}
+
+#[test]
+fn workspace_folders_can_be_changed_dynamically() {
+    let dir = test_dir("workspace_folders_can_be_changed_dynamically");
+    let project_a = dir.join("project_a");
+    let project_b = dir.join("project_b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+    let main = project_a.join("main.ld");
+    let memory = project_a.join("memory.ld");
+    fs::write(&memory, "MEMORY\n{\n    RAM : ORIGIN = 0, LENGTH = 1K\n}\n").unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let folder = |path: &Path, name: &str| json!({ "uri": file_uri(path), "name": name });
+
+    let (mut client, result) = Client::initialize_with(
+        Client::spawn(&[]),
+        json!({
+            "processId": null,
+            "rootUri": null,
+            "workspaceFolders": [folder(&project_b, "b")],
+            "capabilities": {}
+        }),
+    );
+    assert_eq!(
+        result["capabilities"]["workspace"]["workspaceFolders"],
+        json!({ "supported": true, "changeNotifications": true })
+    );
+
+    client.open(
+        &main_uri,
+        "INCLUDE memory.ld\nSECTIONS\n{\n    .t : { *(.t) } >CCM\n}\n",
+    );
+    client.diagnostics(&main_uri);
+
+    let actions = |client: &mut Client| -> Value {
+        let cursor = json!({ "start": position(3, 20), "end": position(3, 20) });
+        client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": main_uri },
+                "range": cursor,
+                "context": { "diagnostics": [] }
+            }),
+        )
+    };
+    // `project_a` is not in workspaceFolders yet: cross-file edit is withheld.
+    assert_eq!(actions(&mut client), json!([]));
+
+    // Add `project_a` and remove `project_b`.
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event": {
+                "added": [folder(&project_a, "a")],
+                "removed": [folder(&project_b, "b")]
+            }
+        }),
+    );
+    let found = actions(&mut client);
+    let [action] = found.as_array().unwrap().as_slice() else {
+        panic!("one action expected after adding folder: {found}");
+    };
+    assert_eq!(action["title"], "Add `CCM` to MEMORY");
+    assert!(
+        action["edit"]["changes"].get(&memory_uri).is_some(),
+        "{action}"
+    );
+
+    // Move workspace back to `project_b`: cross-file edit is withheld again.
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event": {
+                "added": [folder(&project_b, "b")],
+                "removed": [folder(&project_a, "a")]
+            }
+        }),
+    );
+    assert_eq!(actions(&mut client), json!([]));
+}
+
+#[test]
+fn cross_file_navigation_and_workspace_bounded_rename() {
+    let dir = test_dir("cross_file_navigation_and_workspace_bounded_rename");
+    let project = dir.join("project");
+    let other = dir.join("other");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let main = project.join("main.ld");
+    let memory = project.join("memory.ld");
+    fs::write(&memory, "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+    let (main_uri, memory_uri) = (file_uri(&main), file_uri(&memory));
+    let folder = |path: &Path, name: &str| json!({ "uri": file_uri(path), "name": name });
+
+    let (mut client, _) = Client::initialize_with(
+        Client::spawn(&[]),
+        json!({
+            "processId": null,
+            "rootUri": null,
+            "workspaceFolders": [folder(&project, "project")],
+            "capabilities": {}
+        }),
+    );
+    client.open(
+        &main_uri,
+        "INCLUDE memory.ld\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    assert_eq!(client.diagnostics(&main_uri), Vec::<Value>::new());
+
+    let flash_def = json!({ "start": position(0, 9), "end": position(0, 14) });
+    let flash_use = json!({ "start": position(1, 34), "end": position(1, 39) });
+
+    let definition = client.request("textDocument/definition", at(&main_uri, 1, 35));
+    assert_eq!(
+        definition,
+        json!([{ "uri": memory_uri, "range": flash_def }])
+    );
+
+    let mut ref_params = at(&main_uri, 1, 35);
+    ref_params["context"] = json!({ "includeDeclaration": true });
+    let references = client.request("textDocument/references", ref_params);
+    let refs = references.as_array().unwrap();
+    assert_eq!(refs.len(), 2, "{references}");
+    assert!(refs.contains(&json!({ "uri": memory_uri, "range": flash_def })));
+    assert!(refs.contains(&json!({ "uri": main_uri, "range": flash_use })));
+
+    let mut rename_params = at(&main_uri, 1, 35);
+    rename_params["newName"] = json!("ROM");
+    let rename = client.request("textDocument/rename", rename_params.clone());
+    assert_eq!(
+        rename,
+        json!({
+            "changes": {
+                memory_uri: [{ "range": flash_def, "newText": "ROM" }],
+                main_uri: [{ "range": flash_use, "newText": "ROM" }],
+            }
+        })
+    );
+
+    // Move workspace outside `project`: rename affecting `memory.ld` must be refused.
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event": {
+                "added": [folder(&other, "other")],
+                "removed": [folder(&project, "project")]
+            }
+        }),
+    );
+    let refused = client.response("textDocument/rename", rename_params);
+    assert_eq!(refused["error"]["code"], -32803, "{refused}");
+}
+
+#[test]
+fn untitled_documents_do_not_read_server_cwd() {
+    let dir = test_dir("untitled_documents_do_not_read_server_cwd");
+    fs::write(
+        dir.join("secret.ld"),
+        "MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 1K }\n",
+    )
+    .unwrap();
+    let mut command = Command::new(BIN);
+    command.current_dir(&dir);
+    let (mut client, _) = Client::initialize(Client::spawn_command(command), json!({}));
+
+    let uri = "untitled:Untitled-1";
+    client.open(
+        uri,
+        "INCLUDE secret.ld\nSECTIONS { .text : { *(.text) } > FLASH }\n",
+    );
+    let codes: Vec<String> = client
+        .diagnostics(uri)
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(codes, ["include-not-found", "undefined-region"]);
+
+    let hover = client.request("textDocument/hover", at(uri, 1, 2));
+    assert_eq!(hover["contents"]["kind"], "markdown");
+
+    client.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": uri } }),
+    );
+    assert_eq!(client.diagnostics(uri), Vec::<Value>::new());
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
+}
+
+#[test]
+fn flat_document_symbols_and_simple_signature_labels_when_unsupported() {
+    // Client does not advertise hierarchicalDocumentSymbolSupport or labelOffsetSupport.
+    let (mut client, _) = Client::start(json!({}));
+    client.open(URI, FEATURES);
+
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let items = symbols.as_array().unwrap();
+    for item in items {
+        assert!(item["location"].is_object(), "expected flat symbol: {item}");
+        assert!(
+            item.get("children").is_none(),
+            "unexpected children: {item}"
+        );
+        assert!(
+            item.get("selectionRange").is_none(),
+            "unexpected selectionRange: {item}"
+        );
+    }
+    let summary: Vec<(&str, Option<&str>)> = items
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap(),
+                s.get("containerName").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("MEMORY", None),
+            ("FLASH", Some("MEMORY")),
+            ("SECTIONS", None),
+            (".text", Some("SECTIONS")),
+        ]
+    );
+
+    let help = client.request("textDocument/signatureHelp", at(URI, 9, 18));
+    let label = &help["signatures"][0]["parameters"][0]["label"];
+    assert_eq!(label, &json!("align"), "{help}");
+}
+
+#[test]
+fn standalone_cr_and_utf16_surrogates_across_features() {
+    let decode_tokens = |data: &[Value]| -> Vec<(u64, u64, u64, u64)> {
+        let mut line = 0u64;
+        let mut col = 0u64;
+        let mut out = Vec::new();
+        for chunk in data.as_chunks::<5>().0 {
+            let dl = chunk[0].as_u64().unwrap();
+            let ds = chunk[1].as_u64().unwrap();
+            let len = chunk[2].as_u64().unwrap();
+            let ty = chunk[3].as_u64().unwrap();
+            line += dl;
+            col = if dl == 0 { col + ds } else { ds };
+            out.push((line, col, len, ty));
+        }
+        out
+    };
+
+    let (mut client, _) = Client::start(json!({
+        "textDocument": {
+            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true }
+        }
+    }));
+
+    // Standalone `\r` line endings in semanticTokens.
+    let cr_text = "/* a\rb */\rMEMORY\r{\r    RAM : ORIGIN = 0, LENGTH = 4K\r}\r";
+    client.open(URI, cr_text);
+    let tokens = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let decoded = decode_tokens(tokens["data"].as_array().unwrap());
+    assert!(decoded.contains(&(0, 0, 4, 7)), "{decoded:?}");
+    assert!(decoded.contains(&(1, 0, 4, 7)), "{decoded:?}");
+    assert!(decoded.contains(&(2, 0, 6, 0)), "{decoded:?}");
+    assert!(decoded.contains(&(4, 4, 3, 2)), "{decoded:?}");
+
+    // UTF-16 surrogate pairs (`🙂` = 2 code units) across semanticTokens,
+    // documentSymbol, foldingRange, and inlayHint.
+    let utf16_text =
+        "MEMORY\n{\n    /* 🙂 */ RAM : ORIGIN = 0, LENGTH = 4K\n}\n/* 🙂\n   comment */\n";
+    client.change(URI, 2, utf16_text);
+    let tokens = client.request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let decoded = decode_tokens(tokens["data"].as_array().unwrap());
+    assert!(decoded.contains(&(2, 4, 8, 7)), "{decoded:?}");
+    assert!(decoded.contains(&(2, 13, 3, 2)), "{decoded:?}");
+
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let ram = &symbols[0]["children"][0];
+    assert_eq!(ram["name"], "RAM");
+    assert_eq!(
+        ram["selectionRange"],
+        json!({ "start": position(2, 13), "end": position(2, 16) })
+    );
+    assert_eq!(
+        ram["range"],
+        json!({ "start": position(2, 13), "end": position(2, 42) })
+    );
+
+    let folds = client.request(
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let folds: Vec<_> = folds
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["startLine"].as_u64().unwrap(),
+                f["endLine"].as_u64().unwrap(),
+                f.get("kind").and_then(Value::as_str).map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(folds, [(1, 3, None), (4, 5, Some("comment".to_string()))]);
+
+    let hints = client.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": { "start": position(0, 0), "end": position(6, 0) }
+        }),
+    );
+    assert_eq!(hints[0]["position"], position(2, 42));
+    assert_eq!(hints[0]["label"], "→ end 0x1000");
+    assert_eq!(client.logged_errors(), Vec::<Value>::new());
 }

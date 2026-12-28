@@ -1,5 +1,7 @@
 //! Conversion between byte offsets and LSP positions.
 
+use std::sync::Arc;
+
 use analysis::{TextRange, TextSize};
 use tower_lsp_server::ls_types::{Position, Range};
 
@@ -22,7 +24,7 @@ impl PositionEncoding {
             PositionEncoding::Utf16 => text.encode_utf16().count(),
         };
         // A text has at most `u32::MAX` bytes, as offsets are `u32`.
-        units as u32
+        u32::try_from(units).unwrap_or(u32::MAX)
     }
 
     fn char_width(self, c: char) -> u32 {
@@ -33,11 +35,12 @@ impl PositionEncoding {
     }
 }
 
-/// Where the lines of a text start, to convert offsets in it to positions
-/// and back. Lines end with `\n`, `\r\n` or `\r`, as LSP counts them.
-pub struct LineIndex<'a> {
-    text: &'a str,
+/// Cached line and wide-character tables for a document, independent of a
+/// borrowed `&str` so it can be cached per file across requests.
+#[derive(Clone, Debug)]
+pub struct LineIndexData {
     encoding: PositionEncoding,
+    text_len: usize,
     /// The offset of the start of each line; the first is 0.
     line_starts: Vec<TextSize>,
     /// With UTF-16, where each character starts that takes fewer units
@@ -49,41 +52,86 @@ pub struct LineIndex<'a> {
     fewer_units: Vec<u32>,
 }
 
-impl<'a> LineIndex<'a> {
-    pub fn new(text: &'a str, encoding: PositionEncoding) -> LineIndex<'a> {
+impl LineIndexData {
+    pub fn new(text: &str, encoding: PositionEncoding) -> LineIndexData {
         let mut line_starts = vec![TextSize::from(0)];
         let bytes = text.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             let ends_line = b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
             if ends_line {
-                line_starts.push(TextSize::from(i as u32 + 1));
+                let Some(next) = i.checked_add(1).and_then(|n| u32::try_from(n).ok()) else {
+                    break;
+                };
+                line_starts.push(TextSize::from(next));
             }
         }
         let mut wide_chars = Vec::new();
         let mut fewer_units = vec![0];
         if encoding == PositionEncoding::Utf16 && !text.is_ascii() {
-            let mut total = 0;
+            let mut total: u32 = 0;
             for (i, c) in text.char_indices().filter(|(_, c)| !c.is_ascii()) {
-                wide_chars.push(TextSize::from(i as u32));
-                total += (c.len_utf8() - c.len_utf16()) as u32;
+                let Ok(offset) = u32::try_from(i) else {
+                    break;
+                };
+                wide_chars.push(TextSize::from(offset));
+                total = total.saturating_add((c.len_utf8() - c.len_utf16()) as u32);
                 fewer_units.push(total);
             }
         }
-        LineIndex {
-            text,
+        LineIndexData {
             encoding,
+            text_len: text.len(),
             line_starts,
             wide_chars,
             fewer_units,
         }
     }
 
+    pub fn encoding(&self) -> PositionEncoding {
+        self.encoding
+    }
+
+    pub fn text_len(&self) -> usize {
+        self.text_len
+    }
+}
+
+/// Where the lines of a text start, to convert offsets in it to positions
+/// and back. Lines end with `\n`, `\r\n` or `\r`, as LSP counts them.
+pub struct LineIndex<'a> {
+    text: &'a str,
+    data: Arc<LineIndexData>,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(text: &'a str, encoding: PositionEncoding) -> LineIndex<'a> {
+        LineIndex {
+            text,
+            data: Arc::new(LineIndexData::new(text, encoding)),
+        }
+    }
+
+    /// Reconstructs a [`LineIndex`] from previously computed [`LineIndexData`]
+    /// for the exact same `text`.
+    pub fn from_data(text: &'a str, data: Arc<LineIndexData>) -> LineIndex<'a> {
+        debug_assert_eq!(text.len(), data.text_len);
+        LineIndex { text, data }
+    }
+
+    fn text_end(&self) -> TextSize {
+        TextSize::from(u32::try_from(self.text.len()).unwrap_or(u32::MAX))
+    }
+
     /// How many units of the encoding the text from `start` to `end`, both
     /// at the start of a character, takes.
     fn units_between(&self, start: TextSize, end: TextSize) -> u32 {
-        let fewer_before =
-            |offset: TextSize| self.fewer_units[self.wide_chars.partition_point(|&c| c < offset)];
-        u32::from(end - start) - (fewer_before(end) - fewer_before(start))
+        if end <= start {
+            return 0;
+        }
+        let fewer_before = |offset: TextSize| {
+            self.data.fewer_units[self.data.wide_chars.partition_point(|&c| c < offset)]
+        };
+        u32::from(end - start).saturating_sub(fewer_before(end) - fewer_before(start))
     }
 
     pub fn text(&self) -> &'a str {
@@ -94,8 +142,12 @@ impl<'a> LineIndex<'a> {
     /// taken as the end, one inside a character as the start of it.
     pub fn position(&self, offset: TextSize) -> Position {
         let offset = self.char_start(offset);
-        let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
-        let start = self.line_starts[line];
+        let line = self
+            .data
+            .line_starts
+            .partition_point(|&start| start <= offset)
+            - 1;
+        let start = self.data.line_starts[line];
         Position::new(line as u32, self.units_between(start, offset))
     }
 
@@ -105,23 +157,24 @@ impl<'a> LineIndex<'a> {
     /// end of the text, and a position inside a character as the start of
     /// it.
     pub fn offset(&self, position: Position) -> TextSize {
-        let Some(&start) = self.line_starts.get(position.line as usize) else {
-            return TextSize::of(self.text);
+        let Some(&start) = self.data.line_starts.get(position.line as usize) else {
+            return self.text_end();
         };
         let end = self
+            .data
             .line_starts
             .get(position.line as usize + 1)
             .copied()
-            .unwrap_or_else(|| TextSize::of(self.text));
-        let line = self.text[TextRange::new(start, end)].trim_end_matches(['\n', '\r']);
-        let mut units = 0;
+            .unwrap_or_else(|| self.text_end());
+        let line = self.text[usize::from(start)..usize::from(end)].trim_end_matches(['\n', '\r']);
+        let mut units = 0u32;
         for (i, c) in line.char_indices() {
-            units += self.encoding.char_width(c);
+            units = units.saturating_add(self.data.encoding.char_width(c));
             if units > position.character {
-                return start + TextSize::from(i as u32);
+                return start + TextSize::from(u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
-        start + TextSize::of(line)
+        start + TextSize::from(u32::try_from(line.len()).unwrap_or(u32::MAX))
     }
 
     pub fn range(&self, range: TextRange) -> Range {
@@ -133,10 +186,41 @@ impl<'a> LineIndex<'a> {
         self.units_between(self.char_start(range.start()), self.char_start(range.end()))
     }
 
+    /// Splits `range` along line boundaries (`\r\n`, `\n`, `\r`), omitting
+    /// line breaks and empty segments.
+    pub fn split_lines(&self, range: TextRange) -> impl Iterator<Item = TextRange> + '_ {
+        let start = self.char_start(range.start());
+        let end = self.char_start(range.end());
+        let (start_line, end_line) = if end > start {
+            let s = self.data.line_starts.partition_point(|&o| o <= start) - 1;
+            let e = self.data.line_starts.partition_point(|&o| o <= end) - 1;
+            (s, e + 1)
+        } else {
+            (0, 0)
+        };
+        (start_line..end_line).filter_map(move |line| {
+            let line_start = self.data.line_starts[line];
+            let line_end = self
+                .data
+                .line_starts
+                .get(line + 1)
+                .copied()
+                .unwrap_or_else(|| self.text_end());
+            let line_text = &self.text[usize::from(line_start)..usize::from(line_end)];
+            let trimmed_len = line_text.trim_end_matches(['\n', '\r']).len();
+            let content_end = line_start + TextSize::from(trimmed_len as u32);
+            let seg_start = start.max(line_start);
+            let seg_end = end.min(content_end);
+            (seg_end > seg_start).then(|| TextRange::new(seg_start, seg_end))
+        })
+    }
+
     /// `offset` within the text, moved back to the start of the character
     /// it is in.
     fn char_start(&self, offset: TextSize) -> TextSize {
-        let mut offset = usize::from(offset).min(self.text.len());
+        let mut offset = usize::from(offset)
+            .min(self.text.len())
+            .min(u32::MAX as usize);
         while !self.text.is_char_boundary(offset) {
             offset -= 1;
         }
@@ -262,5 +346,23 @@ mod tests {
         assert_eq!(LineIndex::new(text, PositionEncoding::Utf8).width(range), 6);
         assert_eq!(PositionEncoding::Utf16.width("ğ🙂"), 3);
         assert_eq!(PositionEncoding::Utf8.width("ğ🙂"), 6);
+    }
+
+    #[test]
+    fn split_lines_handles_all_line_endings() {
+        let text = "/* a\r\nb\rc\n\nd */";
+        let index = LineIndex::new(text, PositionEncoding::Utf16);
+        let whole = TextRange::up_to(TextSize::of(text));
+        let slices: Vec<&str> = index.split_lines(whole).map(|r| &text[r]).collect();
+        assert_eq!(slices, ["/* a", "b", "c", "d */"]);
+
+        // Reusing cached `LineIndexData` produces the same positions.
+        let data = Arc::new(LineIndexData::new(text, PositionEncoding::Utf16));
+        let cached = LineIndex::from_data(text, data);
+        assert_eq!(cached.position(offset_of(text, "c")), Position::new(2, 0));
+        assert_eq!(
+            cached.position(offset_of(text, "d */")),
+            Position::new(4, 0)
+        );
     }
 }
